@@ -1,13 +1,13 @@
 # Flyn 原生 macOS 离线双窗口三路演示说明
 
-本文档记录 Flyn 首轮原生客户端（`App/Flyn` + `Packages/FlynKit`）的离线构建基线、零副作用隔离边界、架构与交互契约（含 FLYN-007 第一、二、三轮返工修复），以及供独立验收复核的无头回归入口与未测边界声明。
+本文档记录 Flyn 首轮原生客户端（`App/Flyn` + `Packages/FlynKit`）的离线构建基线、零副作用隔离边界、架构与交互契约（含 FLYN-007 第一至第四轮返工修复），以及供独立验收复核的无头回归入口与未测边界声明。
 
 ## 1. 交付边界与离线隔离
 
 首轮原生客户端默认以 **`.offlineDemo` 离线演示模式**启动：
 
 - **双窗口三路画面**：主窗口承载两路可控回放设备（演示 A、演示 B，各具独立水印 `WM-A`/`WM-B`、动态标靶轨道与独立计数），副窗口承载一路常驻仅投屏只读设备（演示 C，水印 `WM-C`，常驻锁图标与「仅投屏」标识，无任何可控入口）。
-- **单实例窗口、按窗按 ID 截图/弹层与应用级模态分离**：主窗与副窗均使用 SwiftUI 单实例 `Window` 场景，重复触发开窗或快捷键仅复用唯一实例；冷启动打开副窗不弹出「副窗口已重开」横幅且保持主窗焦点与空全局输入目标。内存截图与离线边界弹窗按窗口 + 唯一 `presentationID` + `windowSessionGeneration` 托管于 `DeviceCore`（`WindowModalSlot`），支持双窗并存、正反序关闭、迟到 `onDismiss`/异步截图幂等忽略，且仅当该窗全部弹层均清空时才解除该窗阻断；系统应用级模态（`isApplicationModalPresented`，由 `NSApp.modalWindow` 驱动）与普通窗口 Sheet 严格分离，进入时即便 App 保持激活态亦立即同步全局撤权，退出时不自动重授权。
+- **单实例窗口、按窗按 ID 不可变截图回调与应用级模态分离**：主窗与副窗均使用 SwiftUI 单实例 `Window` 场景，重复触发开窗或快捷键仅复用唯一实例；冷启动打开副窗不弹出「副窗口已重开」横幅且保持主窗焦点与空全局输入目标。内存截图与离线边界弹窗按窗口 + 唯一 `presentationID` + `windowSessionGeneration` 托管于 `DeviceCore`（`WindowModalSlot`），由 `OfflineWorkspaceEventCoordinator.makeScreenshotSheetCallbacks(for:presentationID:)` 为每次预览生成不可变回调句柄（`WorkspaceView` 无共享可变 `@State`、无回落当前 ID），支持双窗并存、正反序关闭、同窗换图及副窗关重开后迟到 `set(nil)`/`onDismiss`/异步截图幂等忽略；普通窗口 Sheet 撤权严格限定在所属窗口作用域（不误撤持续激活另一窗口的输入目标），系统应用级模态（`isApplicationModalPresented`，由 `NSApp.modalWindow` 驱动）与普通窗口 Sheet 严格分离，进入时即便 App 保持激活态亦立即同步全局撤权，退出时不自动重授权。
 - **零副作用硬隔离**：通过 `RealDeviceSideEffectGateway` / `OfflineZeroSideEffectGateway` 依赖注入隔离真机入口。离线演示路径不触发真机枚举（`devicectl`/`adb`）、不启动外部驱动（`scrcpy`/`uvx`/`pymobiledevice3`）、不下发真实设备输入，也不执行 `ProcessSupervisor.recoverOrphans()` 或读写用户真实会话账本（`~/Library/Application Support/Flyn/process-ledger.json`）。
 
 ## 2. 架构与并发契约修复（FLYN-005 / FLYN-007 / ADR 0006）
@@ -17,7 +17,7 @@
    - 引入三层作用域 Epoch（`globalInteractionEpoch`、`windowInteractionEpochs[windowID]`、`deviceInteractionEpochs[deviceID]`）：
      - 指针事件与快捷键在入队时绑定 `InteractionScopeToken`；应用失焦、切副窗、切总览、切单机、缩放变更、打开弹层、单路断线/旋转/重绑均在同步入口立即推进对应作用域 epoch、同步更新门禁并同步撤权。
      - `runDrainLoop` 消费前与挂起恢复后均核对令牌有效性，精准丢弃已失效事件（含主→副→主、失焦→重聚焦来回切换后的旧队列事件），同时保留未受影响设备（如 B 断线/恢复/旋转期间的 A）与撤权后的合法新操作，绝不无差别清空有效队列。
-   - 显式选择（`dispatchSelectDevice(_:in:from:)`）严格区分发起窗口（`sourceWindow`）与设备展示窗口（`deviceWindow`）：活动窗控制台点击仅投屏设备 C（无论 C 在副窗还是已归位主窗）入队当下立即同步撤权 A/B 并推进 `globalInteractionEpoch`（绝不伪造副窗激活），同时非活动/失效来源窗发出的选择绝不污染当前活动目标。
+   - 显式选择（`dispatchSelectDevice(_:in:from:)`）严格区分发起窗口（`sourceWindow`）与设备展示窗口（`deviceWindow`）：活动窗控制台点击仅投屏设备 C（无论 C 在副窗还是已归位主窗）或清空选择（`nil`）入队当下立即同步撤权 A/B 并仅推进一次 `globalInteractionEpoch`（消费阶段不重复推进，避免紧随其后未排空前的 A 重选点击被误吞，且绝不伪造副窗激活），同时非活动/失效来源窗发出的选择绝不污染当前活动目标。
    - 快捷键严格由 `FlynAppDelegate.handleLocalKeyDown` 根据 `event.window` 在窗口注册表中确认真实来源窗，来源不可确认或非当前活动窗/令牌失效时直接丢弃，绝不以新活动窗替换原来源。
 2. **画布初始化、同槽重绑与双向 C 迁移（`DeviceMetalSurfaceView` + `SurfaceRebindTracker` + `DeviceSession`）**：
    - 无论首次初始化还是 `rebindIfNeeded`，`InteractiveMetalHostView` 均先保持 `MTKView.isPaused = true`，经 `OfflineWorkspaceEventCoordinator.bindSurfaceSynchronously` 先在 `permitBox` 临界区锁内同步失效旧授权与旧呈现凭据并写入新 `SurfaceBindingKey`，之后再调用 `MetalVideoRenderer.rebind(...)` 并启用渲染；`OfflineWorkspaceController` 维护每台设备单调递增的 `surfaceRebindEpochs[deviceID]` 并由生产 `SurfaceRebindTracker.needsRebind` 判定重绑，确保快速 `A→B→A` SwiftUI 合并刷新同槽时仍能递增 `bindingGeneration`、拒绝迟到旧回执并恢复选中。
@@ -66,37 +66,42 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit
 
-# 2. 单独运行 FLYN-006 第三轮精准修复回归集（列表撤权、按窗按 ID 截图弹层、应用级模态与主窗 M 图标，共 6 项）
+# 2. 单独运行 FLYN-006 第四轮精准修复回归集（R4-A2 不重复推进代次、R4-B 不可变回调句柄、R4-C1 普通 Sheet 按窗隔离，共 4 项）
+env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  swift test --package-path Packages/FlynKit --filter FLYN007Round4RegressionTests
+
+# 3. 单独运行 FLYN-006 第三轮精准修复回归集（列表撤权、按窗按 ID 截图弹层、应用级模态与主窗 M 图标，共 6 项）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter FLYN007Round3RegressionTests
 
-# 3. 单独运行 FLYN-007 第二轮反例验证集（Phase A 5 项 + Trace 探针 P0-R2-1 / P1-R2-2 / P1-R2-3 / P2-R2-4，共 9 项）
+# 4. 单独运行 FLYN-007 第二轮反例验证集（Phase A 5 项 + Trace 探针 P0-R2-1 / P1-R2-2 / P1-R2-3 / P2-R2-4，共 9 项）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter FLYN007Round2CounterexampleTests
 
-# 4. 单独运行 FLYN-007 第一轮返工反例回归集（Muse + Trace 合并 12 项反例，含共享协调器屏障、双向并发屏障、三时间戳与无头布局契约）
+# 5. 单独运行 FLYN-007 第一轮返工反例回归集（Muse + Trace 合并 12 项反例，含共享协调器屏障、双向并发屏障、三时间戳与无头布局契约）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter FLYN007ReworkCounterexampleTests
 
-# 5. 单独运行 FLYN-003 / FLYN-004 / FLYN-005 / FLYN-007 离线双窗口三路完整回归套件
+# 6. 单独运行 FLYN-003 / FLYN-004 / FLYN-005 / FLYN-007 离线双窗口三路完整回归套件
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter OfflineDualWindowRegressionTests
 
-# 6. 单独运行 Media 三时间戳、presentedAt==nil 拒绝、唯一帧去重与渲染器重绑测试
+# 7. 单独运行 Media 三时间戳、presentedAt==nil 拒绝、唯一帧去重与渲染器重绑测试
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter MediaPipelineTests
 
-# 7. 无签名构建 macOS 原生 App（跳过签名证书与 Team ID）
+# 8. 无签名构建 macOS 原生 App（跳过签名证书与 Team ID）
 xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \
   -destination 'platform=macOS,arch=arm64' \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
-# 8. 验证离线原型单文件一致性与文档链接完整性
+# 9. 验证离线原型单文件一致性与文档链接完整性
 node scripts/check-prototype.cjs
 ```
 

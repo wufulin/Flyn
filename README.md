@@ -30,6 +30,11 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit
 
+# 仅运行 FLYN-006 第四轮精准修复回归集（R4-A2 不重复推进代次、R4-B 不可变截图回调、R4-C1 普通 Sheet 按窗隔离）
+env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  swift test --package-path Packages/FlynKit --filter FLYN007Round4RegressionTests
+
 # 仅运行 FLYN-006 第三轮精准修复回归集（列表撤权、按窗按 ID 截图弹层、应用级模态与主窗 M 图标）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \

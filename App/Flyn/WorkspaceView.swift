@@ -725,8 +725,6 @@ struct WorkspaceView: View {
     let windowID: WorkspaceWindowID
     let showsConsole: Bool
     let onOpenSecondaryWindow: () -> Void
-    /// 记录本窗最近呈现的截图 `presentationID`，确保迟到 `onDismiss` 仅按原 ID 请求关闭，绝不误伤新图。
-    @State private var presentedScreenshotID: UUID? = nil
 
     private var windowState: WindowViewportState {
         viewModel.windowState(for: windowID)
@@ -748,14 +746,17 @@ struct WorkspaceView: View {
         viewModel.isPrecisionActive(in: windowID)
     }
 
-    private var ownedScreenshotBinding: Binding<CapturedScreenshotItem?> {
-        Binding(
+    /// R4-B：按本次呈现项生成的不可变截图绑定；`set(nil)` 仅调用生成时不可变捕获的 `callbacks.onBindingSetNil()`，
+    /// 绝不读取共享可变 `@State`，也绝不回落读取窗口当前最新截图 ID。
+    private func makeOwnedScreenshotBinding(for currentItem: CapturedScreenshotItem?) -> Binding<CapturedScreenshotItem?> {
+        let capturedCallbacks = currentItem?.sheetCallbacks
+        return Binding(
             get: {
                 viewModel.screenshot(in: windowID)
             },
             set: { newValue in
-                if newValue == nil, let id = presentedScreenshotID ?? viewModel.screenshot(in: windowID)?.id {
-                    viewModel.dismissScreenshot(in: windowID, presentationID: id)
+                if newValue == nil {
+                    _ = capturedCallbacks?.onBindingSetNil()
                 }
             }
         )
@@ -936,12 +937,7 @@ struct WorkspaceView: View {
                 viewModel.handleSecondaryWindowOpened()
             }
         }
-        .sheet(item: ownedScreenshotBinding, onDismiss: {
-            if let id = presentedScreenshotID {
-                presentedScreenshotID = nil
-                viewModel.dismissScreenshot(in: windowID, presentationID: id)
-            }
-        }) { item in
+        .sheet(item: makeOwnedScreenshotBinding(for: viewModel.screenshot(in: windowID))) { item in
             VStack(spacing: 14) {
                 Text("\(item.deviceName) · 内存截图（帧 #\(item.snapshot.frameID)）")
                     .font(.headline)
@@ -954,14 +950,15 @@ struct WorkspaceView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Button("关闭") {
-                    viewModel.dismissScreenshot(in: windowID, presentationID: item.id)
+                    _ = item.sheetCallbacks.onCloseButton()
                 }
                 .keyboardShortcut(.cancelAction)
             }
             .padding(20)
             .frame(minWidth: 340)
-            .onAppear {
-                presentedScreenshotID = item.id
+            .onDisappear {
+                // R4-B：直接绑定本次 sheet 不可变 `item.sheetCallbacks.onDismiss()`，绝不依赖共享可变 @State。
+                _ = item.sheetCallbacks.onDismiss()
             }
         }
         .sheet(isPresented: ownedOfflineBoundaryBinding, onDismiss: {
