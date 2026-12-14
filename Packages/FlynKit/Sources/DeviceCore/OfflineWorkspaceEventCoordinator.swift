@@ -51,7 +51,7 @@ public final class OfflineWorkspaceEventCoordinator {
         case presentationReceipt(PresentationReceipt, (@MainActor (Bool) -> Void)?)
         case layoutMode(WorkspaceLayoutMode, WorkspaceWindowID)
         case toggleSolo(WorkspaceWindowID, UUID?)
-        case selectDevice(UUID?, WorkspaceWindowID, InteractionScopeToken)
+        case selectDevice(UUID?, WorkspaceWindowID, WorkspaceWindowID, InteractionScopeToken)
         case shortcut(WorkspaceShortcutAction, ShortcutFocusState, WorkspaceWindowID, InteractionScopeToken, Bool, (@MainActor (ShortcutDispatchOutcome) -> Void)?)
         case closeSecondaryWindow
         case reopenSecondaryWindow(isColdStart: Bool)
@@ -150,6 +150,68 @@ public final class OfflineWorkspaceEventCoordinator {
         onStateDidChange?()
     }
 
+    /// R3 ②：按窗口 + 唯一呈现标识发起异步内存截图请求。
+    public func dispatchBeginScreenshotCapture(
+        of deviceID: UUID,
+        in windowID: WorkspaceWindowID,
+        presentationID: UUID = UUID()
+    ) -> PendingScreenshotToken? {
+        let token = controller.beginScreenshotCapture(of: deviceID, in: windowID, presentationID: presentationID)
+        onStateDidChange?()
+        return token
+    }
+
+    /// R3 ②：完成并呈现内存截图（自动过滤窗口关闭/重开/被新预览替换后的迟到交付）。
+    @discardableResult
+    public func dispatchCompleteScreenshotCapture(
+        _ token: PendingScreenshotToken,
+        snapshot: FrameSnapshot
+    ) -> ScreenshotPreviewPresentation? {
+        let presentation = controller.completeScreenshotCapture(token, snapshot: snapshot)
+        onStateDidChange?()
+        return presentation
+    }
+
+    /// R3 ②：同步呈现内存截图预览。
+    @discardableResult
+    public func dispatchPresentScreenshot(
+        of deviceID: UUID,
+        snapshot: FrameSnapshot,
+        in windowID: WorkspaceWindowID,
+        presentationID: UUID = UUID()
+    ) -> ScreenshotPreviewPresentation? {
+        let presentation = controller.presentScreenshot(of: deviceID, snapshot: snapshot, in: windowID, presentationID: presentationID)
+        onStateDidChange?()
+        return presentation
+    }
+
+    /// R3 ②：严格按 `(windowID, presentationID)` 关闭内存截图预览，迟到或重复关闭幂等忽略。
+    @discardableResult
+    public func dispatchDismissScreenshot(
+        in windowID: WorkspaceWindowID,
+        presentationID: UUID
+    ) -> Bool {
+        let dismissed = controller.dismissScreenshot(in: windowID, presentationID: presentationID)
+        onStateDidChange?()
+        return dismissed
+    }
+
+    public func dispatchPresentOfflineBoundaryInfo(in windowID: WorkspaceWindowID) {
+        controller.presentOfflineBoundaryInfo(in: windowID)
+        onStateDidChange?()
+    }
+
+    public func dispatchDismissOfflineBoundaryInfo(in windowID: WorkspaceWindowID) {
+        controller.dismissOfflineBoundaryInfo(in: windowID)
+        onStateDidChange?()
+    }
+
+    /// R3 ③：应用级系统模态（与普通窗口 Sheet 严格分离），进入即同步全局撤权、退出绝不自动重授权。
+    public func dispatchApplicationModalChanged(_ presented: Bool) {
+        controller.setApplicationModalPresentedSynchronously(presented)
+        onStateDidChange?()
+    }
+
     public func dispatchZoomAdjusted(delta: Double, in windowID: WorkspaceWindowID) {
         controller.adjustZoom(delta: delta, in: windowID)
         onStateDidChange?()
@@ -177,9 +239,21 @@ public final class OfflineWorkspaceEventCoordinator {
         enqueue(.toggleSolo(windowID, deviceID))
     }
 
-    public func dispatchSelectDevice(_ deviceID: UUID?, in windowID: WorkspaceWindowID) {
-        let scope = controller.captureScopeToken(windowID: windowID, deviceID: deviceID)
-        enqueue(.selectDevice(deviceID, windowID, scope))
+    /// 显式切换目标（R3 ①）：严格区分发起窗口 `sourceWindow` 与设备所属窗口 `deviceWindow`。
+    /// 活动窗选择仅投屏/异窗目标或切离当前已授权目标时入队瞬间同步撤权并推进 `globalInteractionEpoch`；
+    /// 非活动/失效来源窗发出的选择直接忽略，绝不污染当前活动目标。
+    public func dispatchSelectDevice(
+        _ deviceID: UUID?,
+        in deviceWindow: WorkspaceWindowID,
+        from sourceWindow: WorkspaceWindowID? = nil
+    ) {
+        let originWindow = sourceWindow ?? deviceWindow
+        guard controller.prepareSelectDeviceSynchronously(deviceID, in: deviceWindow, from: originWindow) else {
+            return
+        }
+        onStateDidChange?()
+        let scope = controller.captureScopeToken(windowID: originWindow, deviceID: deviceID)
+        enqueue(.selectDevice(deviceID, deviceWindow, originWindow, scope))
     }
 
     /// 快捷键入队（①）：绑定确认的真实来源窗 `sourceWindowID` 与入队时刻作用域令牌；
@@ -269,9 +343,10 @@ public final class OfflineWorkspaceEventCoordinator {
             let event = queue.removeFirst()
             switch event {
             case .pointerDown(let p, let scope, let completion):
-                // P0-R2-1：核对入队作用域令牌；若入队后发生失焦/切窗/总览/单机/缩放/弹层/本设备故障重绑，静默丢弃！
+                // P0-R2-1 / R3 ③：核对入队作用域令牌、应用焦点、应用级模态与单窗弹层，失效即刻静默丢弃。
                 guard controller.isScopeTokenValid(scope),
                       controller.isApplicationActive,
+                      !controller.isApplicationModalPresented,
                       !controller.isModalPresented(in: p.windowID) else {
                     completion?(.blockedNotReady(p.deviceID, reason: "事件入队后状态已抢占或撤权，已作废旧指针按下"))
                     continue
@@ -291,6 +366,7 @@ public final class OfflineWorkspaceEventCoordinator {
             case .pointerDragged(let p, let scope, let completion):
                 guard controller.isScopeTokenValid(scope),
                       controller.isApplicationActive,
+                      !controller.isApplicationModalPresented,
                       !controller.isModalPresented(in: p.windowID) else {
                     completion?(.noActivePress)
                     continue
@@ -308,6 +384,7 @@ public final class OfflineWorkspaceEventCoordinator {
             case .pointerUp(let p, let scope, let completion):
                 guard controller.isScopeTokenValid(scope),
                       controller.isApplicationActive,
+                      !controller.isApplicationModalPresented,
                       !controller.isModalPresented(in: p.windowID) else {
                     completion?(.noActivePress)
                     continue
@@ -349,17 +426,22 @@ public final class OfflineWorkspaceEventCoordinator {
                 await controller.toggleSolo(in: windowID, deviceID: deviceID)
                 onStateDidChange?()
 
-            case .selectDevice(let deviceID, let windowID, let scope):
-                guard controller.isScopeTokenValid(scope) else {
+            case .selectDevice(let deviceID, let deviceWindow, let originWindow, let scope):
+                guard controller.isScopeTokenValid(scope),
+                      controller.isApplicationActive,
+                      !controller.isApplicationModalPresented,
+                      !controller.isModalPresented(in: originWindow),
+                      controller.activeWindowID == originWindow else {
                     continue
                 }
-                await controller.selectDeviceExplicitly(deviceID, in: windowID)
+                await controller.selectDeviceExplicitly(deviceID, in: deviceWindow, from: originWindow)
                 onStateDidChange?()
 
             case .shortcut(let action, let focus, let sourceWindow, let scope, let requireActiveSourceWindow, let completion):
-                // ① / P0-R2-1：消费时强核对入队作用域令牌与真实来源窗（跨越 主→副→主 或 失焦→重聚焦 均丢弃，绝不转交他窗）。
+                // ① / P0-R2-1 / R3 ③：消费时强核对入队作用域令牌、应用级模态、单窗弹层与真实来源窗（绝不转交他窗）。
                 guard controller.isScopeTokenValid(scope),
                       controller.isApplicationActive,
+                      !controller.isApplicationModalPresented,
                       !controller.isModalPresented(in: sourceWindow),
                       (!requireActiveSourceWindow || controller.activeWindowID == sourceWindow) else {
                     completion?(.ignoredForFocusedControl)

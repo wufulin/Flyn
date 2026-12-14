@@ -673,7 +673,7 @@ struct ConsolePanelView: View {
                     .disabled(selected?.snapshot.canCaptureScreenshot != true)
 
                     toolbarButton(
-                        systemName: viewModel.isPrecisionActive ? "scope" : "viewfinder",
+                        systemName: viewModel.isPrecisionActive(in: .main) ? "scope" : "viewfinder",
                         tip: "视频像素坐标 (Option / M)",
                         identifier: "flyn.toolbar.precision"
                     ) {
@@ -725,6 +725,8 @@ struct WorkspaceView: View {
     let windowID: WorkspaceWindowID
     let showsConsole: Bool
     let onOpenSecondaryWindow: () -> Void
+    /// 记录本窗最近呈现的截图 `presentationID`，确保迟到 `onDismiss` 仅按原 ID 请求关闭，绝不误伤新图。
+    @State private var presentedScreenshotID: UUID? = nil
 
     private var windowState: WindowViewportState {
         viewModel.windowState(for: windowID)
@@ -749,12 +751,11 @@ struct WorkspaceView: View {
     private var ownedScreenshotBinding: Binding<CapturedScreenshotItem?> {
         Binding(
             get: {
-                guard let item = viewModel.capturedScreenshot, item.ownerWindow == windowID else { return nil }
-                return item
+                viewModel.screenshot(in: windowID)
             },
             set: { newValue in
-                if newValue == nil {
-                    viewModel.dismissScreenshot()
+                if newValue == nil, let id = presentedScreenshotID ?? viewModel.screenshot(in: windowID)?.id {
+                    viewModel.dismissScreenshot(in: windowID, presentationID: id)
                 }
             }
         )
@@ -762,10 +763,10 @@ struct WorkspaceView: View {
 
     private var ownedOfflineBoundaryBinding: Binding<Bool> {
         Binding(
-            get: { viewModel.offlineBoundaryOwnerWindow == windowID },
+            get: { viewModel.isOfflineBoundaryPresented(in: windowID) },
             set: { presented in
                 if !presented {
-                    viewModel.dismissOfflineBoundaryInfo()
+                    viewModel.dismissOfflineBoundaryInfo(in: windowID)
                 }
             }
         )
@@ -936,7 +937,10 @@ struct WorkspaceView: View {
             }
         }
         .sheet(item: ownedScreenshotBinding, onDismiss: {
-            viewModel.dismissScreenshot()
+            if let id = presentedScreenshotID {
+                presentedScreenshotID = nil
+                viewModel.dismissScreenshot(in: windowID, presentationID: id)
+            }
         }) { item in
             VStack(spacing: 14) {
                 Text("\(item.deviceName) · 内存截图（帧 #\(item.snapshot.frameID)）")
@@ -950,17 +954,20 @@ struct WorkspaceView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Button("关闭") {
-                    viewModel.dismissScreenshot()
+                    viewModel.dismissScreenshot(in: windowID, presentationID: item.id)
                 }
                 .keyboardShortcut(.cancelAction)
             }
             .padding(20)
             .frame(minWidth: 340)
+            .onAppear {
+                presentedScreenshotID = item.id
+            }
         }
         .sheet(isPresented: ownedOfflineBoundaryBinding, onDismiss: {
-            viewModel.dismissOfflineBoundaryInfo()
+            viewModel.dismissOfflineBoundaryInfo(in: windowID)
         }) {
-            AddDeviceSheet(viewModel: viewModel)
+            AddDeviceSheet(viewModel: viewModel, windowID: windowID)
         }
     }
 

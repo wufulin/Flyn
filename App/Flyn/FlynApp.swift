@@ -27,6 +27,20 @@ final class FlynAppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
+        // R3 ③：监听应用级窗口焦点切换以同步检测系统应用级模态（NSApp.modalWindow），
+        // 与普通窗口 Sheet（activeModalsByWindow）严格分离；进入时同步全局撤权、退出绝不自动重授权。
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAnyWindowKeyTransition),
+            name: NSWindow.didBecomeKeyNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAnyWindowKeyTransition),
+            name: NSWindow.didResignKeyNotification,
+            object: nil
+        )
 
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let optionPressed = event.modifierFlags.contains(.option)
@@ -59,12 +73,28 @@ final class FlynAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleAppDidBecomeActive() {
         viewModel?.handleApplicationDidBecomeActive()
+        syncApplicationModalStateIfNeeded()
+    }
+
+    @objc private func handleAnyWindowKeyTransition() {
+        syncApplicationModalStateIfNeeded()
+    }
+
+    private func syncApplicationModalStateIfNeeded() {
+        guard let vm = viewModel else { return }
+        let isSystemAppModal = (NSApp.modalWindow != nil)
+        if isSystemAppModal != vm.controller.isApplicationModalPresented {
+            vm.handleApplicationModalChanged(isSystemAppModal)
+        }
     }
 
     private func currentFocusState(for window: NSWindow?, sourceWindowID: WorkspaceWindowID) -> ShortcutFocusState {
+        syncApplicationModalStateIfNeeded()
+        let isSystemAppModal = (NSApp.modalWindow != nil)
         let isModal = (window?.attachedSheet != nil)
-            || (NSApp.modalWindow != nil)
+            || isSystemAppModal
             || (window?.level != .normal && window != nil)
+            || (viewModel?.controller.isApplicationModalPresented == true)
             || (viewModel?.controller.isModalPresented(in: sourceWindowID) == true)
 
         let isMenuOpen = (NSApp.mainMenu?.highlightedItem != nil)

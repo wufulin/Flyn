@@ -4,6 +4,7 @@ import SwiftUI
 /// 离线演示边界说明弹窗：首轮演示严格隔离真机发现、外部驱动启动与真实账本访问。
 struct AddDeviceSheet: View {
     @Bindable var viewModel: WorkspaceViewModel
+    let windowID: WorkspaceWindowID
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -19,7 +20,7 @@ struct AddDeviceSheet: View {
                 }
                 Spacer()
                 Button("关闭") {
-                    viewModel.dismissOfflineBoundaryInfo()
+                    viewModel.dismissOfflineBoundaryInfo(in: windowID)
                     dismiss()
                 }
                     .keyboardShortcut(.cancelAction)
