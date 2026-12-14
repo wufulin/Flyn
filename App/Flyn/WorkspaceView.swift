@@ -9,6 +9,7 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
     let onBecameKey: () -> Void
     let onWillClose: () -> Void
 
+    @MainActor
     final class Coordinator: NSObject {
         var onBecameKey: () -> Void
         var onWillClose: () -> Void
@@ -49,7 +50,7 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
         }
 
         deinit {
-            detach()
+            NotificationCenter.default.removeObserver(self)
         }
 
         @objc private func handleDidBecomeKey() {
