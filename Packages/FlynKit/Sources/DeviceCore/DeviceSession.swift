@@ -35,6 +35,13 @@ public struct ReconnectPolicy: Sendable, Equatable {
 public actor DeviceSession {
     public nonisolated let deviceID: UUID
     public nonisolated let inputExecutor: DeviceInputExecutor
+
+    /// 仅供 P2-R2-4 确定性单调性回归在 `publishSnapshotOnly` 写 `snapshotLock` 前注入同步撤权；生产环境保持 nil。
+    private let beforePublishSnapshotHookLock: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+
+    public nonisolated func setBeforePublishSnapshotHook(_ hook: (@Sendable () -> Void)?) {
+        beforePublishSnapshotHookLock.withLock { $0 = hook }
+    }
     public nonisolated let permitBox: AtomicInputPermitBox
 
     private var record: DeviceRecord
@@ -148,6 +155,7 @@ public actor DeviceSession {
         self.deviceID = record.id
         self.permitBox = permitBox
         self.inputExecutor = executor
+        self.beforePublishSnapshotHookLock = OSAllocatedUnfairLock(initialState: nil)
         self.record = record
         self.session = initialSession
         self.isViewOnly = effectiveViewOnly
@@ -584,8 +592,9 @@ public actor DeviceSession {
     }
 
     /// 发布新的视频帧元数据（仅记录生成/解码时间，严禁在此伪造 presentedAt）。
-    /// 旧会话代次的帧直接丢弃；几何或代次变化时清空旧呈现凭据并递增 geometryID；
-    /// 正常同几何进帧不取消进行中手势。
+    /// - 旧会话代次、落后帧号（`frameID < previous.frameID`）或落后几何代次（`expectedGeometryID < self.geometryID`）的在途旧帧直接拒收（P1-R2-3）；
+    /// - 几何或代次变化时清空旧呈现凭据并递增 geometryID；
+    /// - 正常同几何进帧不取消进行中手势。
     @discardableResult
     public func acceptFrameMetadata(
         session frameSession: SessionKey,
@@ -593,10 +602,21 @@ public actor DeviceSession {
         sourceSize: PixelSize,
         orientation: VideoOrientation,
         activeCrop: NormalizedRect = .full,
+        expectedGeometryID: UInt64? = nil,
         receivedAtNanoseconds: UInt64? = nil
     ) -> FrameSnapshot? {
         reconcileAuthFromPermitBox()
         guard frameSession == session else {
+            return nil
+        }
+        // P1-R2-3：拒绝旋转前发出的落后几何代次在途帧，防止旧方向回调把方向翻回或虚增 geometryID。
+        if let expectedGeometryID, expectedGeometryID < geometryID {
+            return nil
+        }
+        // 拒绝同会话代次下乱序到达的落后帧号。
+        if let previous = latestFrame,
+           previous.session == session,
+           frameID < previous.frameID {
             return nil
         }
 
@@ -937,6 +957,13 @@ public actor DeviceSession {
 
     private nonisolated func mirrorPermitToSnapshotLock(_ permit: InputPermit) {
         snapshotLock.withLock { snap in
+            if permit.session.generation < snap.session.generation {
+                return
+            }
+            if permit.session.generation == snap.session.generation &&
+                permit.authorizationSequence < snap.authorizationSequence {
+                return
+            }
             snap = SessionSnapshot(
                 record: snap.record,
                 session: permit.session,
@@ -1012,6 +1039,8 @@ public actor DeviceSession {
         }
         authorizationSequence = appliedPermit.authorizationSequence
         isInputAuthorized = appliedPermit.isInputAuthorized
+        expectedSurfaceBinding = appliedPermit.expectedSurfaceBinding
+        activePresentation = appliedPermit.activePresentation
         publishSnapshotOnly()
     }
 
@@ -1022,14 +1051,53 @@ public actor DeviceSession {
         }
         authorizationSequence = appliedPermit.authorizationSequence
         isInputAuthorized = appliedPermit.isInputAuthorized
+        expectedSurfaceBinding = appliedPermit.expectedSurfaceBinding
+        activePresentation = appliedPermit.activePresentation
         publishSnapshotOnly()
     }
 
     private func publishSnapshotOnly() {
-        let snapshot = buildSnapshot()
-        snapshotLock.withLock { $0 = snapshot }
+        let candidate = buildSnapshot()
+        if let hook = beforePublishSnapshotHookLock.withLock({ $0 }) {
+            hook()
+        }
+        // P2-R2-4：单调性保护 — 绝不允许较旧会话代次或同代次较旧 authorizationSequence 覆盖更新的同步撤权/重绑快照。
+        let published = snapshotLock.withLock { current -> SessionSnapshot in
+            let merged: SessionSnapshot
+            if candidate.session.generation < current.session.generation {
+                merged = current
+            } else if candidate.session.generation == current.session.generation &&
+                candidate.authorizationSequence < current.authorizationSequence {
+                merged = SessionSnapshot(
+                    record: candidate.record,
+                    session: candidate.session,
+                    isViewOnly: candidate.isViewOnly,
+                    isPermanentlyViewOnly: candidate.isPermanentlyViewOnly,
+                    videoState: candidate.videoState,
+                    controlState: candidate.controlState,
+                    capabilities: candidate.capabilities,
+                    latestFrame: candidate.latestFrame,
+                    bindingProof: candidate.bindingProof,
+                    bindingRequired: candidate.bindingRequired,
+                    qualityTier: candidate.qualityTier,
+                    activeOwner: candidate.activeOwner,
+                    reconnectStatus: candidate.reconnectStatus,
+                    isOnline: candidate.isOnline,
+                    isInputAuthorized: current.isInputAuthorized,
+                    authorizationSequence: current.authorizationSequence,
+                    requiresPresentationEvidence: candidate.requiresPresentationEvidence,
+                    expectedSurfaceBinding: current.expectedSurfaceBinding,
+                    activePresentation: current.activePresentation,
+                    timingMetrics: candidate.timingMetrics
+                )
+            } else {
+                merged = candidate
+            }
+            current = merged
+            return merged
+        }
         for continuation in continuations.values {
-            continuation.yield(snapshot)
+            continuation.yield(published)
         }
     }
 

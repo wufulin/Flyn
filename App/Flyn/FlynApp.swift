@@ -61,13 +61,11 @@ final class FlynAppDelegate: NSObject, NSApplicationDelegate {
         viewModel?.handleApplicationDidBecomeActive()
     }
 
-    private func currentFocusState(for window: NSWindow?) -> ShortcutFocusState {
+    private func currentFocusState(for window: NSWindow?, sourceWindowID: WorkspaceWindowID) -> ShortcutFocusState {
         let isModal = (window?.attachedSheet != nil)
             || (NSApp.modalWindow != nil)
             || (window?.level != .normal && window != nil)
-            || (viewModel?.controller.isModalOrPopoverPresented == true)
-            || (viewModel?.isShowingOfflineBoundaryInfo == true)
-            || (viewModel?.capturedScreenshot != nil)
+            || (viewModel?.controller.isModalPresented(in: sourceWindowID) == true)
 
         let isMenuOpen = (NSApp.mainMenu?.highlightedItem != nil)
         // 注：AppKit `firstResponder` 可可靠识别文本框、弹窗及开启全键盘访问后的按钮/控件；
@@ -112,8 +110,13 @@ final class FlynAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         guard let action else { return false }
-        let focus = currentFocusState(for: event.window ?? NSApp.keyWindow)
-        return viewModel.handleShortcut(action, focus: focus)
+        // ① 真实事件来源窗归属：严格从 event.window 在注册窗口表中解析来源窗；来源不能确认或已失效时直接忽略，绝不转交他窗。
+        guard let sourceWindow = event.window,
+              let sourceWindowID = viewModel.windowID(for: sourceWindow) else {
+            return false
+        }
+        let focus = currentFocusState(for: sourceWindow, sourceWindowID: sourceWindowID)
+        return viewModel.handleShortcut(action, focus: focus, in: sourceWindowID)
     }
 }
 
@@ -159,28 +162,28 @@ struct FlynApp: App {
         .commands {
             CommandMenu("离线工作区") {
                 Button("平铺视图 (1)") {
-                    _ = viewModel.handleShortcut(.layoutTile, focus: .canvas)
+                    _ = viewModel.handleShortcut(.layoutTile, focus: .canvas, in: viewModel.activeWindowID)
                 }
                 Button("聚焦视图 (2)") {
-                    _ = viewModel.handleShortcut(.layoutFocus, focus: .canvas)
+                    _ = viewModel.handleShortcut(.layoutFocus, focus: .canvas, in: viewModel.activeWindowID)
                 }
                 Button("总览视图 (3)") {
-                    _ = viewModel.handleShortcut(.layoutOverview, focus: .canvas)
+                    _ = viewModel.handleShortcut(.layoutOverview, focus: .canvas, in: viewModel.activeWindowID)
                 }
 
                 Divider()
 
                 Button("放大 / 还原当前活动窗 (Space)") {
-                    _ = viewModel.handleShortcut(.toggleSolo, focus: .canvas)
+                    _ = viewModel.handleShortcut(.toggleSolo, focus: .canvas, in: viewModel.activeWindowID)
                 }
                 Button("还原当前活动窗 (Esc)") {
-                    _ = viewModel.handleShortcut(.escapeRestore, focus: .canvas)
+                    _ = viewModel.handleShortcut(.escapeRestore, focus: .canvas, in: viewModel.activeWindowID)
                 }
                 Button("收起或展开控制台 (C)") {
                     _ = viewModel.handleShortcut(.toggleConsole, focus: .canvas, in: .main)
                 }
                 Button("视频像素坐标 (Option / M)") {
-                    _ = viewModel.handleShortcut(.togglePrecision, focus: .canvas)
+                    _ = viewModel.handleShortcut(.togglePrecision, focus: .canvas, in: viewModel.activeWindowID)
                 }
 
                 Divider()
