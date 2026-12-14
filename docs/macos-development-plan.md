@@ -118,9 +118,9 @@ flowchart TB
 
 **接收与解码。** 路径 A 先验证 [UxPlay v1.73.7 的 `-vrtp` 输出](https://github.com/FDH2/UxPlay/blob/v1.73.7/README.md#L19-L28)。为每个接收实例分配不同的名称、接收身份和端口组，验证局域网发现、同机多实例及断线重入。AirPlay 接收端仅在获准的本地网络中提供服务，解密后的视频仅经本机回环传给 Flyn。校验 RTP 来源、序号与分片，组帧后进入公共解码层。先在受控网络验证回环数据隔离，若本机其他进程可冒充来源，停止开放输入并评估私有管道或进程内交接。多实例能力仍需实测。
 
-**连接顺序。** [仅投屏](prototype/Previews/11-AirPlay.png)直接引导用户选择接收端。[投屏并控制](prototype/Previews/10-iPhone.png)先解锁、USB 信任配对、打开[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并完成重启确认。按 [ADR 0001 的工作假设](decisions/0001-distribution-and-privileges.md)，桥接进程以登录用户身份通过 `NativeRemotedTunnel` 请求系统隧道，检查开发者磁盘映像与 HID 服务，再引导投屏。连接失败时保留可用的仅投屏入口，不自动提权。原型里的检测按钮改为真实探测进度、失败原因和重试入口。
+**仅投屏与路线 A 的 USB 基线。** [仅投屏](prototype/Previews/11-AirPlay.png)直接引导用户选择接收端。[投屏并控制](prototype/Previews/10-iPhone.png)先解锁、USB 信任配对、打开[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并完成重启确认。按 [ADR 0001 的工作假设](decisions/0001-distribution-and-privileges.md)，桥接进程以登录用户身份通过 `NativeRemotedTunnel` 请求系统隧道，检查开发者磁盘映像与 HID 服务，再引导投屏。连接失败时保留可用的仅投屏入口，不自动提权。原型里的检测按钮改为真实探测进度、失败原因和重试入口。
 
-**同机绑定实验。** 设备名、IP、接收端编号和人工勾选都不能单独证明同机。W2 先在两台授权测试机上做以下验证，不向未绑定的手机注入任何操作。
+**路线 A 的同机绑定实验。** 设备名、IP、接收端编号和人工勾选都不能单独证明同机。W2 先在两台授权测试机上做以下验证，不向未绑定的手机注入任何操作。
 
 1. 通过已配对的设备标识锁定开发者会话。为待绑定的接收端生成短时、一次性的随机图案，由操作者在对应手机上手动打开测试页展示。
 2. 比较 AirPlay 当前帧和该开发者会话的[只读截图](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L594-L609)。两侧须在有效期内读出相同挑战，且所有候选中只有一个匹配。截图只在内存处理。本实验用于发现误配，不能抵御恶意转播。
@@ -129,6 +129,36 @@ flowchart TB
 **触控与键盘分开验收。** [pymobiledevice3 v11.69.0](https://github.com/doronz88/pymobiledevice3/releases/tag/v11.69.0) 的 Indigo 触控按归一化坐标发送。[PR #2241](https://github.com/doronz88/pymobiledevice3/pull/2241)记录了 iOS 27.2 和 27.2.1 上独立点按和拖动的第三方结果。[本机分段拖动实验](validation/2026-12-14-iphone-p0.md#补充实验)已在抬起前收到移动事件。客户端仍需验证连续拖动、取消和抬起时序，整段回放只能标为离散滑动。
 
 [同版本的 Universal HID 键盘路径](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L651-L706)依赖开发者媒体流。禁止为一次输入隐式启动第二条媒体会话。B 路径用 DisplayService 取流，按[上游镜像指南](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/screen-mirroring.md)先在 iOS 27 及以上验证 HEVC 视频，尤其记录相机、麦克风占用与断线恢复。此版本范围不能外推为所有触控服务的最低系统要求。
+
+### iPhone 无线投屏与控制
+
+**目标是让用户在同一局域网内投屏和操作 iPhone，日常使用无需插线。** 首次配对能否也省去 USB，取决于系统版本和配对工具。以下为 2026-12-14 的资料核对和实验计划，Flyn 尚未完成无线真机验证。
+
+#### 连接方式
+
+沿用 [ADR 0002](decisions/0002-iphone-route.md) 的路线编号。A、B 区分视频来源，USB、Wi-Fi 区分开发者连接。两条控制路线均要求开发者模式和有效配对。
+
+| 使用方式 | 画面 | 触控 | 使用条件与取舍 |
+| --- | --- | --- | --- |
+| 无线投屏并控制，路线 B | DisplayService | 同一无线 CoreDevice 会话的 Indigo HID | 优先验证。目标是配对后直接出画面，省去手机端选择 AirPlay 接收端的步骤。需测无线取流、触控共存和相机、麦克风冲突 |
+| 无线投屏并控制，路线 A | AirPlay | Wi-Fi 上的 CoreDevice Indigo HID | 在手机上选择接收端。仍需证明画面和输入来自同一设备，换源或重连后重新核对 |
+| USB 投屏并控制 | B 用 DisplayService，A 仍用 AirPlay | USB 上的 CoreDevice Indigo HID | 用于有线对照。无线控制不可用时，只开放已通过验收的有线能力。A 的画面仍依赖网络 |
+| 仅投屏 | AirPlay | 禁止输入 | 无需开发者模式或开发者配对。只使用接收端，在分发层阻断控制 |
+
+#### 首次配对与日常连接
+
+- **已配对设备拔线重连。** [Apple 的 Device Hub 指南](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub/)说明，配对后可拔掉线缆，在与 Mac 相同、启用 IPv6 的 Wi-Fi 网络上使用 Xcode。先用现有 iPhone 15 验证这种连接。此前的 USB 配对不能作为首次无线配对的证据。
+- **首次无线配对。** [Xcode 27 发行说明](https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes)明确支持 iOS 27 及以上的 iPhone 无线配对。在同一 Wi-Fi 下打开 Device Hub，选择「＋」→「Pair Nearby Device…」→ iPhone，按提示开启开发者模式并确认配对。较早版本按 Apple 指南使用线缆首次配对。用未配对的授权设备组合另测，不清除现有配对。
+- **独立工具配对。** [pymobiledevice3 11.69.0 的 `remote pair-host`](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/pymobiledevice3/cli/remote.py#L562-L612)可在局域网发布可配对主机。按上游说明，在 iOS 27 及以上开启开发者模式，从「设置 → 开发者 → Paired Macs」选择主机，输入 Mac 显示的六位码。首次使用时若看不到开发者模式，记录引导阻塞位置。Flyn 能否在无 Xcode 的 Mac 上完成全流程仍待验证。验证码、设备标识和配对记录不写入日志或仓库。
+
+分别测试 pymobiledevice3 的 macOS 原生隧道 `--native` 和 [`--remotepairing` 用户态网络隧道](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/pymobiledevice3/cli/cli_common.py#L602-L644)。两者互斥。前者向系统请求隧道，后者按[本地 RemotePairing 记录](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/pymobiledevice3/remote/userspace_tunnel.py#L791-L840)匹配 Bonjour 广播。分别核对配对记录归属和目标身份，不假设 Device Hub 的配对可供第三方工具直接使用。配对、免提权建隧道、服务可用和实际操作逐项记录。
+
+#### 单机无线验证顺序
+
+1. **确认无线传输。** 物理拔掉 USB 后重新发现设备、建立新会话，记录网络条件和实际传输方式。以登录用户身份核对 RSD 设备身份、开发者磁盘映像和服务。禁止用设备名或 IP 单独绑定，失败时不自动提权。
+2. **验证视频和触控。** 先测 B 的 HEVC 取流和动态标记，再在确认同机、有效画面和输入权限后复测点按、滑动、长按与拖动。A 另做跨通道绑定和错配测试。用同一机型、方向和测试页对照 [P0 有线触控](validation/2026-12-14-iphone-p0.md)与 [P4 有线视频](validation/2026-12-14-iphone-p4.md)。后者的 60.09 帧/秒仅为动态条纹的解码基线。
+3. **测共存与回显。** 每种候选组合按[验收口径](#验收口径)做 20 次连接，连续运行 30 分钟，至少 100 次点击对应唯一变色结果。记录成功率、首帧和回显 P50/P95、帧率、断流及资源占用。探针只测到解码时单列，窗口呈现由客户端另验。检查相机和麦克风使用冲突及会话释放。
+4. **测恢复与隔离。** 断开 Wi-Fi、换网、恢复网络，检查重连和清理。连接失效即停发输入、清空旧队列，重新核对身份与画面后才恢复，未知结果不重放。单机通过后再做 [P2 双机无线](#实验计划)，错机发送必须为零。
 
 ### 公共视频管线
 
@@ -181,7 +211,7 @@ iPhone   → 将变换后的归一化坐标 (u′, v′) 发送给 Indigo
 | --- | --- | --- | --- |
 | P0 单机触控 | W1 | 不启动额外视频流。对同一台 iPhone 分别做点按、滑动、长按、Home 各 20 次，按动作记录真实结果，核心动作各 20/20 | 逐项记录配对、隧道、磁盘映像、服务与事件是否可用。失败动作维持禁用 |
 | P1 共存与同机核对 | W2 | 先单机连续 30 分钟、100 次有可观察结果的操作。再用双机交换接收端、断线重入、重名、截图失败等至少 20 次，错配下发送数为零 | 绑定不可靠即关闭 A 的控制能力，W3 前置 P4。没有第二台机时仅记单机结果 |
-| P2 双机无线 | W5–W7 | 两台 iPhone 在同一网络独立接收和控制。交错及同时执行不同序列，每台 100 次，分别拔线、换网、掉线并恢复。核对两份设备端结果 | 无线未过时保留经验证的 USB 控制。若双机隔离失败，只开放单台已验证 iPhone 控制 |
+| P2 双机无线 | W5–W7 | 先完成[单机无线验证](#单机无线验证顺序)，再让两台 iPhone 在同一网络独立接收和控制。交错及同时执行不同序列，每台 100 次，全程断开 USB，分别换网、掉线并恢复。核对两份设备端结果 | 无线未通过时保留经验证的 USB 控制。若双机隔离失败，只开放单台已验证 iPhone 控制 |
 | P3 输入与接管 | W6–W8 | 分开测实时拖动、英文、拼音候选、删除、组合提交、切换焦点和中途接管。每平台每项 20 组用例，检查目标文本、重复提交与旧队列清空 | 按平台禁用失败能力。iPhone 键盘不得阻断已通过的触控 |
 | P4 开发者视频 | W8，必要时 W3 | 同一机型对照 A/B 首帧、输入回显、30 分钟断线、相机占用和重连。若替代 A，须重跑 P0、P1 的适用项和双机隔离 | 保留已通过的路线。两路均未通过时下调交付范围，重新估算 |
 | P5 扩容 | W9–W11 测 4 台，W12 后另估 | 固定主机和网络，按 4、8、16、32 台逐级增加。每档先测 30 分钟，再对最高可用档做 2 小时复测。记录同时连接、解码、可见和可控制数量 | 任一档串控、资源持续增长或超出预算即停止扩容。只公布已通过的最高档和具体设备组合 |
