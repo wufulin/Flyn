@@ -1,0 +1,28 @@
+# macOS and local worktrees
+.DS_Store
+.worktrees/
+
+# Xcode and Swift Package Manager
+DerivedData/
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+*.xcarchive
+*.dSYM
+*.dSYM.zip
+
+# Local configuration and pairing material
+.env
+.env.*
+!.env.example
+*.xcconfig.local
+*.p12
+*.mobileprovision
+*.provisionprofile
+adbkey
+adbkey.pub
+
+# Offline preview fixtures
+/docs/prototype/QA/*.html
+/docs/prototype/QA/frames-*/

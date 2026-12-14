@@ -1,0 +1,82 @@
+function runSetupChecks({test,stable,buttonAct,rect,output,screenTap}){
+ const start=output.tests;
+ const go=act=>buttonAct('join:'+act);
+ const open=os=>{buttonAct('add');buttonAct('addOne:'+(os==='ios'?0:1))};
+ const isDisabled=act=>document.querySelector('[data-act="'+act+'"]').disabled;
+ const panel=label=>{
+   stable();const b=rect(popup);
+   test(!popup.hidden&&b.width&&b.left>=0&&b.top>=0&&b.bottom<=innerHeight&&b.right<=innerWidth,label+' fits');
+   test(popup.scrollWidth<=popup.clientWidth+1,label+' horizontal fit');
+   test(!popup.querySelector('[d="undefined"]'),label+' glyphs');
+ };
+ const cancel=()=>document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+ const saved=devices.length;
+ buttonAct('add');panel('picker');
+ test(popup.textContent.includes('scrcpy + ADB')&&popup.textContent.includes('AirPlay + CoreDevice HID'),'picker routes');
+ buttonAct('addOne:0');panel('iOS');
+ go('blocked');panel('iOS blocked');go('retry');go('receive');panel('iOS match');
+ test(isDisabled('join:finish'),'no control before matching both devices');go('finish');
+ test(devices.length===saved&&!popup.hidden,'disabled finish stays in wizard');
+ go('confirm');test(!isDisabled('join:finish'),'explicit device match');go('confirm');
+ test(isDisabled('join:finish'),'match can be retracted');cancel();
+ test(!setup&&popup.hidden&&devices.length===saved,'cancel iOS setup cleanly');
+ open('ios');go('air');panel('AirPlay');
+ test(!!$('.receiver')&&!popup.querySelector('[data-act="join:check"]'),'AirPlay skips developer setup');
+ go('receive');panel('AirPlay review');go('finish');stable();
+ const phone=active(),id=phone.id;
+ test(devices.length===saved+1&&id===saved&&viewOnly(phone)&&currentList.includes(id),'new view-only selected');
+ test(!$('#connection').hidden&&$('#connection').textContent.includes('配置控制')&&!!$('#list .passive'),'view-only entry point');
+ test(['back','home','apps','type'].every(isDisabled)&&!isDisabled('capture'),'view-only tools');
+ test(rect($('#connection')).bottom<=rect($('#console')).bottom&&rect($('.tools')).bottom<=rect($('#console')).bottom+1,'status and tools visible');
+ const old=phone.app;screenTap(id);test(pendingID===null,'view-only tap suppressed');clearTap();
+ buttonAct('menu:'+id);test(!popup.querySelector('[data-act^="launch:"],[data-act^="rotate:"]'),'view-only context menu');
+ buttonAct('details:'+id);go('blocked');go('fallback');go('receive');go('finish');stable();
+ test(active()===phone&&devices.length===saved+1&&viewOnly(phone),'HID fallback preserves screen');
+ buttonAct('capture');test($('.shot').src.startsWith('data:image/png;'),'view-only capture');buttonAct('close');
+ buttonAct('settings');buttonAct('compare');stable();
+ test(phone.app===old&&!S.pair.includes(id),'comparison skips view-only');
+ buttonAct('mode:tile');select(id);$('#connection').click();go('check');go('receive');go('confirm');go('finish');stable();
+ test(active()===phone&&devices.length===saved+1&&!isDisabled('apps')&&isDisabled('type'),'HID upgrade reuses screen and excludes keyboard');
+ buttonAct('apps');test(phone.app==='apps','HID touch control');$('#connection').click();panel('HID details');go('disable');
+ document.dispatchEvent(new KeyboardEvent('keydown',{key:'h'}));test(viewOnly(phone)&&phone.app==='apps','keyboard shortcut disabled for view-only');
+ buttonAct('menu:'+id);buttonAct('disconnect:'+id);buttonAct('select:'+id);go('check');go('receive');
+ test(!phone.online&&isDisabled('join:finish'),'reconnect rechecks target');
+ go('view');go('finish');stable();
+ test(phone.online&&viewOnly(phone)&&devices.length===saved+1,'reconnected view-only on original row');
+ open('android');panel('Android USB');go('unauthorized');panel('USB authorization');
+ test(devices.length===saved+1,'no USB device until authorized');go('authorized');panel('USB review');go('blocked');panel('scrcpy blocked');
+ go('fallback');go('finish');stable();
+ const pixel=active();
+ test(viewOnly(pixel)&&!pixel.ios&&pixel.connection==='usb','Android permission fallback');
+ $('#connection').click();go('authorized');go('blocked');go('retry');go('finish');stable();
+ test(active()===pixel&&mayType(pixel)&&devices.length===saved+2,'Android USB control retry');
+ buttonAct('type');$('textarea').value='Flyn';buttonAct('write:'+pixel.id);
+ test(pixel.note==='Flyn','Android keyboard');
+ open('android');go('wifi');panel('Wi-Fi pairing');
+ for(const value of ['192.0.2.300:30421','192.0.2.4:0','192.0.2.3:65536','192.0.2.4','192.0.2.1:123:4']){
+  $('#hostPort').value=value;go('pair');test(!$('#pairError').hidden&&$('#pairCode'),'bad address '+value)
+ }
+ go('sample');$('#pairCode').value='12a456';go('pair');
+ test(!$('#pairError').hidden&&$('#pairError').textContent.includes('六位'),'reject invalid pairing code');
+ go('sample');const pairAddress=$('#hostPort').value;go('pair');panel('automatic discovery');
+ test(!$('#hostPort')&&!$('#pairCode')&&!!popup.querySelector('button.primary[data-act="join:discover"]'),'paired devices use automatic connection first');
+ go('manual');panel('Wi-Fi connection');
+ test(!$('#pairCode')&&!$('#hostPort').value&&!popup.innerHTML.includes('482917'),'discard pairing data');
+ go('sample');test($('#hostPort').value!==pairAddress,'connection endpoint differs');
+ $('#hostPort').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ test(!!popup.querySelector('[data-act="join:finish"]'),'Enter submits address');
+ go('finish');stable();
+ test(!active().ios&&active().connection==='wifi'&&mayType(active())&&devices.length===saved+3,'wireless setup');
+ const wireless=active();
+ buttonAct('menu:'+wireless.id);buttonAct('disconnect:'+wireless.id);buttonAct('select:'+wireless.id);
+ test(!$('#pairCode')&&!!popup.querySelector('[data-act="join:discover"]'),'Wi-Fi reconnect offers discovery before re-pairing');
+ go('discover');go('finish');test(active()===wireless&&wireless.online,'Wi-Fi reconnect reuses existing device');
+ test(!JSON.stringify(localStorage).includes('482917')&&!JSON.stringify(localStorage).includes('192.0.2.'),'no persistence of pairing data');
+ open('android');go('wifi');go('address');go('discover');go('finish');stable();
+ test(devices.length===saved+4&&active().connection==='wifi','already paired discovery');
+ open('android');go('wifi');go('sample');cancel();test(!setup&&!$('#pairCode')&&devices.length===saved+4,'dismiss discards form');
+ buttonAct('add');buttonAct('fleet:32');buttonAct('add');
+ test(isDisabled('addOne:0')&&isDisabled('addOne:1')&&devices.length===32,'fleet limit');
+ buttonAct('fleet:4');test($('#connection').hidden&&devices.length===4,'reset to sample fleet');
+ output.connectionChecks=output.tests-start
+}
