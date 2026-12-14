@@ -12,7 +12,7 @@
 - **许可**　pymobiledevice3 和 UxPlay 都是 GPLv3。随 App 嵌入或再分发时，是否会把义务传导到 Flyn，需要按嵌入、修改、调用和分发方式逐项核对。进程隔离不能自动解决这个问题。
 - **打包**　内嵌 Python 运行时及其原生扩展时，需要逐个签名并通过公证，还要处理运行时升级。
 - **FairPlay**　UxPlay 依赖逆向实现的 FairPlay 镜像解密，除了 GPL 之外，还要单独评估法律风险。
-- **权限**　隧道可能需要 root，见 [0001](0001-distribution-and-privileges.md)。
+- **权限**　按 [0001](0001-distribution-and-privileges.md) 的工作假设，每台 iPhone 的桥接进程以登录用户身份请求系统原生隧道。单机服务连接已验证，Beta 的签名和安装环境仍需复测。
 
 ## 可选方案
 

@@ -8,7 +8,7 @@
 
 [交付范围](#1-交付范围) · [客户端设计](#2-客户端设计) · [平台接入](#3-平台接入) · [交互与精度](#4-交互与精度) · [真机验证](#5-真机验证) · [12 周排期](#6-开发排期) · [验收与发布](#7-验收与发布)
 
-> **当前起点**　仓库已有 [Flyn 离线原型](prototype/Flyn.html)、[交互规格](prototype/使用说明.md)和[架构草案](architecture.md)。尚无 Xcode 工程、原生驱动或 Flyn 真机测试结果。本方案中的周次、性能阈值和并发规模均为计划值。上游能力与证据只适用于所引版本。
+> **当前起点**　仓库已有 [Flyn 离线原型](prototype/Flyn.html)、[交互规格](prototype/使用说明.md)和[架构草案](architecture.md)。尚无 Xcode 工程或原生驱动。[独立工具的单机探测](decisions/0001-distribution-and-privileges.md#单机验证记录)仅确认了开发机上的隧道与服务连接，P0 触控仍待验收。本方案中的周次、性能阈值和并发规模均为计划值。上游能力与证据只适用于所引版本。
 
 ![Flyn 原型中四台手机无框平铺，右侧显示紧凑控制台](prototype/Previews/01-Tile.png)
 
@@ -118,7 +118,7 @@ flowchart TB
 
 **接收与解码。** 路径 A 先验证 [UxPlay v1.73.7 的 `-vrtp` 输出](https://github.com/FDH2/UxPlay/blob/v1.73.7/README.md#L19-L28)。为每个接收实例分配不同的名称、接收身份和端口组，验证局域网发现、同机多实例及断线重入。AirPlay 接收端仅在获准的本地网络中提供服务，解密后的视频仅经本机回环传给 Flyn。校验 RTP 来源、序号与分片，组帧后进入公共解码层。先在受控网络验证回环数据隔离，若本机其他进程可冒充来源，停止开放输入并评估私有管道或进程内交接。多实例能力仍需实测。
 
-**连接顺序。** [仅投屏](prototype/Previews/11-AirPlay.png)直接引导用户选择接收端。[投屏并控制](prototype/Previews/10-iPhone.png)先解锁、USB 信任配对、打开[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并完成重启确认。Mac 建立开发者隧道，检查开发者磁盘映像与 HID 服务，再引导投屏。原型里的检测按钮改为真实探测进度、失败原因和重试入口。
+**连接顺序。** [仅投屏](prototype/Previews/11-AirPlay.png)直接引导用户选择接收端。[投屏并控制](prototype/Previews/10-iPhone.png)先解锁、USB 信任配对、打开[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并完成重启确认。按 [ADR 0001 的工作假设](decisions/0001-distribution-and-privileges.md)，桥接进程以登录用户身份通过 `NativeRemotedTunnel` 请求系统隧道，检查开发者磁盘映像与 HID 服务，再引导投屏。连接失败时保留可用的仅投屏入口，不自动提权。原型里的检测按钮改为真实探测进度、失败原因和重试入口。
 
 **同机绑定实验。** 设备名、IP、接收端编号和人工勾选都不能单独证明同机。W2 先在两台授权测试机上做以下验证，不向未绑定的手机注入任何操作。
 
@@ -228,7 +228,7 @@ iPhone   → 按当前目标显示方向发送 Indigo 所需的归一化坐标
 1. 保留原型现有的 `node scripts/check-prototype.cjs`。原生工程创建后增加 macOS 构建与 Swift 单元测试，覆盖协议回放、会话状态、过期输入、几何变换和资源回收。持续集成不连接私人手机。真机验收按候选提交单独留证。
 2. 默认本地处理。配对材料优先交给系统或对应工具保管，私有凭据进钥匙串。日志不写真实设备标识、调试密钥、配对码、输入内容和屏幕像素。录像仅采集获准的测试页，单独受控保存，公开仓库只放脱敏结论。
 3. 依赖清单记录版本、原始来源、哈希、许可与分发方式。[Porthole](https://github.com/wangzan101/Porthole/blob/ebdeaa272b8c7593c33120c7597b8ab5c8751038/LICENSE)和 [scrcpy](https://github.com/Genymobile/scrcpy/blob/v5.0.1/LICENSE)标注 Apache-2.0，[pymobiledevice3](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/LICENSE)和 [UxPlay](https://github.com/FDH2/UxPlay/blob/v1.73.7/README.md#L49)涉及 GPLv3。开发验证先使用单独安装的工具。嵌入、修改、调用与再分发需分别核对，进程隔离不能自动解决许可问题。ADB、GStreamer 插件和品牌素材另查。
-4. W2 验证本地网络发现、辅助进程权限、沙盒适配及签名路线。外部分发前按 [Apple 公证说明](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)完成适用的签名与公证验证。未通过时仅提供获准环境中的源码构建，不承诺 App Store 或公开安装包。
+4. W2 验证本地网络发现、辅助进程权限、沙盒适配及签名路线。W11 在未安装 Xcode 的干净 Mac 上以非管理员账户复核签名构建的配对、隧道和退出清理。外部分发前按 [Apple 公证说明](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)完成适用的签名与公证验证。未通过时仅提供获准环境中的源码构建，不承诺 App Store 或公开安装包。
 5. 留存上一版已验证的客户端、依赖版本组合与配置快照。升级失败时先停止受影响的输入会话，再回退版本、重新探测并核对绑定。首次试用没有旧版本时，提供关闭控制、断开和移除本地配置的入口。禁止卸载共享 ADB 或删除其他工具的信任记录。
 
 评审报告按「提交与环境、设备组合、计划样本与实际样本、通过项、失败与未测项、允许开放的能力、下一步」归档。任一串控或越权事件均阻断相应控制版本交付，修复后重跑隔离与恢复用例。
