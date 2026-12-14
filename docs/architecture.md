@@ -4,6 +4,8 @@
 
 [离线原型](prototype/Flyn.html) 使用 JavaScript、Canvas 和本地素材模拟设备。设备数量上限 32 只用于检验布局。原型没有读取 USB、监听 AirPlay、执行 ADB 或发送输入。以下为原生端的建议设计，性能、系统兼容范围和并发上限待测。
 
+详细设计与工作量估算见 [macOS App 技术开发方案与排期](macos-development-plan.md)。本文维护长期架构边界，阶段目标、验收阈值及路线选择在开发方案中维护。
+
 ## 建议的原生模块
 
 | 边界 | 职责 |
@@ -26,9 +28,9 @@
 
 ### iPhone
 
-[AirPlay](https://support.apple.com/zh-cn/102661) 负责画面。原型中的独立接收端名称是多机交互设想。原生端仍需确定接收实现、并发能力、网络权限与分发许可。
+[AirPlay](https://support.apple.com/zh-cn/102661) 负责画面。原型中的独立接收端名称是多机交互设想。首轮实验用 UxPlay 的 RTP 输出接入公共视频管线。若无法可靠核对同机或稳定共存，提前评估同一 CoreDevice 会话中的开发者视频流。实际接收实现、并发能力、网络权限与分发许可均待验证。
 
-触控单独评估 CoreDevice HID。首轮建议使用 USB 信任配对，在手机开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并重启确认后，检查[开发者隧道、磁盘映像与服务](https://github.com/doronz88/pymobiledevice3/blob/master/docs/guides/cli-recipes.md#L536-L544)，再开启投屏。[上游测试记录](https://github.com/doronz88/pymobiledevice3/pull/2241)涉及单机独立触控。AirPlay 同时运行、跨版本支持、多机并发与中文输入仍待验证。
+触控单独评估 CoreDevice HID。首轮建议使用 USB 信任配对，在手机开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并重启确认后，检查[开发者隧道、磁盘映像与服务](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L594-L604)，再开启投屏。[上游测试记录](https://github.com/doronz88/pymobiledevice3/pull/2241)涉及单机独立触控。AirPlay 同时运行、跨版本支持、多机并发与中文输入仍待验证。
 
 ## 会话与输入安全
 
@@ -38,7 +40,9 @@
 2. 手势开始时固定目标与会话代次。方向、连接或目标变化时结束原手势并清空旧队列，不向新设备重放。
 3. 视频丢失时暂停输入。控制断线时仍可查看画面。恢复连接后重新核对身份与能力，不自动补发结果未知的操作。
 
-## 建议开发顺序与验收
+## 分阶段验收
+
+首周并行开展本地回放、Android 取流和 iPhone 独立触控实验。第二周先评审 iPhone 共存与同机核对，再决定混合控制范围。
 
 | 阶段 | 可观察的结果 |
 | --- | --- |
