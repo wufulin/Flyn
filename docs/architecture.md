@@ -28,11 +28,13 @@
 
 ### iPhone
 
-[AirPlay](https://support.apple.com/zh-cn/102661) 负责画面。原型中的独立接收端名称是多机交互设想。首轮实验用 UxPlay 的 RTP 输出接入公共视频管线。若无法可靠核对同机或稳定共存，提前评估同一 CoreDevice 会话中的开发者视频流。实际接收实现、并发能力、网络权限与分发许可均待验证。
+[AirPlay](https://support.apple.com/zh-cn/102661) 负责画面。原型中的独立接收端名称是多机交互设想。首轮实验用 UxPlay 的 RTP 输出接入公共视频管线。并行评估在同一 CoreDevice 会话中接收开发者视频并发送触控。实际接收实现、并发能力、网络权限与分发许可均待验证。
 
 触控单独评估 CoreDevice HID。首轮建议使用 USB 信任配对，在手机开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并重启确认后，检查[开发者隧道、磁盘映像与服务](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L594-L604)，再开启投屏。
 
-[首次探测](decisions/0001-distribution-and-privileges.md#单机验证记录)确认非 root 进程可以通过 macOS 系统隧道连接 Indigo HID。随后用独立工具完成了 [P0 单机触控](validation/2026-12-14-iphone-p0.md)，iPhone 15 上点按、滑动、长按、Home 各通过 20/20。横屏需要按设备方向变换归一化坐标。客户端集成、视频共存、跨版本支持、多机并发与中文输入仍待验证。
+[首次探测](decisions/0001-distribution-and-privileges.md#单机验证记录)确认非 root 进程可以通过 macOS 系统隧道连接 Indigo HID。随后用独立工具完成了 [P0 单机触控](validation/2026-12-14-iphone-p0.md)，iPhone 15 上点按、滑动、长按、Home 各通过 20/20。横屏需要按设备方向变换归一化坐标。
+
+[P4 单机视频](validation/2026-12-14-iphone-p4.md)在同一机型上独立验证了 DisplayService 经开发者隧道输出 RTP/HEVC，VideoToolbox 可以解码并读回动态标记。20 次连接有 1 次在打开服务时中断。横屏下仍收到竖向像素缓冲，展示和输入映射需共用当前方向与有效区域。客户端集成、同会话视频与触控共存、跨版本支持、多机并发与中文输入仍待验证。
 
 ## 会话与输入安全
 
