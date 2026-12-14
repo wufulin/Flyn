@@ -103,7 +103,7 @@ public enum WorkspaceWindowID: String, Sendable, CaseIterable, Codable, Hashable
     public static let secondaryDisplayID = "display.secondary"
 }
 
-/// 单个窗口独立的浏览/布局/缩放状态（主副窗各自独立，互不覆盖）。
+/// 单个窗口独立的浏览/布局/缩放/坐标钉住状态（主副窗各自独立，互不覆盖）。
 public struct WindowViewportState: Sendable, Equatable {
     public let windowID: WorkspaceWindowID
     public var isOpen: Bool
@@ -112,6 +112,7 @@ public struct WindowViewportState: Sendable, Equatable {
     public var soloDeviceID: UUID?
     public var browsedDeviceID: UUID?
     public var zoomScale: Double
+    public var isPrecisionPinned: Bool
 
     public init(
         windowID: WorkspaceWindowID,
@@ -120,7 +121,8 @@ public struct WindowViewportState: Sendable, Equatable {
         preSoloLayoutMode: WorkspaceLayoutMode? = nil,
         soloDeviceID: UUID? = nil,
         browsedDeviceID: UUID? = nil,
-        zoomScale: Double = 1.0
+        zoomScale: Double = 1.0,
+        isPrecisionPinned: Bool = false
     ) {
         self.windowID = windowID
         self.isOpen = isOpen
@@ -129,10 +131,71 @@ public struct WindowViewportState: Sendable, Equatable {
         self.soloDeviceID = soloDeviceID
         self.browsedDeviceID = browsedDeviceID
         self.zoomScale = zoomScale
+        self.isPrecisionPinned = isPrecisionPinned
     }
 
     public var isSoloMode: Bool {
         soloDeviceID != nil
+    }
+}
+
+/// 生产级画布重绑描述与判定器（②B）：供 `InteractiveMetalHostView.rebindIfNeeded` 与无头回归共用。
+/// 除比对窗口、设备与帧槽实例标识外，强制核对单设备重绑令牌 `rebindEpoch`，
+/// 防止快速 `A→B→A` 被 SwiftUI 合并刷新后因三要素相同而漏重绑导致设备永久失绑。
+public struct SurfaceRebindDescriptor: Sendable, Equatable {
+    public let windowID: WorkspaceWindowID
+    public let deviceID: UUID
+    public let frameSlotID: ObjectIdentifier?
+    public let rebindEpoch: UInt64
+
+    public init(
+        windowID: WorkspaceWindowID,
+        deviceID: UUID,
+        frameSlotID: ObjectIdentifier? = nil,
+        rebindEpoch: UInt64
+    ) {
+        self.windowID = windowID
+        self.deviceID = deviceID
+        self.frameSlotID = frameSlotID
+        self.rebindEpoch = rebindEpoch
+    }
+}
+
+public enum SurfaceRebindTracker {
+    public static func needsRebind(
+        current: SurfaceRebindDescriptor,
+        next: SurfaceRebindDescriptor
+    ) -> Bool {
+        current.windowID != next.windowID
+            || current.deviceID != next.deviceID
+            || current.frameSlotID != next.frameSlotID
+            || current.rebindEpoch != next.rebindEpoch
+    }
+}
+
+/// 三层作用域交互令牌（① / ②A / P0-R2-1）：
+/// - `globalEpoch`：应用失焦、切活跃窗、全局撤权等全局安全边界递增；
+/// - `windowEpoch`：该窗口缩放、布局切换、单机切换、该窗弹层打开递增；
+/// - `deviceEpoch`：单台设备断线、恢复、旋转、单设备重绑递增，绝不跨路打断其他设备手势。
+public struct InteractionScopeToken: Sendable, Equatable {
+    public let globalEpoch: UInt64
+    public let windowID: WorkspaceWindowID
+    public let windowEpoch: UInt64
+    public let deviceID: UUID?
+    public let deviceEpoch: UInt64
+
+    public init(
+        globalEpoch: UInt64,
+        windowID: WorkspaceWindowID,
+        windowEpoch: UInt64,
+        deviceID: UUID? = nil,
+        deviceEpoch: UInt64 = 0
+    ) {
+        self.globalEpoch = globalEpoch
+        self.windowID = windowID
+        self.windowEpoch = windowEpoch
+        self.deviceID = deviceID
+        self.deviceEpoch = deviceEpoch
     }
 }
 
@@ -275,9 +338,14 @@ public enum WorkspaceLayoutMetrics {
     public static let stageConsoleGap: CGFloat = 20
     public static let tileSpacing: CGFloat = 20
     public static let overlayMargin: CGFloat = 14
-    public static let collapsedConsolePillSize = CGSize(width: 312, height: 34)
+    /// 与 `WorkspaceView` 收起胶囊按钮实际渲染高度（42 pt）严格一致，消除视图与模型高度差。
+    public static let collapsedConsolePillSize = CGSize(width: 312, height: 42)
     public static let soloRestorePillSize = CGSize(width: 156, height: 30)
-    public static let precisionOverlaySize = CGSize(width: 288, height: 48)
+    /// 底部常驻紧凑槽位：保证全 13 档中 Option 浮层与视频/显名/顶栏/摘要严格 0 交集，且显隐 Option 视频位移 0 pt。
+    public static let bottomUtilityHeight: CGFloat = 44
+    public static let bottomUtilityGap: CGFloat = 8
+    public static let bottomUtilityMargin: CGFloat = 12
+    public static let precisionOverlaySize = CGSize(width: 288, height: 44)
 
     public static func computeLayout(
         windowSize: CGSize,
@@ -362,7 +430,10 @@ public enum WorkspaceLayoutMetrics {
         }
 
         let effectiveStageTopY = stageTopY + max(0, topOverlayReserve)
-        let effectiveStageHeight = max(0, windowSize.height - effectiveStageTopY - stagePaddingVertical)
+        // 底部常驻预留紧凑工具底槽（64 pt），无论 Option 是否开启均不改变 stageRect 高度，
+        // 保证全 13 档 0 交集且开关 Option 对视频与显名位移严格 0 pt。
+        let bottomUtilityReserve = bottomUtilityHeight + bottomUtilityGap + bottomUtilityMargin
+        let effectiveStageHeight = max(0, windowSize.height - effectiveStageTopY - bottomUtilityReserve)
 
         let stageRect = CGRect(
             x: stagePaddingHorizontal,
@@ -376,7 +447,7 @@ public enum WorkspaceLayoutMetrics {
             let overlayWidth = min(precisionOverlaySize.width, max(180, stageWidth))
             precisionOverlayRect = CGRect(
                 x: stagePaddingHorizontal,
-                y: max(overlayMargin, windowSize.height - overlayMargin - precisionOverlaySize.height),
+                y: max(effectiveStageTopY, windowSize.height - bottomUtilityMargin - precisionOverlaySize.height),
                 width: overlayWidth,
                 height: precisionOverlaySize.height
             )
@@ -587,7 +658,7 @@ public final class OfflineWorkspaceController {
         let geometryID: UInt64
         let owner: InputOwner
         let authorizationSequence: UInt64
-        let interactionEpoch: UInt64
+        let scopeToken: InteractionScopeToken
         let downPoint: CGPoint
         let downViewport: SurfaceViewport
         var activeDragGestureID: UUID?
@@ -606,10 +677,12 @@ public final class OfflineWorkspaceController {
     public private(set) var isApplicationActive: Bool = true
     public private(set) var globalInputTargetID: UUID? = nil
     public private(set) var isConsoleCollapsed: Bool = false
-    public private(set) var activeModal: ActiveModalPresentation? = nil
+    public private(set) var activeModalsByWindow: [WorkspaceWindowID: ActiveModalPresentation] = [:]
     public private(set) var activePrecisionOverlay: ActivePrecisionOverlay? = nil
-    public private(set) var interactionEpoch: UInt64 = 0
-    public var isPrecisionPinned: Bool = false
+    public private(set) var globalInteractionEpoch: UInt64 = 0
+    public private(set) var windowInteractionEpochs: [WorkspaceWindowID: UInt64] = [.main: 0, .secondary: 0]
+    public private(set) var deviceInteractionEpochs: [UUID: UInt64] = [:]
+    public private(set) var surfaceRebindEpochs: [UUID: UInt64] = [:]
     public var isOptionPressed: Bool = false
     public var isShiftPressed: Bool = false
     public var activeInspection: PrecisionInspection? = nil
@@ -623,12 +696,84 @@ public final class OfflineWorkspaceController {
     private var selectionClickChainSuppression: (deviceID: UUID, authorizationSequence: UInt64)? = nil
     private let dragThresholdPoints: CGFloat = 6.0
 
+    public var interactionEpoch: UInt64 {
+        globalInteractionEpoch
+    }
+
+    public var activeModal: ActiveModalPresentation? {
+        activeModalsByWindow[activeWindowID] ?? activeModalsByWindow.values.first
+    }
+
     public var isModalOrPopoverPresented: Bool {
-        activeModal != nil
+        !activeModalsByWindow.isEmpty
+    }
+
+    public func isModalPresented(in windowID: WorkspaceWindowID) -> Bool {
+        activeModalsByWindow[windowID] != nil
+    }
+
+    public var isPrecisionPinned: Bool {
+        get { windows[activeWindowID]?.isPrecisionPinned ?? false }
+        set {
+            var win = windowState(for: activeWindowID)
+            win.isPrecisionPinned = newValue
+            windows[activeWindowID] = win
+        }
+    }
+
+    public func isPrecisionPinned(in windowID: WorkspaceWindowID) -> Bool {
+        windows[windowID]?.isPrecisionPinned ?? false
+    }
+
+    public func isPrecisionActive(in windowID: WorkspaceWindowID) -> Bool {
+        isPrecisionPinned(in: windowID) || (isOptionPressed && activeWindowID == windowID)
     }
 
     public var isPrecisionActive: Bool {
-        isPrecisionPinned || isOptionPressed
+        isPrecisionActive(in: activeWindowID)
+    }
+
+    public func windowInteractionEpoch(for windowID: WorkspaceWindowID) -> UInt64 {
+        windowInteractionEpochs[windowID] ?? 0
+    }
+
+    public func deviceInteractionEpoch(for deviceID: UUID) -> UInt64 {
+        deviceInteractionEpochs[deviceID] ?? 0
+    }
+
+    public func surfaceRebindEpoch(for deviceID: UUID) -> UInt64 {
+        surfaceRebindEpochs[deviceID] ?? 0
+    }
+
+    public func captureScopeToken(windowID: WorkspaceWindowID, deviceID: UUID? = nil) -> InteractionScopeToken {
+        InteractionScopeToken(
+            globalEpoch: globalInteractionEpoch,
+            windowID: windowID,
+            windowEpoch: windowInteractionEpoch(for: windowID),
+            deviceID: deviceID,
+            deviceEpoch: deviceID.map { deviceInteractionEpoch(for: $0) } ?? 0
+        )
+    }
+
+    public func isScopeTokenValid(_ token: InteractionScopeToken) -> Bool {
+        guard token.globalEpoch == globalInteractionEpoch else { return false }
+        guard token.windowEpoch == windowInteractionEpoch(for: token.windowID) else { return false }
+        if let deviceID = token.deviceID {
+            guard token.deviceEpoch == deviceInteractionEpoch(for: deviceID) else { return false }
+        }
+        return true
+    }
+
+    public func clearPrecisionOverlayIfInactive() {
+        if let overlay = activePrecisionOverlay, !isPrecisionActive(in: overlay.windowID) {
+            activePrecisionOverlay = nil
+            if overlay.windowID == .main {
+                activeInspection = nil
+            }
+        }
+        if !isPrecisionActive(in: .main) {
+            activeInspection = nil
+        }
     }
 
     public var deviceA: OfflineDemoDevice { devices.first { $0.role == .deviceA }! }
@@ -775,7 +920,8 @@ public final class OfflineWorkspaceController {
         bindingGeneration: UInt64,
         deviceID: UUID
     ) -> SurfaceBindingKey {
-        interactionEpoch &+= 1
+        // 仅递增单设备代次（②A），避免重绑设备 B 或 C 误打断设备 A 的活跃按压。
+        deviceInteractionEpochs[deviceID, default: 0] &+= 1
         let key = SurfaceBindingKey(
             windowID: windowID.rawValue,
             surfaceID: surfaceID,
@@ -883,28 +1029,45 @@ public final class OfflineWorkspaceController {
         )
     }
 
-    // MARK: - 撤权、弹层归属、焦点与窗口生命周期（FLYN-004 / FLYN-005 / P1-2 / P1-3）
+    // MARK: - 撤权、弹层归属、焦点与窗口生命周期（FLYN-004 / FLYN-005 / P0-R2-1 / P1-R2-2）
 
-    /// 设置或关闭弹层/面板：打开弹层时同步撤销全局输入权并阻断画布指针输入；关闭时不自动恢复输入权。
+    /// 设置或关闭弹层/面板（按窗口隔离归属）：
+    /// - 打开弹层时同步推进该窗口代次、撤销全局输入权并阻断该归属窗的画布指针与快捷键；
+    /// - 关闭时不自动恢复输入权；传 `nil` 清空全部弹层（或用 `dismissModal(in:)` 仅关闭单窗弹层）。
     public func setModalPresentation(_ modal: ActiveModalPresentation?) {
         if let modal {
-            interactionEpoch &+= 1
+            windowInteractionEpochs[modal.ownerWindow, default: 0] &+= 1
+            activeModalsByWindow[modal.ownerWindow] = modal
             revokeGlobalInputTargetSynchronously(
                 reason: "打开弹层（\(modal.kind.rawValue) · \(modal.ownerWindow.rawValue)）",
                 endActiveGestureIfTrusted: true
             )
-            activeModal = modal
+            if activePrecisionOverlay?.windowID == modal.ownerWindow {
+                activePrecisionOverlay = nil
+                if modal.ownerWindow == .main {
+                    activeInspection = nil
+                }
+            }
         } else {
-            activeModal = nil
+            activeModalsByWindow.removeAll()
         }
     }
 
+    public func dismissModal(in windowID: WorkspaceWindowID) {
+        activeModalsByWindow.removeValue(forKey: windowID)
+    }
+
     /// 同步立即撤销当前全局输入目标授权（用于切副窗、点 C、进总览、打开弹层、应用失焦、掉线、单机切目标等场景）。
+    /// - Parameter bumpGlobalEpoch: 外部/抢占撤权传 `true` 以作废队列中所有抢占前入队的旧事件；
+    ///   正常队列内首击切目标时传 `false`（仅撤销旧设备许可并递增旧设备单路代次，不误杀同序列合法后续抬起/点击）。
     public func revokeGlobalInputTargetSynchronously(
         reason: String,
-        endActiveGestureIfTrusted: Bool = true
+        endActiveGestureIfTrusted: Bool = true,
+        bumpGlobalEpoch: Bool = true
     ) {
-        interactionEpoch &+= 1
+        if bumpGlobalEpoch {
+            globalInteractionEpoch &+= 1
+        }
         activePress = nil
         selectionClickChainSuppression = nil
         let targetID = globalInputTargetID
@@ -913,6 +1076,7 @@ public final class OfflineWorkspaceController {
         activeInspection = nil
         activePrecisionOverlay = nil
         if let targetID, let dev = device(withID: targetID) {
+            deviceInteractionEpochs[targetID, default: 0] &+= 1
             inputRouter.cancelActiveGesture(forDevice: targetID, channelTrusted: endActiveGestureIfTrusted)
             let newAuthSeq = dev.session.revokeAuthorizationSynchronously(endActiveGestureIfTrusted: endActiveGestureIfTrusted)
             timeline.record(
@@ -929,67 +1093,109 @@ public final class OfflineWorkspaceController {
         reason: String,
         endActiveGestureIfTrusted: Bool = true
     ) async {
-        // 先在任何 await 前同步清零状态、递增 interactionEpoch 并原子撤权 permitBox，消除并发复活窗口（P1-2）。
         revokeGlobalInputTargetSynchronously(
             reason: reason,
             endActiveGestureIfTrusted: endActiveGestureIfTrusted
         )
     }
 
-    /// 窗口激活切换：切到副窗立即同步取消手势并撤权；回到主窗不自动恢复先前输入权。
-    public func activateWindow(_ windowID: WorkspaceWindowID) async {
+    /// 同步更新活动窗口（① / P0-R2-1）：切窗瞬间即更新 `activeWindowID` 并推进 `globalInteractionEpoch`，
+    /// 消除队列未消费前旧窗口 ID 被冻结或主→副→主快速来回复活旧事件的窗口。
+    public func setActiveWindowSynchronously(_ windowID: WorkspaceWindowID) {
         let previous = activeWindowID
+        if previous != windowID {
+            globalInteractionEpoch &+= 1
+        }
         activeWindowID = windowID
         if windowID == .secondary {
             revokeGlobalInputTargetSynchronously(reason: "切换至副窗口（仅投屏工作区）", endActiveGestureIfTrusted: true)
         } else if previous != windowID {
-            // 回到主窗：绝不自动恢复先前输入目标，并同步清理残留按压与悬停。
-            interactionEpoch &+= 1
             activePress = nil
-            activePrecisionOverlay = nil
-            activeInspection = nil
+            if activePrecisionOverlay?.windowID != windowID {
+                activePrecisionOverlay = nil
+            }
+            if !isPrecisionActive(in: .main) {
+                activeInspection = nil
+            }
+        }
+    }
+
+    /// 窗口激活切换：切到副窗立即同步取消手势并撤权；回到主窗不自动恢复先前输入权。
+    public func activateWindow(_ windowID: WorkspaceWindowID) async {
+        setActiveWindowSynchronously(windowID)
+    }
+
+    /// 同步更新应用激活态（① / P0-R2-1）：失焦瞬间置 `isApplicationActive = false` 并撤权；
+    /// 失焦再重聚焦时亦推进 `globalInteractionEpoch`，防止失焦前入队的旧事件复活。
+    public func setApplicationActiveSynchronously(_ active: Bool) {
+        let changed = (isApplicationActive != active)
+        isApplicationActive = active
+        if !active {
+            revokeGlobalInputTargetSynchronously(reason: "应用失焦", endActiveGestureIfTrusted: true)
+        } else if changed {
+            globalInteractionEpoch &+= 1
         }
     }
 
     /// 应用失焦或重获焦点：失焦立即同步取消手势并撤权，重获焦点不自动恢复。
     public func setApplicationActive(_ active: Bool) async {
-        isApplicationActive = active
-        if !active {
-            revokeGlobalInputTargetSynchronously(reason: "应用失焦", endActiveGestureIfTrusted: true)
+        setApplicationActiveSynchronously(active)
+    }
+
+    /// 供协调器同步抢占入口在入队瞬间立即失效旧指针/旧快捷键（P0-R2-1）。
+    public func prepareLayoutModeSynchronously(_ mode: WorkspaceLayoutMode, in windowID: WorkspaceWindowID) {
+        windowInteractionEpochs[windowID, default: 0] &+= 1
+        cancelActivePress(in: windowID)
+        if mode == .overview {
+            var state = windowState(for: windowID)
+            state.layoutMode = .overview
+            state.soloDeviceID = nil
+            state.preSoloLayoutMode = nil
+            windows[windowID] = state
+            if windowID == .main || globalInputTargetDevice?.displayGroupID == windowID.displayGroupID {
+                revokeGlobalInputTargetSynchronously(reason: "进入总览模式（同步抢占撤权）", endActiveGestureIfTrusted: true)
+            }
         }
     }
 
+    /// 供协调器单机切换同步抢占入口立即推进该窗代次并撤权（P0-R2-1）。
+    public func prepareToggleSoloSynchronously(in windowID: WorkspaceWindowID) {
+        windowInteractionEpochs[windowID, default: 0] &+= 1
+        cancelActivePress(in: windowID)
+        revokeGlobalInputTargetSynchronously(reason: "单机放大切换（同步抢占撤权）", endActiveGestureIfTrusted: true)
+    }
+
     /// 关闭副窗口：将 C 保持仅投屏只读迁至主窗口末尾，A/B 会话代次与计数绝不重置。
+    /// P1-R2-2：必须在改写 `displayGroupID` 与任何 `await` 之前清空旧窗绑定并递增 `surfaceRebindEpochs[C]`，
+    /// 绝不在 `await` 恢复后抹除新窗口已注册的 `SurfaceBindingKey`。
     public func closeSecondaryWindow() async {
         var secondaryState = windowState(for: .secondary)
         guard secondaryState.isOpen else { return }
-        interactionEpoch &+= 1
+        windowInteractionEpochs[.secondary, default: 0] &+= 1
         secondaryState.isOpen = false
         secondaryState.soloDeviceID = nil
         secondaryState.preSoloLayoutMode = nil
         windows[.secondary] = secondaryState
 
-        if activeModal?.ownerWindow == .secondary {
-            activeModal = nil
-        }
+        activeModalsByWindow.removeValue(forKey: .secondary)
         if activePrecisionOverlay?.windowID == .secondary {
             activePrecisionOverlay = nil
-            activeInspection = nil
         }
         if activeWindowID == .secondary {
-            revokeGlobalInputTargetSynchronously(reason: "关闭副窗口", endActiveGestureIfTrusted: true)
-            activeWindowID = .main
+            setActiveWindowSynchronously(.main)
         }
 
         if let cIndex = devices.firstIndex(where: { $0.role == .deviceC }) {
+            let cID = devices[cIndex].id
+            // P1-R2-2：先在修改 displayGroupID 与 await 前同步清理旧副窗绑定，绝不在 await 后误清主窗新绑定！
+            clearDevicePresentationForRebindSynchronously(cID)
+
             var cDevice = devices.remove(at: cIndex)
             cDevice.displayGroupID = DisplayGroup.mainDisplayID
             // 放在主窗口设备列表末尾。
             devices.append(cDevice)
             await registry.assign(deviceID: cDevice.id, toDisplay: DisplayGroup.mainDisplayID)
             await cDevice.session.setDisplayGroup(DisplayGroup.mainDisplayID)
-            cDevice.session.clearPresentationCredentialSynchronously(clearExpectedBinding: true, cancelGesture: true)
-            surfaceBindingsByDevice.removeValue(forKey: cDevice.id)
 
             timeline.record(
                 deviceID: cDevice.id,
@@ -1004,7 +1210,7 @@ public final class OfflineWorkspaceController {
 
     /// 重新打开副窗口：显式将同一台设备 C 移回副窗口（仍保持仅投屏），
     /// 清除主窗中已不可见的 C 浏览/单机引用与残留浮层，A/B 会话与计数绝不重置。
-    /// - Parameter isColdStart: 冷启动打开副窗时置 true，确保不弹出“副窗口已重开”横幅。
+    /// P1-R2-2：在改写 `displayGroupID` 与任何 `await` 之前清空旧主窗绑定，绝不在 `await` 恢复后抹除新副窗绑定。
     public func reopenSecondaryWindow(isColdStart: Bool = false) async {
         var secondaryState = windowState(for: .secondary)
         let cCurrentlyInSecondary = deviceC.displayGroupID == WorkspaceWindowID.secondaryDisplayID
@@ -1018,20 +1224,20 @@ public final class OfflineWorkspaceController {
             return
         }
 
-        interactionEpoch &+= 1
+        windowInteractionEpochs[.secondary, default: 0] &+= 1
         secondaryState.isOpen = true
         secondaryState.soloDeviceID = nil
         secondaryState.preSoloLayoutMode = nil
 
         if let cIndex = devices.firstIndex(where: { $0.role == .deviceC }) {
+            let cID = devices[cIndex].id
+            // P1-R2-2：先在修改 displayGroupID 与 await 前同步清理旧主窗绑定，保留过渡期新副窗绑定！
+            clearDevicePresentationForRebindSynchronously(cID)
+
             devices[cIndex].displayGroupID = WorkspaceWindowID.secondaryDisplayID
             let cDevice = devices[cIndex]
             secondaryState.browsedDeviceID = cDevice.id
-            await registry.upsertDisplay(id: WorkspaceWindowID.secondaryDisplayID, name: "副窗口", isMain: false)
-            await registry.assign(deviceID: cDevice.id, toDisplay: WorkspaceWindowID.secondaryDisplayID)
-            await cDevice.session.setDisplayGroup(WorkspaceWindowID.secondaryDisplayID)
-            cDevice.session.clearPresentationCredentialSynchronously(clearExpectedBinding: true, cancelGesture: true)
-            surfaceBindingsByDevice.removeValue(forKey: cDevice.id)
+            windows[.secondary] = secondaryState
 
             if var mainState = windows[.main] {
                 var mainChanged = false
@@ -1058,6 +1264,10 @@ public final class OfflineWorkspaceController {
                 activeInspection = nil
             }
 
+            await registry.upsertDisplay(id: WorkspaceWindowID.secondaryDisplayID, name: "副窗口", isMain: false)
+            await registry.assign(deviceID: cDevice.id, toDisplay: WorkspaceWindowID.secondaryDisplayID)
+            await cDevice.session.setDisplayGroup(WorkspaceWindowID.secondaryDisplayID)
+
             if !isColdStart {
                 timeline.record(
                     deviceID: cDevice.id,
@@ -1068,15 +1278,15 @@ public final class OfflineWorkspaceController {
                 )
                 lastStatusMessage = "副窗口已重开：演示 C 已移回副窗口（仅投屏）"
             }
+        } else {
+            windows[.secondary] = secondaryState
         }
-
-        windows[.secondary] = secondaryState
     }
 
     // MARK: - 布局切换、缩放与快捷键（限活动窗 + 焦点优先 + Muse ②）
 
     public func setLayoutMode(_ mode: WorkspaceLayoutMode, in windowID: WorkspaceWindowID) async {
-        interactionEpoch &+= 1
+        windowInteractionEpochs[windowID, default: 0] &+= 1
         var state = windowState(for: windowID)
         let previousSolo = state.soloDeviceID
         state.layoutMode = mode
@@ -1087,7 +1297,6 @@ public final class OfflineWorkspaceController {
             clearDevicePresentationForRebindSynchronously(previousSolo)
         }
         if mode == .overview {
-            // 进入总览立即取消手势并同步撤销全局输入权。
             if windowID == .main || globalInputTargetDevice?.displayGroupID == windowID.displayGroupID {
                 revokeGlobalInputTargetSynchronously(reason: "进入总览模式（全程只导航）", endActiveGestureIfTrusted: true)
             }
@@ -1101,7 +1310,7 @@ public final class OfflineWorkspaceController {
 
         if let currentSolo = state.soloDeviceID,
            explicitDeviceID == nil || explicitDeviceID == currentSolo {
-            interactionEpoch &+= 1
+            windowInteractionEpochs[windowID, default: 0] &+= 1
             if let prevLayout = state.preSoloLayoutMode {
                 state.layoutMode = prevLayout
                 state.preSoloLayoutMode = nil
@@ -1125,7 +1334,7 @@ public final class OfflineWorkspaceController {
         }
 
         guard let targetID else { return }
-        interactionEpoch &+= 1
+        windowInteractionEpochs[windowID, default: 0] &+= 1
         if state.soloDeviceID == nil {
             state.preSoloLayoutMode = state.layoutMode
         }
@@ -1136,8 +1345,6 @@ public final class OfflineWorkspaceController {
         state.browsedDeviceID = targetID
         windows[windowID] = state
 
-        // Muse ②：进入或切换单机放大必须先撤权、同步画布与目标、清空目标旧绑定与旧呈现凭据，
-        // 禁止沿用平铺旧回执，须等待新单机绑定真实呈现后再允许选中。
         revokeGlobalInputTargetSynchronously(reason: "单机放大目标切换，等待新画布绑定真实呈现", endActiveGestureIfTrusted: true)
         clearDevicePresentationForRebindSynchronously(targetID)
     }
@@ -1145,7 +1352,7 @@ public final class OfflineWorkspaceController {
     public func escapeRestore(in windowID: WorkspaceWindowID) {
         var state = windowState(for: windowID)
         if let exitedSolo = state.soloDeviceID {
-            interactionEpoch &+= 1
+            windowInteractionEpochs[windowID, default: 0] &+= 1
             state.soloDeviceID = nil
             if let prevLayout = state.preSoloLayoutMode {
                 state.layoutMode = prevLayout
@@ -1155,20 +1362,20 @@ public final class OfflineWorkspaceController {
             revokeGlobalInputTargetSynchronously(reason: "Esc 退出单机放大还原原布局", endActiveGestureIfTrusted: true)
             clearDevicePresentationForRebindSynchronously(exitedSolo)
         } else if state.layoutMode == .overview {
-            interactionEpoch &+= 1
+            windowInteractionEpochs[windowID, default: 0] &+= 1
             state.layoutMode = .tile
             windows[windowID] = state
-        } else if isPrecisionPinned {
-            isPrecisionPinned = false
-            activeInspection = nil
-            activePrecisionOverlay = nil
+        } else if state.isPrecisionPinned {
+            state.isPrecisionPinned = false
+            windows[windowID] = state
+            clearPrecisionOverlayIfInactive()
         } else if abs(state.zoomScale - 1.0) > 0.01 {
             resetZoom(in: windowID)
         }
     }
 
     public func adjustZoom(delta: Double, in windowID: WorkspaceWindowID) {
-        interactionEpoch &+= 1
+        windowInteractionEpochs[windowID, default: 0] &+= 1
         cancelActivePress(in: windowID)
         var state = windowState(for: windowID)
         state.zoomScale = min(3.0, max(0.5, state.zoomScale + delta))
@@ -1176,7 +1383,7 @@ public final class OfflineWorkspaceController {
     }
 
     public func resetZoom(in windowID: WorkspaceWindowID) {
-        interactionEpoch &+= 1
+        windowInteractionEpochs[windowID, default: 0] &+= 1
         cancelActivePress(in: windowID)
         var state = windowState(for: windowID)
         state.zoomScale = 1.0
@@ -1184,6 +1391,7 @@ public final class OfflineWorkspaceController {
     }
 
     /// 显式切换输入/浏览目标（例如控制台点击列表项或键盘左右键）。
+    /// ① 强守卫：仅当 `activeWindowID == windowID` 时才允许授予全局输入权，绝不给后台窗口设备授输入权。
     public func selectDeviceExplicitly(_ deviceID: UUID?, in windowID: WorkspaceWindowID) async {
         guard let deviceID, let dev = device(withID: deviceID) else {
             revokeGlobalInputTargetSynchronously(reason: "清空目标选中", endActiveGestureIfTrusted: true)
@@ -1198,18 +1406,24 @@ public final class OfflineWorkspaceController {
         }
         windows[windowID] = win
 
-        // Muse ②：单机模式经方向键或控制台列表切到另一台设备时，先同步撤权、同步切换单机画面与目标，
-        // 并清空目标旧绑定/旧呈现凭据，严禁沿用旧平铺回执直接授予输入权，必须等待新单机绑定真实呈现。
         if switchingSoloTarget {
+            windowInteractionEpochs[windowID, default: 0] &+= 1
             revokeGlobalInputTargetSynchronously(reason: "单机模式切换目标至 \(dev.watermarkID)，等待新画布绑定真实呈现", endActiveGestureIfTrusted: true)
             clearDevicePresentationForRebindSynchronously(deviceID)
             lastStatusMessage = "已切换单机画面至 \(dev.displayName)，等待新帧呈现后再选定控制"
             return
         }
 
-        // 总览模式、仅投屏设备、弹层打开或副窗口内绝不授予全局输入权。
-        if win.layoutMode == .overview || isModalOrPopoverPresented || dev.isPermanentlyViewOnly || dev.session.currentSnapshot.isViewOnly || windowID == .secondary {
-            revokeGlobalInputTargetSynchronously(reason: "浏览非可控目标或处于总览模式", endActiveGestureIfTrusted: true)
+        // 总览模式、仅投屏设备、该窗弹层打开、副窗口或非当前活动窗绝不授予全局输入权。
+        if win.layoutMode == .overview
+            || isModalPresented(in: windowID)
+            || activeWindowID != windowID
+            || dev.isPermanentlyViewOnly
+            || dev.session.currentSnapshot.isViewOnly
+            || windowID == .secondary {
+            if activeWindowID == windowID || globalInputTargetID == deviceID {
+                revokeGlobalInputTargetSynchronously(reason: "浏览非可控目标、处于总览或非当前活动窗口", endActiveGestureIfTrusted: true)
+            }
             if dev.isPermanentlyViewOnly || dev.session.currentSnapshot.isViewOnly {
                 lastStatusMessage = "仅投屏模式已阻断输入"
             }
@@ -1220,11 +1434,12 @@ public final class OfflineWorkspaceController {
             return
         }
 
-        revokeGlobalInputTargetSynchronously(reason: "切换全局输入目标", endActiveGestureIfTrusted: true)
-        let epochBeforeGrant = interactionEpoch
+        revokeGlobalInputTargetSynchronously(reason: "切换全局输入目标", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
+        let scopeBeforeGrant = captureScopeToken(windowID: windowID, deviceID: deviceID)
 
         guard isApplicationActive,
-              !isModalOrPopoverPresented,
+              activeWindowID == windowID,
+              !isModalPresented(in: windowID),
               !dev.recoveryPhase.isFrozen,
               dev.session.currentSnapshot.canAcceptTouchControl else {
             lastStatusMessage = "目标设备尚未完成有效呈现或控制未就绪，暂未授予输入权"
@@ -1234,17 +1449,19 @@ public final class OfflineWorkspaceController {
         if let hook = onBeforeAuthorizationAwait {
             await hook()
         }
-        guard interactionEpoch == epochBeforeGrant,
+        guard isScopeTokenValid(scopeBeforeGrant),
               isApplicationActive,
-              !isModalOrPopoverPresented,
+              activeWindowID == windowID,
+              !isModalPresented(in: windowID),
               !dev.recoveryPhase.isFrozen else {
             return
         }
 
         if let authSeq = await dev.session.grantInputAuthorization(owner: .localUser) {
-            guard interactionEpoch == epochBeforeGrant,
+            guard isScopeTokenValid(scopeBeforeGrant),
                   isApplicationActive,
-                  !isModalOrPopoverPresented,
+                  activeWindowID == windowID,
+                  !isModalPresented(in: windowID),
                   !dev.recoveryPhase.isFrozen else {
                 _ = dev.session.revokeAuthorizationSynchronously(endActiveGestureIfTrusted: false)
                 return
@@ -1262,14 +1479,15 @@ public final class OfflineWorkspaceController {
         }
     }
 
-    /// 活动窗口作用域快捷键路由（焦点按钮、文本输入、菜单及弹层优先；副窗 `C` 键不得改变主窗）。
+    /// 活动窗口作用域快捷键路由（按窗弹层/焦点按钮/文本/菜单优先；主副窗 `M` 键独立；副窗 `C` 键不得改变主窗）。
     @discardableResult
     public func handleShortcut(
         _ action: WorkspaceShortcutAction,
         focus: ShortcutFocusState = .canvas,
         in explicitWindowID: WorkspaceWindowID? = nil
     ) async -> ShortcutDispatchOutcome {
-        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || isModalOrPopoverPresented {
+        let targetWindow = explicitWindowID ?? activeWindowID
+        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || isModalPresented(in: targetWindow) {
             return .ignoredForFocusedControl
         }
         if focus.isButtonOrControlFocused {
@@ -1281,7 +1499,6 @@ public final class OfflineWorkspaceController {
             }
         }
 
-        let targetWindow = explicitWindowID ?? activeWindowID
         let winState = windowState(for: targetWindow)
         guard winState.isOpen else {
             return .ignoredWindowClosed
@@ -1315,11 +1532,11 @@ public final class OfflineWorkspaceController {
             }
             isConsoleCollapsed.toggle()
         case .togglePrecision:
-            isPrecisionPinned.toggle()
-            if !isPrecisionActive {
-                activeInspection = nil
-                activePrecisionOverlay = nil
-            }
+            // ④：M 键仅切换当前目标窗口自身的 isPrecisionPinned，绝不跨窗串扰。
+            var updated = windowState(for: targetWindow)
+            updated.isPrecisionPinned.toggle()
+            windows[targetWindow] = updated
+            clearPrecisionOverlayIfInactive()
         }
         return .handled(windowID: targetWindow)
     }
@@ -1366,15 +1583,15 @@ public final class OfflineWorkspaceController {
             return .rejected(deviceID, .transportDisconnected)
         }
 
-        // 0. 弹层打开时分发层直接阻断指针输入（P1-3）。
-        if isModalOrPopoverPresented {
+        // 0. 该窗口弹层打开时分发层直接阻断指针输入（P1-3 / ④）。
+        if isModalPresented(in: windowID) {
             activePress = .blockedNotReady(deviceID: deviceID, reason: "弹层已打开，已阻断画布输入")
             return .blockedNotReady(deviceID, reason: "弹层已打开，已阻断画布输入")
         }
 
         // 若窗口切换，先执行窗口激活边界（切到副窗立即撤权；切回主窗不自动恢复）。
         if activeWindowID != windowID {
-            await activateWindow(windowID)
+            setActiveWindowSynchronously(windowID)
         }
 
         let snapshot = dev.session.currentSnapshot
@@ -1436,15 +1653,15 @@ public final class OfflineWorkspaceController {
 
         // 5. 未选中该设备（或无有效授权）：首击只选中并授予新授权序号，记录同连击抑制（clickCount > 1 仍只选不发）。
         if globalInputTargetID != deviceID || !snapshot.isInputAuthorized {
-            revokeGlobalInputTargetSynchronously(reason: "首击切换目标至 \(dev.watermarkID)", endActiveGestureIfTrusted: true)
-            let epochBeforeGrant = interactionEpoch
+            revokeGlobalInputTargetSynchronously(reason: "首击切换目标至 \(dev.watermarkID)", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
+            let scopeBeforeGrant = captureScopeToken(windowID: windowID, deviceID: deviceID)
 
             if let hook = onBeforeAuthorizationAwait {
                 await hook()
             }
-            guard interactionEpoch == epochBeforeGrant,
+            guard isScopeTokenValid(scopeBeforeGrant),
                   isApplicationActive,
-                  !isModalOrPopoverPresented,
+                  !isModalPresented(in: windowID),
                   activeWindowID == windowID,
                   !dev.recoveryPhase.isFrozen,
                   surfaceBindingsByDevice[deviceID] == expectedBinding else {
@@ -1457,10 +1674,10 @@ public final class OfflineWorkspaceController {
                 return .blockedNotReady(deviceID, reason: "无法授予输入权")
             }
 
-            // 异步授予返回后再次核对交互代次与边界，严禁在失焦/切窗/弹层/缩放/重绑后复活授权（P0-2）。
-            guard interactionEpoch == epochBeforeGrant,
+            // 异步授予返回后再次核对三层作用域代次与边界，严禁在失焦/切窗/弹层/缩放/重绑后复活授权（P0-2 / P0-R2-1）。
+            guard isScopeTokenValid(scopeBeforeGrant),
                   isApplicationActive,
-                  !isModalOrPopoverPresented,
+                  !isModalPresented(in: windowID),
                   activeWindowID == windowID,
                   !dev.recoveryPhase.isFrozen,
                   surfaceBindingsByDevice[deviceID] == expectedBinding else {
@@ -1506,7 +1723,7 @@ public final class OfflineWorkspaceController {
             }
         }
 
-        // 6. 已选中且授权有效：在按下时固定目标、绑定、代次、几何、操作者、授权序号与当前交互代次。
+        // 6. 已选中且授权有效：在按下时固定目标、绑定、代次、几何、操作者、授权序号与三层作用域令牌。
         let armed = ArmedPress(
             deviceID: deviceID,
             windowID: windowID,
@@ -1515,7 +1732,7 @@ public final class OfflineWorkspaceController {
             geometryID: geometryFrame.geometryID,
             owner: owner,
             authorizationSequence: snapshot.authorizationSequence,
-            interactionEpoch: interactionEpoch,
+            scopeToken: captureScopeToken(windowID: windowID, deviceID: deviceID),
             downPoint: viewPoint,
             downViewport: viewport,
             activeDragGestureID: nil
@@ -1549,8 +1766,8 @@ public final class OfflineWorkspaceController {
             // FLYN-004 / FLYN-005：首击（含同连击拖动）不发送任何控制。
             return .selectedOnly(target, authorizationSequence: device(withID: target)?.session.currentSnapshot.authorizationSequence ?? 0)
         case .armed(var armed):
-            guard !isModalOrPopoverPresented,
-                  armed.interactionEpoch == interactionEpoch,
+            guard !isModalPresented(in: armed.windowID),
+                  isScopeTokenValid(armed.scopeToken),
                   armed.downViewport == viewport else {
                 if armed.activeDragGestureID != nil {
                     inputRouter.cancelActiveGesture(forDevice: armed.deviceID, channelTrusted: false)
@@ -1631,8 +1848,8 @@ public final class OfflineWorkspaceController {
             // FLYN-004 / FLYN-005：首击（含拖动抬起、同连击）只选中，绝不下发。
             return .selectedOnly(target, authorizationSequence: device(withID: target)?.session.currentSnapshot.authorizationSequence ?? 0)
         case .armed(let armed):
-            guard !isModalOrPopoverPresented,
-                  armed.interactionEpoch == interactionEpoch,
+            guard !isModalPresented(in: armed.windowID),
+                  isScopeTokenValid(armed.scopeToken),
                   armed.downViewport == viewport else {
                 if armed.activeDragGestureID != nil {
                     inputRouter.cancelActiveGesture(forDevice: armed.deviceID, channelTrusted: false)
@@ -1685,17 +1902,17 @@ public final class OfflineWorkspaceController {
         }
     }
 
-    // MARK: - 模拟掉线/恢复、旋转与精准坐标检查
+    // MARK: - 模拟掉线/恢复、旋转与精准坐标检查（②A 跨路隔离 + ④ 恢复幂等 + P1-R2-3）
 
-    /// 模拟设备掉线（如演示 B）：仅冻结目标设备、递增其会话代次、清空其呈现凭据并撤销授权，
-    /// 保留累计计数，绝不影响其他设备（如 A）。
+    /// 模拟设备掉线（如演示 B）：仅递增目标设备单路代次、冻结目标设备、递增其会话代次、清空其呈现凭据，
+    /// 仅当全局目标为该设备时撤权；绝不递增全局 `globalInteractionEpoch`，绝不打断其他设备（如 A）的活跃手势。
     public func simulateDisconnect(deviceID: UUID, reason: String = "模拟连接中断") async {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return }
-        interactionEpoch &+= 1
+        deviceInteractionEpochs[deviceID, default: 0] &+= 1
         devices[idx].recoveryPhase = .disconnectedFrozen
         invalidateActivePressIfMatches(deviceID: deviceID)
         if globalInputTargetID == deviceID {
-            revokeGlobalInputTargetSynchronously(reason: reason, endActiveGestureIfTrusted: false)
+            revokeGlobalInputTargetSynchronously(reason: reason, endActiveGestureIfTrusted: false, bumpGlobalEpoch: false)
         }
         let dev = devices[idx]
         _ = await dev.session.invalidateSessionAndBeginReconnect(
@@ -1713,19 +1930,23 @@ public final class OfflineWorkspaceController {
         lastStatusMessage = "\(dev.displayName) 已模拟掉线并冻结，其余设备不受影响"
     }
 
-    /// 模拟设备恢复（如演示 B）：使用新代次生产新帧元数据（不伪造 presentedAt），
-    /// 保持 `.recoveringAwaitingPresentation(targetGeneration:)` 冻结态直至匹配新代次与当前绑定的新帧实际呈现后才解除冻结；
-    /// 解除冻结后亦不自动选中，须由用户重新点击选定。
+    /// 模拟设备恢复（如演示 B）：仅允许从 `.disconnectedFrozen` 发起恢复（④ 防重复点击恢复幂等空操作）；
+    /// 仅递增该设备单路代次，保持 `.recoveringAwaitingPresentation(targetGeneration:)` 冻结态直至匹配新代次与当前绑定的新帧实际呈现后才解除冻结。
     @discardableResult
     public func simulateRecover(deviceID: UUID, produceMetadataFrame: Bool = true) async -> FrameSnapshot? {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return nil }
+        guard case .disconnectedFrozen = devices[idx].recoveryPhase else {
+            return nil
+        }
+        deviceInteractionEpochs[deviceID, default: 0] &+= 1
         let dev = devices[idx]
         let newKey = await dev.session.currentSessionKey()
         devices[idx].recoveryPhase = .recoveringAwaitingPresentation(targetGeneration: newKey.generation)
         var frame: FrameSnapshot? = nil
         if produceMetadataFrame {
-            let fid = devices[idx].nextFrameID
-            devices[idx].nextFrameID &+= 1
+            let minNextFrameID = (dev.session.currentSnapshot.latestFrame?.frameID ?? 0) &+ 1
+            let fid = max(devices[idx].nextFrameID, minNextFrameID)
+            devices[idx].nextFrameID = fid &+ 1
             frame = await dev.session.acceptFrameMetadata(
                 session: newKey,
                 frameID: fid,
@@ -1749,11 +1970,12 @@ public final class OfflineWorkspaceController {
         return frame
     }
 
-    /// 旋转设备方向 90°：递增 geometryID、清空旧呈现凭据、取消进行中手势并撤销原按压。
+    /// 旋转设备方向 90°：仅递增目标设备单路代次与会话 geometryID、清空该设备旧呈现凭据与手势，
+    /// 绝不递增全局代次打断其他设备（如 A）的活跃按压（②A / P1-R2-3）。
     @discardableResult
     public func rotateDevice(_ deviceID: UUID) async -> FrameSnapshot? {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return nil }
-        interactionEpoch &+= 1
+        deviceInteractionEpochs[deviceID, default: 0] &+= 1
         let nextOrientation = devices[idx].orientation.nextClockwise
         devices[idx].orientation = nextOrientation
         invalidateActivePressIfMatches(deviceID: deviceID)
@@ -1761,13 +1983,16 @@ public final class OfflineWorkspaceController {
 
         let dev = devices[idx]
         let key = await dev.session.currentSessionKey()
-        let fid = devices[idx].nextFrameID
-        devices[idx].nextFrameID &+= 1
+        // P1-R2-3：确保旋转元数据帧号严格大于会话当前最新帧号，使旋转前在途旧帧必因 frameID/geometryID 落后被拒收。
+        let minNextFrameID = (dev.session.currentSnapshot.latestFrame?.frameID ?? 0) &+ 1
+        let fid = max(devices[idx].nextFrameID, minNextFrameID)
+        devices[idx].nextFrameID = fid &+ 1
         let frame = await dev.session.acceptFrameMetadata(
             session: key,
             frameID: fid,
             sourceSize: dev.nativeSize,
             orientation: nextOrientation,
+            expectedGeometryID: nil,
             receivedAtNanoseconds: clock.nowNanoseconds()
         )
         timeline.record(
@@ -1781,27 +2006,30 @@ public final class OfflineWorkspaceController {
         return frame
     }
 
-    /// Option / 精准模式在当前窗口就地显示视频坐标（控制栏收起与副窗 C 悬停均可用；仅报告视频像素坐标，不声称光学放大镜或实机标定）。
+    /// Option / 精准模式在当前窗口就地显示视频坐标（按窗口隔离作用域，副窗 C 坐标绝不串显到主窗控制台）。
     public func updatePrecisionHover(
         in windowID: WorkspaceWindowID,
         on deviceID: UUID,
         viewPoint: CGPoint?,
         viewport: SurfaceViewport
     ) {
-        guard isPrecisionActive,
-              !isModalOrPopoverPresented,
+        guard isPrecisionActive(in: windowID),
+              !isModalPresented(in: windowID),
               let viewPoint,
               let dev = device(withID: deviceID),
               dev.displayGroupID == windowID.displayGroupID,
               let frame = dev.session.currentSnapshot.latestFrame,
               let inspection = CoordinateMapper.inspect(viewPoint: viewPoint, viewport: viewport, frame: frame) else {
-            if activeInspection != nil || activePrecisionOverlay != nil {
-                activeInspection = nil
+            if activePrecisionOverlay?.windowID == windowID {
                 activePrecisionOverlay = nil
+            }
+            if windowID == .main {
+                activeInspection = nil
             }
             return
         }
-        activeInspection = inspection
+        // ④：主窗控制台读数 `activeInspection` 仅接受来自 `.main` 的坐标，彻底隔绝副窗 C 跨窗串显。
+        activeInspection = (windowID == .main) ? inspection : nil
         activePrecisionOverlay = ActivePrecisionOverlay(
             windowID: windowID,
             deviceID: dev.id,
@@ -1862,6 +2090,8 @@ public final class OfflineWorkspaceController {
 
     private func clearDevicePresentationForRebindSynchronously(_ deviceID: UUID) {
         surfaceBindingsByDevice.removeValue(forKey: deviceID)
+        surfaceRebindEpochs[deviceID, default: 0] &+= 1
+        deviceInteractionEpochs[deviceID, default: 0] &+= 1
         invalidateActivePressIfMatches(deviceID: deviceID)
         if let dev = device(withID: deviceID) {
             dev.session.clearPresentationCredentialSynchronously(clearExpectedBinding: true, cancelGesture: true)

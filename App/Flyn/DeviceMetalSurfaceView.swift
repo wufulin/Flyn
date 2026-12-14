@@ -15,6 +15,7 @@ final class InteractiveMetalHostView: NSView {
     private(set) var boundDeviceID: UUID
     private(set) var boundWindowID: WorkspaceWindowID
     private(set) var frameSlot: LatestFrameSlot
+    private(set) var boundRebindEpoch: UInt64
     private(set) var bindingGeneration: UInt64 = 1
     private(set) var currentBindingKey: SurfaceBindingKey
 
@@ -39,12 +40,14 @@ final class InteractiveMetalHostView: NSView {
         windowID: WorkspaceWindowID,
         deviceID: UUID,
         frameSlot: LatestFrameSlot,
+        rebindEpoch: UInt64 = 0,
         onBindSurface: SurfaceBindCallback?,
         onFramePresented: (@Sendable (PresentationReceipt) -> Void)?
     ) {
         self.boundWindowID = windowID
         self.boundDeviceID = deviceID
         self.frameSlot = frameSlot
+        self.boundRebindEpoch = rebindEpoch
         self.onBindSurface = onBindSurface
         self.onFramePresented = onFramePresented
 
@@ -111,30 +114,43 @@ final class InteractiveMetalHostView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 修复 SwiftUI 复用 NSView 时未重绑帧槽与初始化/重绑先后竞态（P0-3）：
-    /// 只要设备 ID、窗口 ID 或帧槽实例发生变化，立即暂停 MTKView、递增绑定代次、清空旧按压，
-    /// 通过共享协调器先同步使旧呈现凭据与旧授权失效并注册新绑定，之后再原子重绑 Metal 渲染器并恢复绘制。
+    /// 修复 SwiftUI 复用 NSView 时未重绑帧槽、初始化/重绑先后竞态（P0-3）与快速 A→B→A 合并刷新同槽失绑（②B）：
+    /// 调用 `DeviceCore.SurfaceRebindTracker.needsRebind` 同时比对窗口、设备、帧槽实例与单设备 `rebindEpoch`，
+    /// 只要任一变化即先暂停 MTKView、递增绑定代次、清空旧按压，经共享协调器同步失效旧凭据并注册新绑定，再重绑 Metal 渲染器。
     func rebindIfNeeded(
         windowID: WorkspaceWindowID,
         deviceID: UUID,
         frameSlot: LatestFrameSlot,
+        rebindEpoch: UInt64,
         onBindSurface: SurfaceBindCallback?,
         onFramePresented: (@Sendable (PresentationReceipt) -> Void)?
     ) {
         self.onBindSurface = onBindSurface
         self.onFramePresented = onFramePresented
 
-        let needsRebind = (self.boundWindowID != windowID)
-            || (self.boundDeviceID != deviceID)
-            || (self.frameSlot !== frameSlot)
+        let currentDescriptor = SurfaceRebindDescriptor(
+            windowID: self.boundWindowID,
+            deviceID: self.boundDeviceID,
+            frameSlotID: ObjectIdentifier(self.frameSlot),
+            rebindEpoch: self.boundRebindEpoch
+        )
+        let nextDescriptor = SurfaceRebindDescriptor(
+            windowID: windowID,
+            deviceID: deviceID,
+            frameSlotID: ObjectIdentifier(frameSlot),
+            rebindEpoch: rebindEpoch
+        )
 
-        guard needsRebind else { return }
+        guard SurfaceRebindTracker.needsRebind(current: currentDescriptor, next: nextDescriptor) else {
+            return
+        }
 
         self.mtkView.isPaused = true
         self.isPointerDown = false
         self.boundWindowID = windowID
         self.boundDeviceID = deviceID
         self.frameSlot = frameSlot
+        self.boundRebindEpoch = rebindEpoch
         self.bindingGeneration &+= 1
 
         let newKey = SurfaceBindingKey(
@@ -153,7 +169,7 @@ final class InteractiveMetalHostView: NSView {
                 onPresented: onFramePresented
             )
             self.mtkView.delegate = self.renderer
-            self.mtkView.isPaused = false
+            self.mtkView.isPaused = (self.window == nil)
         }
 
         if let onBindSurface {
@@ -161,6 +177,23 @@ final class InteractiveMetalHostView: NSView {
         } else {
             applyRendererRebind(newKey)
         }
+    }
+
+    /// P1-R2-2：旧窗口卸载/移除视图时立即停绘并清空按压，防止残留视图继续提交旧窗口呈现回执。
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            teardownSurface()
+        } else if mtkView.delegate == nil, let renderer {
+            mtkView.delegate = renderer
+            mtkView.isPaused = false
+        }
+    }
+
+    func teardownSurface() {
+        isPointerDown = false
+        mtkView.isPaused = true
+        mtkView.delegate = nil
     }
 
     override var isFlipped: Bool { true }
@@ -225,11 +258,12 @@ final class InteractiveMetalHostView: NSView {
     }
 }
 
-/// SwiftUI 包装器，将 Metal 视频画布嵌入工作区布局，确保画布初始化与重用时可靠同步重绑帧槽与绑定代次。
+/// SwiftUI 包装器，将 Metal 视频画布嵌入工作区布局，确保画布初始化、快速 A→B→A 合并重用与窗口卸载时可靠同步。
 struct DeviceMetalSurfaceView: NSViewRepresentable {
     let windowID: WorkspaceWindowID
     let deviceID: UUID
     let frameSlot: LatestFrameSlot
+    let rebindEpoch: UInt64
     let zoomScale: Double
     let onBindSurface: InteractiveMetalHostView.SurfaceBindCallback
     let onFramePresented: @Sendable (PresentationReceipt) -> Void
@@ -244,6 +278,7 @@ struct DeviceMetalSurfaceView: NSViewRepresentable {
             windowID: windowID,
             deviceID: deviceID,
             frameSlot: frameSlot,
+            rebindEpoch: rebindEpoch,
             onBindSurface: onBindSurface,
             onFramePresented: onFramePresented
         )
@@ -261,6 +296,7 @@ struct DeviceMetalSurfaceView: NSViewRepresentable {
             windowID: windowID,
             deviceID: deviceID,
             frameSlot: frameSlot,
+            rebindEpoch: rebindEpoch,
             onBindSurface: onBindSurface,
             onFramePresented: onFramePresented
         )
@@ -270,5 +306,9 @@ struct DeviceMetalSurfaceView: NSViewRepresentable {
         nsView.onPointerUp = onPointerUp
         nsView.onHoverChanged = onHoverChanged
         nsView.onPointerMoved = onPointerMoved
+    }
+
+    static func dismantleNSView(_ nsView: InteractiveMetalHostView, coordinator: ()) {
+        nsView.teardownSurface()
     }
 }

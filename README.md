@@ -30,6 +30,11 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit
 
+# 仅运行 FLYN-007 第二轮反例验证集（作用域队列失效、跨路隔离、布局零交集、双向 C 迁移、旋转旧帧与快照单调性）
+env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  swift test --package-path Packages/FlynKit --filter FLYN007Round2CounterexampleTests
+
 # 无签名编译 macOS 原生 App
 xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \
   -destination 'platform=macOS,arch=arm64' \

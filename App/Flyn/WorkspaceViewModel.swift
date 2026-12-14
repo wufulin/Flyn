@@ -216,8 +216,13 @@ struct ManagedDeviceEntry: Identifiable {
     var snapshot: SessionSnapshot
     var orientation: VideoOrientation
     var displayGroupID: String
-    var isSimulatedDisconnected: Bool
+    var recoveryPhase: DeviceRecoveryPhase
+    var surfaceRebindEpoch: UInt64
     var receivedTapCount: Int
+
+    var isSimulatedDisconnected: Bool {
+        recoveryPhase.isFrozen
+    }
 }
 
 /// MainActor 工作区视图模型：通过 `OfflineWorkspaceEventCoordinator` 薄包装 `OfflineWorkspaceController`，
@@ -252,6 +257,8 @@ final class WorkspaceViewModel {
     private var snapshotTasks: [UUID: Task<Void, Never>] = [:]
     private var bannerClearTask: Task<Void, Never>?
     private var hasCompletedColdStartSecondaryOpen: Bool = false
+    /// ① 真实来源窗映射表：由 `WindowLifecycleObserver` 维护 `[NSWindow -> WorkspaceWindowID]`。
+    private var registeredWindowIDs: [ObjectIdentifier: WorkspaceWindowID] = [:]
 
     var runtimeMode: WorkspaceRuntimeMode { controller.runtimeMode }
     var sideEffectCounters: RealDeviceSideEffectCounters { controller.sideEffectGateway.counters }
@@ -261,7 +268,25 @@ final class WorkspaceViewModel {
     }
 
     var isPrecisionActive: Bool {
-        isPrecisionPinned || isOptionPressed
+        controller.isPrecisionActive(in: activeWindowID)
+    }
+
+    func isPrecisionActive(in windowID: WorkspaceWindowID) -> Bool {
+        let winPinned = (windowID == .main) ? mainWindowState.isPrecisionPinned : secondaryWindowState.isPrecisionPinned
+        return winPinned || (isOptionPressed && activeWindowID == windowID)
+    }
+
+    func registerWindow(_ window: NSWindow, as windowID: WorkspaceWindowID) {
+        registeredWindowIDs[ObjectIdentifier(window)] = windowID
+    }
+
+    func unregisterWindow(_ window: NSWindow) {
+        registeredWindowIDs.removeValue(forKey: ObjectIdentifier(window))
+    }
+
+    func windowID(for window: NSWindow?) -> WorkspaceWindowID? {
+        guard let window else { return nil }
+        return registeredWindowIDs[ObjectIdentifier(window)]
     }
 
     var globalInputSummaryText: String {
@@ -305,7 +330,7 @@ final class WorkspaceViewModel {
                 transport: dev.transport,
                 clock: controller.clock,
                 onFrameProduced: { snapshot in
-                    // P1-1：将每次生产帧同步至 DeviceSession，使会话帧号与渲染帧槽保持一致且绝不提前写入 presentedAt。
+                    // P1-1 / P1-R2-3：同步每次生产帧至 DeviceSession，并携带 expectedGeometryID 拒收旋转前在途旧方向帧。
                     Task {
                         _ = await session.acceptFrameMetadata(
                             session: snapshot.session,
@@ -313,6 +338,7 @@ final class WorkspaceViewModel {
                             sourceSize: snapshot.sourceSize,
                             orientation: snapshot.orientation,
                             activeCrop: snapshot.activeCrop,
+                            expectedGeometryID: snapshot.geometryID,
                             receivedAtNanoseconds: snapshot.producedAtNanoseconds
                         )
                     }
@@ -332,7 +358,8 @@ final class WorkspaceViewModel {
                     snapshot: dev.session.currentSnapshot,
                     orientation: dev.orientation,
                     displayGroupID: dev.displayGroupID,
-                    isSimulatedDisconnected: false,
+                    recoveryPhase: dev.recoveryPhase,
+                    surfaceRebindEpoch: controller.surfaceRebindEpoch(for: dev.id),
                     receivedTapCount: 0
                 )
             )
@@ -561,9 +588,9 @@ final class WorkspaceViewModel {
     func handleShortcut(
         _ action: WorkspaceShortcutAction,
         focus: ShortcutFocusState,
-        in explicitWindowID: WorkspaceWindowID? = nil
+        in sourceWindowID: WorkspaceWindowID
     ) -> Bool {
-        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || controller.isModalOrPopoverPresented {
+        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || controller.isModalPresented(in: sourceWindowID) {
             return false
         }
         if focus.isButtonOrControlFocused {
@@ -574,11 +601,14 @@ final class WorkspaceViewModel {
                 break
             }
         }
-        let targetWindow = explicitWindowID ?? activeWindowID
-        if action == .toggleConsole && targetWindow != .main {
+        if action == .toggleConsole && sourceWindowID != .main {
             return false
         }
-        coordinator.dispatchShortcut(action, focus: focus, in: targetWindow)
+        // ① 强守卫真实来源窗：来源窗若非当前活动窗直接丢弃，绝不转交或以新活动窗替换原来源。
+        guard sourceWindowID == controller.activeWindowID else {
+            return false
+        }
+        coordinator.dispatchShortcut(action, focus: focus, in: sourceWindowID, requireActiveSourceWindow: true)
         return true
     }
 
@@ -616,9 +646,10 @@ final class WorkspaceViewModel {
     }
 
     func rotateDevice(_ deviceID: UUID) {
-        Task { [weak self] in
+        // P1-R2-3：统一经由共享生产协调器串行执行旋转，并在权威 geometryID 返回后立即同步生产者，防止在途旧帧锁死门禁。
+        coordinator.dispatchRotateDevice(deviceID: deviceID) { [weak self] frame in
             guard let self else { return }
-            if let frame = await self.controller.rotateDevice(deviceID),
+            if let frame,
                let idx = self.devices.firstIndex(where: { $0.id == deviceID }) {
                 let newOrientation = self.controller.device(withID: deviceID)?.orientation ?? self.devices[idx].orientation
                 self.devices[idx].orientation = newOrientation
@@ -637,16 +668,18 @@ final class WorkspaceViewModel {
 
     func toggleSimulatedDisconnect(for deviceID: UUID) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
-        if entry.isSimulatedDisconnected {
-            Task { [weak self] in
-                guard let self else { return }
-                let frame = await self.controller.simulateRecover(deviceID: deviceID, produceMetadataFrame: true)
-                let newKey = await entry.session.currentSessionKey()
+        switch entry.recoveryPhase {
+        case .recoveringAwaitingPresentation:
+            // ④ 等待新帧呈现期间禁止重复点击恢复。
+            return
+        case .disconnectedFrozen:
+            coordinator.dispatchSimulateRecover(deviceID: deviceID) { [weak self] frame in
+                guard let self, let frame else { return }
                 entry.frameSlot.setFrozenForDisconnect(false)
                 entry.producer.update(
-                    session: newKey,
+                    session: frame.session,
                     isFrozenDisconnected: false,
-                    geometryID: frame?.geometryID ?? 1,
+                    geometryID: frame.geometryID,
                     renderImmediately: true
                 )
                 self.syncPublishedStateFromController()
@@ -654,12 +687,11 @@ final class WorkspaceViewModel {
                     self.showBanner(msg)
                 }
             }
-        } else {
-            Task { [weak self] in
+        case .live:
+            entry.frameSlot.setFrozenForDisconnect(true)
+            entry.producer.update(isFrozenDisconnected: true, renderImmediately: false)
+            coordinator.dispatchSimulateDisconnect(deviceID: deviceID) { [weak self] in
                 guard let self else { return }
-                entry.frameSlot.setFrozenForDisconnect(true)
-                entry.producer.update(isFrozenDisconnected: true, renderImmediately: false)
-                await self.controller.simulateDisconnect(deviceID: deviceID, reason: "模拟掉线并冻结画面")
                 self.syncPublishedStateFromController()
                 if let msg = self.controller.lastStatusMessage {
                     self.showBanner(msg)
@@ -691,9 +723,10 @@ final class WorkspaceViewModel {
     }
 
     func dismissScreenshot() {
+        let owner = capturedScreenshot?.ownerWindow
         capturedScreenshot = nil
-        if offlineBoundaryOwnerWindow == nil {
-            coordinator.dispatchModalPresentationChanged(nil)
+        if let owner, offlineBoundaryOwnerWindow != owner {
+            coordinator.dispatchDismissModal(in: owner)
         }
     }
 
@@ -702,11 +735,8 @@ final class WorkspaceViewModel {
         isShiftPressed = shiftPressed
         controller.isOptionPressed = optionPressed
         controller.isShiftPressed = shiftPressed
-        if !isPrecisionActive {
-            activeInspection = nil
-            activePrecisionOverlay = nil
-            controller.activeInspection = nil
-        }
+        controller.clearPrecisionOverlayIfInactive()
+        syncPublishedStateFromController()
     }
 
     func updatePrecisionHover(
@@ -728,9 +758,10 @@ final class WorkspaceViewModel {
     }
 
     func dismissOfflineBoundaryInfo() {
+        let owner = offlineBoundaryOwnerWindow
         offlineBoundaryOwnerWindow = nil
-        if capturedScreenshot == nil {
-            coordinator.dispatchModalPresentationChanged(nil)
+        if let owner, capturedScreenshot?.ownerWindow != owner {
+            coordinator.dispatchDismissModal(in: owner)
         }
     }
 
@@ -740,11 +771,11 @@ final class WorkspaceViewModel {
         mainWindowState = controller.windowState(for: .main)
         secondaryWindowState = controller.windowState(for: .secondary)
         isConsoleCollapsed = controller.isConsoleCollapsed
-        isPrecisionPinned = controller.isPrecisionPinned
+        isPrecisionPinned = controller.isPrecisionPinned(in: .main)
         activeInspection = controller.activeInspection
         activePrecisionOverlay = controller.activePrecisionOverlay
 
-        // 同步设备顺序与显示分组（保持既有 producer/frameSlot，绝不重建 A/B）。
+        // 同步设备顺序、恢复阶段与单设备重绑令牌（保持既有 producer/frameSlot，绝不重建 A/B）。
         var byID: [UUID: ManagedDeviceEntry] = [:]
         for entry in devices {
             byID[entry.id] = entry
@@ -754,7 +785,8 @@ final class WorkspaceViewModel {
             if var existing = byID[dev.id] {
                 existing.displayGroupID = dev.displayGroupID
                 existing.orientation = dev.orientation
-                existing.isSimulatedDisconnected = dev.isSimulatedDisconnected
+                existing.recoveryPhase = dev.recoveryPhase
+                existing.surfaceRebindEpoch = controller.surfaceRebindEpoch(for: dev.id)
                 existing.snapshot = dev.session.currentSnapshot
                 existing.receivedTapCount = dev.receivedTapCount
                 updated.append(existing)

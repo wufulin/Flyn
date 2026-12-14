@@ -3,19 +3,30 @@ import DeviceCore
 import Media
 import SwiftUI
 
-/// 监听宿主 NSWindow 的激活与关闭事件，不覆盖窗口原有 delegate。
+/// 监听宿主 NSWindow 的注册、激活与关闭事件，不覆盖窗口原有 delegate。
 private struct WindowLifecycleObserver: NSViewRepresentable {
     let windowID: WorkspaceWindowID
+    let onWindowRegistered: (NSWindow) -> Void
+    let onWindowUnregistered: (NSWindow) -> Void
     let onBecameKey: () -> Void
     let onWillClose: () -> Void
 
     @MainActor
     final class Coordinator: NSObject {
+        var onWindowRegistered: (NSWindow) -> Void
+        var onWindowUnregistered: (NSWindow) -> Void
         var onBecameKey: () -> Void
         var onWillClose: () -> Void
         weak var observedWindow: NSWindow?
 
-        init(onBecameKey: @escaping () -> Void, onWillClose: @escaping () -> Void) {
+        init(
+            onWindowRegistered: @escaping (NSWindow) -> Void,
+            onWindowUnregistered: @escaping (NSWindow) -> Void,
+            onBecameKey: @escaping () -> Void,
+            onWillClose: @escaping () -> Void
+        ) {
+            self.onWindowRegistered = onWindowRegistered
+            self.onWindowUnregistered = onWindowUnregistered
             self.onBecameKey = onBecameKey
             self.onWillClose = onWillClose
         }
@@ -25,6 +36,7 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
             detach()
             guard let window else { return }
             observedWindow = window
+            onWindowRegistered(window)
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(handleDidBecomeKey),
@@ -44,6 +56,7 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
 
         func detach() {
             guard let observedWindow else { return }
+            onWindowUnregistered(observedWindow)
             NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: observedWindow)
             NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: observedWindow)
             self.observedWindow = nil
@@ -58,6 +71,7 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
         }
 
         @objc private func handleWillClose() {
+            detach()
             onWillClose()
         }
     }
@@ -71,7 +85,12 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onBecameKey: onBecameKey, onWillClose: onWillClose)
+        Coordinator(
+            onWindowRegistered: onWindowRegistered,
+            onWindowUnregistered: onWindowUnregistered,
+            onBecameKey: onBecameKey,
+            onWillClose: onWillClose
+        )
     }
 
     func makeNSView(context: Context) -> ProbeView {
@@ -84,6 +103,8 @@ private struct WindowLifecycleObserver: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ProbeView, context: Context) {
+        context.coordinator.onWindowRegistered = onWindowRegistered
+        context.coordinator.onWindowUnregistered = onWindowUnregistered
         context.coordinator.onBecameKey = onBecameKey
         context.coordinator.onWillClose = onWillClose
         context.coordinator.attach(to: nsView.window)
@@ -129,11 +150,15 @@ struct DeviceTileView: View {
         if entry.isPermanentlyViewOnly || entry.snapshot.isViewOnly {
             return "仅投屏只读 · 水印 \(entry.watermarkID) · 禁止控制"
         }
-        if entry.isSimulatedDisconnected {
+        switch entry.recoveryPhase {
+        case .disconnectedFrozen:
             return "已掉线冻结 · 水印 \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation)"
+        case .recoveringAwaitingPresentation:
+            return "恢复中等待新帧 · 水印 \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation)"
+        case .live:
+            let targetState = isGlobalInputTarget ? "当前唯一输入目标" : "未选中"
+            return "\(targetState) · 水印 \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation) · 计数 \(entry.receivedTapCount)"
         }
-        let targetState = isGlobalInputTarget ? "当前唯一输入目标" : "未选中"
-        return "\(targetState) · 水印 \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation) · 计数 \(entry.receivedTapCount)"
     }
 
     var body: some View {
@@ -142,6 +167,7 @@ struct DeviceTileView: View {
                 windowID: windowID,
                 deviceID: entry.id,
                 frameSlot: entry.frameSlot,
+                rebindEpoch: entry.surfaceRebindEpoch,
                 zoomScale: zoomScale,
                 onBindSurface: { binding, activateRenderer in
                     viewModel.handleSurfaceBind(binding, windowID: windowID, onRendererRebind: activateRenderer)
@@ -204,7 +230,14 @@ struct DeviceTileView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Color.orange.opacity(0.88), in: Capsule())
-                    } else if entry.isSimulatedDisconnected {
+                    } else if case .recoveringAwaitingPresentation = entry.recoveryPhase {
+                        Label("恢复中 · 等待新帧", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.88), in: Capsule())
+                    } else if case .disconnectedFrozen = entry.recoveryPhase {
                         Label("已冻结 · 掉线", systemImage: "wifi.slash")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.white)
@@ -238,8 +271,18 @@ struct DeviceTileView: View {
                     viewModel.rotateDevice(entry.id)
                 }
                 if !entry.isPermanentlyViewOnly {
-                    Button(entry.isSimulatedDisconnected ? "恢复连接" : "模拟掉线冻结") {
-                        viewModel.toggleSimulatedDisconnect(for: entry.id)
+                    switch entry.recoveryPhase {
+                    case .disconnectedFrozen:
+                        Button("恢复连接") {
+                            viewModel.toggleSimulatedDisconnect(for: entry.id)
+                        }
+                    case .recoveringAwaitingPresentation:
+                        Button("恢复中 · 等待新帧…") {}
+                            .disabled(true)
+                    case .live:
+                        Button("模拟掉线冻结") {
+                            viewModel.toggleSimulatedDisconnect(for: entry.id)
+                        }
                     }
                 }
                 Button("内存截图") {
@@ -525,9 +568,14 @@ struct ConsolePanelView: View {
                                             .font(.system(size: 12.5, weight: isTarget ? .semibold : .regular))
                                             .lineLimit(1)
                                         let location = entry.displayGroupID == WorkspaceWindowID.secondaryDisplayID ? "副窗" : "主窗"
-                                        let stateText = entry.isSimulatedDisconnected
-                                            ? "已冻结"
-                                            : (entry.isPermanentlyViewOnly ? "常驻只读" : "计数 \(entry.receivedTapCount)")
+                                        let stateText: String = {
+                                            if entry.isPermanentlyViewOnly { return "常驻只读" }
+                                            switch entry.recoveryPhase {
+                                            case .disconnectedFrozen: return "已冻结"
+                                            case .recoveringAwaitingPresentation: return "等待新帧"
+                                            case .live: return "计数 \(entry.receivedTapCount)"
+                                            }
+                                        }()
                                         Text("\(location) · \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation) · \(stateText)")
                                             .font(.system(size: 10).monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -537,7 +585,11 @@ struct ConsolePanelView: View {
                                         Text("仅投屏")
                                             .font(.system(size: 10, weight: .semibold))
                                             .foregroundStyle(.orange)
-                                    } else if entry.isSimulatedDisconnected {
+                                    } else if case .recoveringAwaitingPresentation = entry.recoveryPhase {
+                                        Text("恢复中")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.orange)
+                                    } else if case .disconnectedFrozen = entry.recoveryPhase {
                                         Text("掉线")
                                             .font(.system(size: 10, weight: .semibold))
                                             .foregroundStyle(.red)
@@ -563,31 +615,39 @@ struct ConsolePanelView: View {
                 }
                 .frame(maxHeight: 190)
 
-                // FLYN-003 快捷演示动作：B 模拟掉线 / 恢复。
+                // FLYN-003 快捷演示动作：B 模拟掉线 / 恢复（等待新帧呈现期间明确提示并禁用重复点击）。
                 if let entryB = viewModel.devices.first(where: { $0.role == .deviceB }) {
+                    let buttonMeta: (title: String, icon: String, tint: Color, disabled: Bool) = {
+                        switch entryB.recoveryPhase {
+                        case .disconnectedFrozen:
+                            return ("恢复 B 连接（新代次）", "arrow.clockwise.circle", .green, false)
+                        case .recoveringAwaitingPresentation:
+                            return ("B 恢复中 · 等待新帧呈现…", "arrow.triangle.2.circlepath", .orange, true)
+                        case .live:
+                            return ("模拟 B 掉线冻结", "wifi.slash", .orange, false)
+                        }
+                    }()
                     Button {
                         viewModel.toggleSimulatedDisconnect(for: entryB.id)
                     } label: {
-                        Label(
-                            entryB.isSimulatedDisconnected ? "恢复 B 连接（新代次）" : "模拟 B 掉线冻结",
-                            systemImage: entryB.isSimulatedDisconnected ? "arrow.clockwise.circle" : "wifi.slash"
-                        )
-                        .font(.system(size: 11.5, weight: .medium))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
+                        Label(buttonMeta.title, systemImage: buttonMeta.icon)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .tint(entryB.isSimulatedDisconnected ? .green : .orange)
+                    .tint(buttonMeta.tint)
+                    .disabled(buttonMeta.disabled)
                 }
 
-                // Option 视频像素坐标（不声称光学放大镜或实机标定）。
-                if viewModel.isPrecisionActive {
+                // Option 视频像素坐标（严格限定主窗读数，绝不串显副窗 C 坐标）。
+                if viewModel.isPrecisionActive(in: .main) {
                     Group {
-                        if let insp = viewModel.activeInspection {
-                            Text("视频像素 X \(insp.mapped.videoPixel.x)  Y \(insp.mapped.videoPixel.y)")
+                        if let overlay = viewModel.activePrecisionOverlay, overlay.windowID == .main {
+                            Text("视频像素 X \(overlay.inspection.mapped.videoPixel.x)  Y \(overlay.inspection.mapped.videoPixel.y)")
                         } else {
-                            Text("Option 坐标 · 移动指针至设备画面")
+                            Text("Option 坐标 · 移动指针至主窗设备画面")
                         }
                     }
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -675,7 +735,7 @@ struct WorkspaceView: View {
     }
 
     private var activeWindowPrecisionOverlay: ActivePrecisionOverlay? {
-        guard viewModel.isPrecisionActive else { return nil }
+        guard viewModel.isPrecisionActive(in: windowID) else { return nil }
         if let overlay = viewModel.activePrecisionOverlay, overlay.windowID == windowID {
             return overlay
         }
@@ -683,8 +743,7 @@ struct WorkspaceView: View {
     }
 
     private var shouldShowPrecisionHUD: Bool {
-        guard viewModel.isPrecisionActive else { return false }
-        return activeWindowPrecisionOverlay != nil || viewModel.activeWindowID == windowID
+        viewModel.isPrecisionActive(in: windowID)
     }
 
     private var ownedScreenshotBinding: Binding<CapturedScreenshotItem?> {
@@ -803,7 +862,7 @@ struct WorkspaceView: View {
                             onOpenSecondaryWindow: onOpenSecondaryWindow
                         )
                     }
-                    .frame(width: pillRect.width, height: max(pillRect.height, 42))
+                    .frame(width: pillRect.width, height: pillRect.height)
                     .offset(x: pillRect.minX, y: pillRect.minY)
                 }
 
@@ -855,6 +914,12 @@ struct WorkspaceView: View {
         .background(
             WindowLifecycleObserver(
                 windowID: windowID,
+                onWindowRegistered: { window in
+                    viewModel.registerWindow(window, as: windowID)
+                },
+                onWindowUnregistered: { window in
+                    viewModel.unregisterWindow(window)
+                },
                 onBecameKey: {
                     viewModel.handleWindowActivated(windowID)
                 },
