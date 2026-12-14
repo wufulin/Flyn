@@ -8,7 +8,7 @@
 
 [交付范围](#1-交付范围) · [客户端设计](#2-客户端设计) · [平台接入](#3-平台接入) · [交互与精度](#4-交互与精度) · [真机验证](#5-真机验证) · [12 周排期](#6-开发排期) · [验收与发布](#7-验收与发布)
 
-> **当前起点**　仓库已有 [Flyn 离线原型](prototype/Flyn.html)、[交互规格](prototype/使用说明.md)和[架构草案](architecture.md)。尚无 Xcode 工程或原生驱动。独立工具已在一台 iPhone 15 上验证免提权建连、P0 触控、P4 视频取流和有线同会话触控回显，详见[真机验证进度](#5-真机验证)。本方案中的周次、性能阈值和并发规模均为计划值。上游能力与证据只适用于所引版本。
+> **当前起点**　仓库已有 [Flyn 离线原型](prototype/Flyn.html)、[交互规格](prototype/使用说明.md)和[架构草案](architecture.md)。尚无 Xcode 工程或原生驱动。独立工具已在一台 iPhone 15 上验证免提权建连、P0 触控、P4 视频取流和有线、无线同会话触控回显，详见[真机验证进度](#5-真机验证)。本方案中的周次、性能阈值和并发规模均为计划值。上游能力与证据只适用于所引版本。
 
 ![Flyn 原型中四台手机无框平铺，右侧显示紧凑控制台](prototype/Previews/01-Tile.png)
 
@@ -132,7 +132,7 @@ flowchart TB
 
 ### iPhone 无线投屏与控制
 
-**目标是让用户在同一局域网内投屏和操作 iPhone，日常使用无需插线。** 首次配对能否也省去 USB，取决于系统版本和配对工具。以下为 2026-12-14 的资料核对和实验计划，Flyn 尚未完成无线真机验证。
+**目标是让用户在同一局域网内投屏和操作 iPhone，日常使用无需插线。** 首次配对能否也省去 USB，取决于系统版本和配对工具。2026-12-14 的[单机无线复测](validation/2026-12-14-iphone-wifi.md)已验证路线 B 拔线后的取流与触控。首次无线配对、路线 A 无线共存和双机隔离仍待验证。
 
 #### 连接方式
 
@@ -140,14 +140,14 @@ flowchart TB
 
 | 使用方式 | 画面 | 触控 | 使用条件与取舍 |
 | --- | --- | --- | --- |
-| 无线投屏并控制，路线 B | DisplayService | 同一无线 CoreDevice 会话的 Indigo HID | 优先验证。目标是配对后直接出画面，省去手机端选择 AirPlay 接收端的步骤。需测无线取流、触控共存和相机、麦克风冲突 |
+| 无线投屏并控制，路线 B | DisplayService | 同一无线 CoreDevice 会话的 Indigo HID | 已配对单机通过开发者隧道直接出画面，无需选择 AirPlay 接收端。需测相机、麦克风冲突与多机隔离 |
 | 无线投屏并控制，路线 A | AirPlay | Wi-Fi 上的 CoreDevice Indigo HID | 在手机上选择接收端。仍需证明画面和输入来自同一设备，换源或重连后重新核对 |
 | USB 投屏并控制 | B 用 DisplayService，A 仍用 AirPlay | USB 上的 CoreDevice Indigo HID | 用于有线对照。无线控制不可用时，只开放已通过验收的有线能力。A 的画面仍依赖网络 |
 | 仅投屏 | AirPlay | 禁止输入 | 无需开发者模式或开发者配对。只使用接收端，在分发层阻断控制 |
 
 #### 首次配对与日常连接
 
-- **已配对设备拔线重连。** [Apple 的 Device Hub 指南](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub/)说明，配对后可拔掉线缆，在与 Mac 相同、启用 IPv6 的 Wi-Fi 网络上使用 Xcode。先用现有 iPhone 15 验证这种连接。此前的 USB 配对不能作为首次无线配对的证据。
+- **已配对设备拔线重连。** [Apple 的 Device Hub 指南](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub/)说明，配对后可拔掉线缆，在与 Mac 相同、启用 IPv6 的 Wi-Fi 网络上使用 Xcode。现有 iPhone 15 拔线后已通过系统原生隧道连接。此前的 USB 配对不能作为首次无线配对的证据。
 - **首次无线配对。** [Xcode 27 发行说明](https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes)明确支持 iOS 27 及以上的 iPhone 无线配对。在同一 Wi-Fi 下打开 Device Hub，选择「＋」→「Pair Nearby Device…」→ iPhone，按提示开启开发者模式并确认配对。较早版本按 Apple 指南使用线缆首次配对。用未配对的授权设备组合另测，不清除现有配对。
 - **独立工具配对。** [pymobiledevice3 11.69.0 的 `remote pair-host`](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/pymobiledevice3/cli/remote.py#L562-L612)可在局域网发布可配对主机。按上游说明，在 iOS 27 及以上开启开发者模式，从「设置 → 开发者 → Paired Macs」选择主机，输入 Mac 显示的六位码。首次使用时若看不到开发者模式，记录引导阻塞位置。Flyn 能否在无 Xcode 的 Mac 上完成全流程仍待验证。验证码、设备标识和配对记录不写入日志或仓库。
 
@@ -204,7 +204,8 @@ iPhone   → 将变换后的归一化坐标 (u′, v′) 发送给 Indigo
 | 2026-12-14 | [开发者隧道与服务](decisions/0001-distribution-and-privileges.md#单机验证记录) | 开发机非 root 进程在同一条原生隧道内连接 Indigo HID，7/7 成功 | 用户态方案在设备发现阶段受阻。干净 Mac 与非管理员账户待复测 |
 | 2026-12-14 | [P0 单机触控](validation/2026-12-14-iphone-p0.md) | 独立工具在 iPhone 15 上完成四项核心动作，各 20/20。两种横屏方向经坐标变换后各命中 15/15 | 客户端集成、正式精度验收及双机隔离 |
 | 2026-12-14 | [P4 路线 B 单机视频](validation/2026-12-14-iphone-p4.md) | 20 次独立连接中 19 次解出动态标记，1 次连接服务中断。另测 30 分钟无断流，解码 108,159 帧 | 窗口呈现、相机和麦克风冲突、异常恢复、A/B 对照及双机隔离 |
-| 2026-12-14 | [路线 B 有线共存](validation/2026-12-14-iphone-coexistence.md) | 同一 RSD 会话内取流和触控。独立建连首轮 2/3 完成回显核验，复测 20/20。长测在 26 分 27 秒因标记检查超时中止，点击 89/89，另开会话补测 11/11 | 完整 30 分钟、双机错配、无线、异常恢复、客户端呈现及 A/B 对照 |
+| 2026-12-14 | [路线 B 有线共存](validation/2026-12-14-iphone-coexistence.md) | 同一 RSD 会话内取流和触控。独立建连首轮 2/3 完成回显核验，复测 20/20。长测在 26 分 27 秒因标记检查超时中止，点击 89/89，另开会话补测 11/11 | 有线完整 30 分钟、双机错配、异常恢复、客户端呈现及 A/B 对照 |
+| 2026-12-14 | [路线 B 单机无线](validation/2026-12-14-iphone-wifi.md) | 既有配对拔线后非 root 建连。首轮第 95 次点击时长异常中止。复测 30 分钟，60.04 FPS，100/100 匹配回显，99/100 通过时长检查 | 首次无线配对、时间戳异常、断网恢复、P2 双机隔离、窗口呈现与 AirPlay 对照 |
 
 ### 实验计划
 

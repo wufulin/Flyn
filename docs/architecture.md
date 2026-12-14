@@ -36,9 +36,9 @@
 
 [P4 单机视频](validation/2026-12-14-iphone-p4.md)在同一机型上独立验证了 DisplayService 经开发者隧道输出 RTP/HEVC，VideoToolbox 可以解码并读回动态标记。20 次连接有 1 次在打开服务时中断。横屏下仍收到竖向像素缓冲，展示和输入映射需共用当前方向与有效区域。
 
-[有线共存实验](validation/2026-12-14-iphone-coexistence.md)在同一个 RSD 会话中分别打开 DisplayService 与 Indigo HID，用手机事件和解码后的变色帧核对触控。长测曾因画面标记失配主动停止，期间未观察到 RTP 序号跳变或解码错误。接收端应分别记录传输、解码和画面校验状态，画面无法核实时暂停输入。客户端集成、无线共存、跨版本支持、多机并发与中文输入仍待验证。
+[有线共存实验](validation/2026-12-14-iphone-coexistence.md)在同一个 RSD 会话中分别打开 DisplayService 与 Indigo HID，用手机事件和解码后的变色帧核对触控。长测曾因画面标记失配主动停止，期间未观察到 RTP 序号跳变或解码错误。接收端应分别记录传输、解码和画面校验状态，画面无法核实时暂停输入。客户端集成、跨版本支持、多机并发与中文输入仍待验证。
 
-[无线接入方案](macos-development-plan.md#iphone-无线投屏与控制)将视频来源与开发者连接方式分开。Wi-Fi 上可评估 AirPlay 画面配无线 Indigo HID，或由同一无线 CoreDevice 会话提供视频和触控。两种组合均待实测。USB 与 Wi-Fi 切换时重新核对配对身份，递增会话代次并丢弃旧输入。AirPlay 仅投屏无需建立开发者连接。
+[无线接入方案](macos-development-plan.md#iphone-无线投屏与控制)将视频来源与开发者连接方式分开。Wi-Fi 上可评估 AirPlay 画面配无线 Indigo HID，或由同一无线 CoreDevice 会话提供视频和触控。后一种组合已在[已配对单机的无线实验](validation/2026-12-14-iphone-wifi.md)中连续运行 30 分钟。100 次点击均读到回显，其中 1 次按下与抬起时间戳相同。AirPlay 与无线触控共存仍待验证。USB 与 Wi-Fi 切换时重新核对配对身份，递增会话代次并丢弃旧输入。AirPlay 仅投屏无需建立开发者连接。
 
 ## 会话与输入安全
 
