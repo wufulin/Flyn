@@ -193,9 +193,9 @@ final class LocalReplayProducer: @unchecked Sendable {
     }
 }
 
-/// 内存截图预览模型（不落盘；绑定明确归属窗口防止双窗同弹）。
+/// 内存截图预览模型（不落盘；`id` 与归属窗口严格由 `DeviceCore.ScreenshotPreviewPresentation` 托管）。
 struct CapturedScreenshotItem: Identifiable {
-    let id = UUID()
+    let id: UUID
     let ownerWindow: WorkspaceWindowID
     let deviceName: String
     let image: NSImage
@@ -251,9 +251,11 @@ final class WorkspaceViewModel {
     var statusBanner: String? = nil
     var activeInspection: PrecisionInspection? = nil
     var activePrecisionOverlay: ActivePrecisionOverlay? = nil
-    var capturedScreenshot: CapturedScreenshotItem? = nil
-    var offlineBoundaryOwnerWindow: WorkspaceWindowID? = nil
+    /// R3 ②：按窗口独立托管的截图预览（状态权威在 `DeviceCore.windowModalSlots`，此处仅附带按 `presentationID` 索引的图像）。
+    var screenshotsByWindow: [WorkspaceWindowID: CapturedScreenshotItem] = [:]
+    var offlineBoundaryWindows: Set<WorkspaceWindowID> = []
 
+    private var screenshotImagesByID: [UUID: NSImage] = [:]
     private var snapshotTasks: [UUID: Task<Void, Never>] = [:]
     private var bannerClearTask: Task<Void, Never>?
     private var hasCompletedColdStartSecondaryOpen: Bool = false
@@ -263,12 +265,12 @@ final class WorkspaceViewModel {
     var runtimeMode: WorkspaceRuntimeMode { controller.runtimeMode }
     var sideEffectCounters: RealDeviceSideEffectCounters { controller.sideEffectGateway.counters }
 
-    var isShowingOfflineBoundaryInfo: Bool {
-        offlineBoundaryOwnerWindow != nil
+    func isOfflineBoundaryPresented(in windowID: WorkspaceWindowID) -> Bool {
+        offlineBoundaryWindows.contains(windowID)
     }
 
-    var isPrecisionActive: Bool {
-        controller.isPrecisionActive(in: activeWindowID)
+    func screenshot(in windowID: WorkspaceWindowID) -> CapturedScreenshotItem? {
+        screenshotsByWindow[windowID]
     }
 
     func isPrecisionActive(in windowID: WorkspaceWindowID) -> Bool {
@@ -550,13 +552,12 @@ final class WorkspaceViewModel {
         coordinator.dispatchApplicationActiveChanged(true)
     }
 
+    func handleApplicationModalChanged(_ presented: Bool) {
+        coordinator.dispatchApplicationModalChanged(presented)
+    }
+
     func handleSecondaryWindowClosed() {
-        if capturedScreenshot?.ownerWindow == .secondary {
-            dismissScreenshot()
-        }
-        if offlineBoundaryOwnerWindow == .secondary {
-            dismissOfflineBoundaryInfo()
-        }
+        // R3 ②：由 DeviceCore.closeSecondaryWindow 统一推进副窗会话代次并仅清理 `.secondary` 弹层/截图槽位，绝不触碰 `.main`。
         coordinator.dispatchCloseSecondaryWindow()
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -590,7 +591,7 @@ final class WorkspaceViewModel {
         focus: ShortcutFocusState,
         in sourceWindowID: WorkspaceWindowID
     ) -> Bool {
-        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || controller.isModalPresented(in: sourceWindowID) {
+        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || controller.isApplicationModalPresented || controller.isModalPresented(in: sourceWindowID) {
             return false
         }
         if focus.isButtonOrControlFocused {
@@ -639,7 +640,8 @@ final class WorkspaceViewModel {
     func selectDeviceFromConsole(_ deviceID: UUID) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
         let targetWindow: WorkspaceWindowID = (entry.displayGroupID == WorkspaceWindowID.secondaryDisplayID) ? .secondary : .main
-        coordinator.dispatchSelectDevice(deviceID, in: targetWindow)
+        // R3 ①：明确传入发起窗 `.main` 与设备展示窗 `targetWindow`；控制台点副窗 C 时立即同步撤权主窗目标，绝不伪造副窗激活。
+        coordinator.dispatchSelectDevice(deviceID, in: targetWindow, from: .main)
         if entry.isPermanentlyViewOnly {
             showBanner("仅投屏模式已阻断输入")
         }
@@ -703,6 +705,7 @@ final class WorkspaceViewModel {
     func captureScreenshot(of deviceID: UUID, in windowID: WorkspaceWindowID = .main) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
         guard entry.snapshot.canCaptureScreenshot,
+              let token = coordinator.dispatchBeginScreenshotCapture(of: deviceID, in: windowID),
               let captured = entry.frameSlot.captureCGImage() else {
             showBanner("当前画面不可截图")
             return
@@ -711,23 +714,16 @@ final class WorkspaceViewModel {
             cgImage: captured.image,
             size: NSSize(width: captured.image.width, height: captured.image.height)
         )
-        coordinator.dispatchModalPresentationChanged(
-            ActiveModalPresentation(ownerWindow: windowID, kind: .popover)
-        )
-        capturedScreenshot = CapturedScreenshotItem(
-            ownerWindow: windowID,
-            deviceName: entry.snapshot.record.effectiveName,
-            image: nsImage,
-            snapshot: captured.snapshot
-        )
+        guard let presentation = coordinator.dispatchCompleteScreenshotCapture(token, snapshot: captured.snapshot) else {
+            return
+        }
+        screenshotImagesByID[presentation.id] = nsImage
+        syncPublishedStateFromController()
     }
 
-    func dismissScreenshot() {
-        let owner = capturedScreenshot?.ownerWindow
-        capturedScreenshot = nil
-        if let owner, offlineBoundaryOwnerWindow != owner {
-            coordinator.dispatchDismissModal(in: owner)
-        }
+    func dismissScreenshot(in windowID: WorkspaceWindowID, presentationID: UUID) {
+        _ = coordinator.dispatchDismissScreenshot(in: windowID, presentationID: presentationID)
+        syncPublishedStateFromController()
     }
 
     func updateModifierFlags(optionPressed: Bool, shiftPressed: Bool) {
@@ -750,19 +746,12 @@ final class WorkspaceViewModel {
 
     func requestBlockedRealDeviceInfo(in windowID: WorkspaceWindowID = .main) {
         _ = controller.attemptRealDeviceDiscoveryGuarded()
-        coordinator.dispatchModalPresentationChanged(
-            ActiveModalPresentation(ownerWindow: windowID, kind: .onboarding)
-        )
-        offlineBoundaryOwnerWindow = windowID
+        coordinator.dispatchPresentOfflineBoundaryInfo(in: windowID)
         showBanner("离线演示模式：已隔离真机发现、外部驱动与真实账本")
     }
 
-    func dismissOfflineBoundaryInfo() {
-        let owner = offlineBoundaryOwnerWindow
-        offlineBoundaryOwnerWindow = nil
-        if let owner, capturedScreenshot?.ownerWindow != owner {
-            coordinator.dispatchDismissModal(in: owner)
-        }
+    func dismissOfflineBoundaryInfo(in windowID: WorkspaceWindowID) {
+        coordinator.dispatchDismissOfflineBoundaryInfo(in: windowID)
     }
 
     func syncPublishedStateFromController() {
@@ -774,6 +763,30 @@ final class WorkspaceViewModel {
         isPrecisionPinned = controller.isPrecisionPinned(in: .main)
         activeInspection = controller.activeInspection
         activePrecisionOverlay = controller.activePrecisionOverlay
+
+        // R3 ②：按窗口同步 DeviceCore 托管的截图与离线边界弹层状态，并自动裁剪已失活的图像缓存。
+        var activeIDs: Set<UUID> = []
+        var syncedScreenshots: [WorkspaceWindowID: CapturedScreenshotItem] = [:]
+        var syncedOfflineBoundary: Set<WorkspaceWindowID> = []
+        for winID in WorkspaceWindowID.allCases {
+            if controller.isOfflineBoundaryPresented(in: winID) {
+                syncedOfflineBoundary.insert(winID)
+            }
+            if let pres = controller.screenshotPreview(in: winID),
+               let img = screenshotImagesByID[pres.id] {
+                activeIDs.insert(pres.id)
+                syncedScreenshots[winID] = CapturedScreenshotItem(
+                    id: pres.id,
+                    ownerWindow: pres.ownerWindow,
+                    deviceName: pres.deviceName,
+                    image: img,
+                    snapshot: pres.snapshot
+                )
+            }
+        }
+        screenshotsByWindow = syncedScreenshots
+        offlineBoundaryWindows = syncedOfflineBoundary
+        screenshotImagesByID = screenshotImagesByID.filter { activeIDs.contains($0.key) }
 
         // 同步设备顺序、恢复阶段与单设备重绑令牌（保持既有 producer/frameSlot，绝不重建 A/B）。
         var byID: [UUID: ManagedDeviceEntry] = [:]

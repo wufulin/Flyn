@@ -30,6 +30,11 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit
 
+# 仅运行 FLYN-006 第三轮精准修复回归集（列表撤权、按窗按 ID 截图弹层、应用级模态与主窗 M 图标）
+env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  swift test --package-path Packages/FlynKit --filter FLYN007Round3RegressionTests
+
 # 仅运行 FLYN-007 第二轮反例验证集（作用域队列失效、跨路隔离、布局零交集、双向 C 迁移、旋转旧帧与快照单调性）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
