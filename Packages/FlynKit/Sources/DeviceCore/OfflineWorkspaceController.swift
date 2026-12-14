@@ -1285,12 +1285,22 @@ public final class OfflineWorkspaceController {
         }
     }
 
+    /// 普通窗口 Sheet 副作用（R4-C1，严格限定在所属窗口作用域）：
+    /// - 仅递增 `windowInteractionEpochs[windowID]`（绝不递增 `globalInteractionEpoch`）；
+    /// - 仅取消属于 `windowID` 的按压；
+    /// - 仅当当前全局输入目标属于 `windowID` 或当前活动窗正是 `windowID` 时才撤销该目标授权（且 `bumpGlobalEpoch: false`），
+    ///   绝不在主窗持续激活且无切窗/无显式选 C 时因副窗局部 Sheet 跨窗误撤主窗 A。
     private func enterWindowModalSideEffects(in windowID: WorkspaceWindowID, reason: String) {
         windowInteractionEpochs[windowID, default: 0] &+= 1
-        revokeGlobalInputTargetSynchronously(
-            reason: reason,
-            endActiveGestureIfTrusted: true
-        )
+        cancelActivePress(in: windowID)
+        let targetBelongsToWindow = (globalInputTargetDevice?.displayGroupID == windowID.displayGroupID)
+        if targetBelongsToWindow || activeWindowID == windowID {
+            revokeGlobalInputTargetSynchronously(
+                reason: reason,
+                endActiveGestureIfTrusted: true,
+                bumpGlobalEpoch: false
+            )
+        }
         if activePrecisionOverlay?.windowID == windowID {
             activePrecisionOverlay = nil
             if windowID == .main {
@@ -1718,14 +1728,16 @@ public final class OfflineWorkspaceController {
     }
 
     /// 显式切换输入/浏览目标（例如控制台点击列表项或键盘左右键）。
-    /// R3 ①：显式区分发起窗口（`sourceWindow`）与设备所属窗口（`deviceWindow`）：
+    /// R3 ① / R4-A2：显式区分发起窗口（`sourceWindow`）与设备所属窗口（`deviceWindow`）：
     /// - 失效/非活动来源窗发出的选择绝不污染当前活动目标；
-    /// - 活动窗选择仅投屏设备（无论位于主窗还是副窗）立即撤权当前目标且绝不伪造 `activeWindowID`；
-    /// - 仅当设备所属窗口等于当前活动窗且设备就绪可控时才授予全局输入权。
+    /// - 活动窗选择仅投屏设备（无论位于主窗还是副窗）或清空选择时撤权当前目标且绝不伪造 `activeWindowID`；
+    /// - 当经由协调器 `prepareSelectDeviceSynchronously` 已完成入队同步撤权与推进 `globalInteractionEpoch` 时，
+    ///   消费阶段传入 `alreadyPreparedSynchronously: true`，绝不重复推进 `globalInteractionEpoch` 导致紧随其后的快速重选被误吞。
     public func selectDeviceExplicitly(
         _ deviceID: UUID?,
         in deviceWindow: WorkspaceWindowID,
-        from sourceWindow: WorkspaceWindowID? = nil
+        from sourceWindow: WorkspaceWindowID? = nil,
+        alreadyPreparedSynchronously: Bool = false
     ) async {
         let originWindow = sourceWindow ?? deviceWindow
         guard originWindow == activeWindowID,
@@ -1736,7 +1748,11 @@ public final class OfflineWorkspaceController {
         }
 
         guard let deviceID, let dev = device(withID: deviceID) else {
-            revokeGlobalInputTargetSynchronously(reason: "清空目标选中", endActiveGestureIfTrusted: true)
+            revokeGlobalInputTargetSynchronously(
+                reason: "清空目标选中",
+                endActiveGestureIfTrusted: true,
+                bumpGlobalEpoch: !alreadyPreparedSynchronously
+            )
             return
         }
 
@@ -1750,7 +1766,11 @@ public final class OfflineWorkspaceController {
 
         if switchingSoloTarget {
             windowInteractionEpochs[deviceWindow, default: 0] &+= 1
-            revokeGlobalInputTargetSynchronously(reason: "单机模式切换目标至 \(dev.watermarkID)，等待新画布绑定真实呈现", endActiveGestureIfTrusted: true)
+            revokeGlobalInputTargetSynchronously(
+                reason: "单机模式切换目标至 \(dev.watermarkID)，等待新画布绑定真实呈现",
+                endActiveGestureIfTrusted: true,
+                bumpGlobalEpoch: !alreadyPreparedSynchronously
+            )
             clearDevicePresentationForRebindSynchronously(deviceID)
             lastStatusMessage = "已切换单机画面至 \(dev.displayName)，等待新帧呈现后再选定控制"
             return
@@ -1765,7 +1785,11 @@ public final class OfflineWorkspaceController {
             || dev.isPermanentlyViewOnly
             || dev.session.currentSnapshot.isViewOnly
             || deviceWindow == .secondary {
-            revokeGlobalInputTargetSynchronously(reason: "浏览非可控目标、仅投屏设备、总览或异窗设备", endActiveGestureIfTrusted: true)
+            revokeGlobalInputTargetSynchronously(
+                reason: "浏览非可控目标、仅投屏设备、总览或异窗设备",
+                endActiveGestureIfTrusted: true,
+                bumpGlobalEpoch: !alreadyPreparedSynchronously
+            )
             if dev.isPermanentlyViewOnly || dev.session.currentSnapshot.isViewOnly {
                 lastStatusMessage = "仅投屏模式已阻断输入"
             }

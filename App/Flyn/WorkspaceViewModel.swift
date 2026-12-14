@@ -193,13 +193,14 @@ final class LocalReplayProducer: @unchecked Sendable {
     }
 }
 
-/// 内存截图预览模型（不落盘；`id` 与归属窗口严格由 `DeviceCore.ScreenshotPreviewPresentation` 托管）。
+/// 内存截图预览模型（不落盘；`id`、归属窗口与不可变关闭回调句柄均由 `DeviceCore` 生产路径生成）。
 struct CapturedScreenshotItem: Identifiable {
     let id: UUID
     let ownerWindow: WorkspaceWindowID
     let deviceName: String
     let image: NSImage
     let snapshot: FrameSnapshot
+    let sheetCallbacks: ScreenshotSheetBindingCallbacks
 }
 
 /// 单台离线演示设备的 UI 视图模型绑定项。
@@ -775,12 +776,16 @@ final class WorkspaceViewModel {
             if let pres = controller.screenshotPreview(in: winID),
                let img = screenshotImagesByID[pres.id] {
                 activeIDs.insert(pres.id)
+                let callbacks = screenshotsByWindow[winID]?.id == pres.id
+                    ? screenshotsByWindow[winID]!.sheetCallbacks
+                    : coordinator.makeScreenshotSheetCallbacks(for: pres.ownerWindow, presentationID: pres.id)
                 syncedScreenshots[winID] = CapturedScreenshotItem(
                     id: pres.id,
                     ownerWindow: pres.ownerWindow,
                     deviceName: pres.deviceName,
                     image: img,
-                    snapshot: pres.snapshot
+                    snapshot: pres.snapshot,
+                    sheetCallbacks: callbacks
                 )
             }
         }

@@ -1,6 +1,32 @@
 import CoreGraphics
 import Foundation
 
+/// 生产级内存截图弹窗不可变回调句柄（R4-B）：
+/// 每次截图预览（由 `windowID` + 不可变 `presentationID` 唯一标识）创建独立句柄；
+/// `onBindingSetNil`、`onDismiss`、`onCloseButton` 均在生成时不可变捕获该次呈现的 `(windowID, presentationID)`，
+/// 绝不读取可变共享 `@State`，也绝不回落读取窗口当前最新截图 ID。
+public struct ScreenshotSheetBindingCallbacks {
+    public let windowID: WorkspaceWindowID
+    public let presentationID: UUID
+    public let onBindingSetNil: @MainActor () -> Bool
+    public let onDismiss: @MainActor () -> Bool
+    public let onCloseButton: @MainActor () -> Bool
+
+    public init(
+        windowID: WorkspaceWindowID,
+        presentationID: UUID,
+        onBindingSetNil: @escaping @MainActor () -> Bool,
+        onDismiss: @escaping @MainActor () -> Bool,
+        onCloseButton: @escaping @MainActor () -> Bool
+    ) {
+        self.windowID = windowID
+        self.presentationID = presentationID
+        self.onBindingSetNil = onBindingSetNil
+        self.onDismiss = onDismiss
+        self.onCloseButton = onCloseButton
+    }
+}
+
 /// App 与无头回归共用的生产级主线程事件协调器（P0-2 / P0-3 / P1-3 / P0-R2-1 / P1-R2-3）。
 ///
 /// 关键保证：
@@ -194,6 +220,24 @@ public final class OfflineWorkspaceEventCoordinator {
         let dismissed = controller.dismissScreenshot(in: windowID, presentationID: presentationID)
         onStateDidChange?()
         return dismissed
+    }
+
+    /// R4-B：为指定窗口的某次截图呈现生成不可变回调句柄（`WorkspaceView` / `WorkspaceViewModel` 与无头回归共用同一生产路径）。
+    public func makeScreenshotSheetCallbacks(
+        for windowID: WorkspaceWindowID,
+        presentationID: UUID
+    ) -> ScreenshotSheetBindingCallbacks {
+        let dismissForThisPresentation: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.dispatchDismissScreenshot(in: windowID, presentationID: presentationID)
+        }
+        return ScreenshotSheetBindingCallbacks(
+            windowID: windowID,
+            presentationID: presentationID,
+            onBindingSetNil: dismissForThisPresentation,
+            onDismiss: dismissForThisPresentation,
+            onCloseButton: dismissForThisPresentation
+        )
     }
 
     public func dispatchPresentOfflineBoundaryInfo(in windowID: WorkspaceWindowID) {
@@ -434,7 +478,12 @@ public final class OfflineWorkspaceEventCoordinator {
                       controller.activeWindowID == originWindow else {
                     continue
                 }
-                await controller.selectDeviceExplicitly(deviceID, in: deviceWindow, from: originWindow)
+                await controller.selectDeviceExplicitly(
+                    deviceID,
+                    in: deviceWindow,
+                    from: originWindow,
+                    alreadyPreparedSynchronously: true
+                )
                 onStateDidChange?()
 
             case .shortcut(let action, let focus, let sourceWindow, let scope, let requireActiveSourceWindow, let completion):
