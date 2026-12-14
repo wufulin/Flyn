@@ -1,0 +1,27 @@
+name: Native macOS
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run FlynKit offline Swift 6 tests
+        run: swift test --package-path Packages/FlynKit
+      - name: Build Flyn macOS app (unsigned)
+        run: |
+          xcodebuild \
+            -project Flyn.xcodeproj \
+            -scheme Flyn \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build

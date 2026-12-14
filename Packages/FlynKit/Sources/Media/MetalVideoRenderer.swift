@@ -1,0 +1,411 @@
+import CoreGraphics
+import CoreVideo
+import DeviceCore
+import Foundation
+import Metal
+import MetalKit
+import os
+
+/// Metal Uniform 布局，与 VideoShaders.metal 的 VideoUniforms 字节对齐保持一致。
+public struct MetalVideoUniforms: Sendable {
+    public var viewportRect: SIMD4<Float>
+    public var activeCrop: SIMD4<Float>
+    public var rotationSteps: Int32
+    public var colorSpaceMode: Int32
+    public var cornerRadiusNorm: Float
+    public var aspectRatio: Float
+
+    public init(
+        viewportRect: SIMD4<Float>,
+        activeCrop: SIMD4<Float>,
+        rotationSteps: Int32,
+        colorSpaceMode: Int32,
+        cornerRadiusNorm: Float = 0,
+        aspectRatio: Float = 1
+    ) {
+        self.viewportRect = viewportRect
+        self.activeCrop = activeCrop
+        self.rotationSteps = rotationSteps
+        self.colorSpaceMode = colorSpaceMode
+        self.cornerRadiusNorm = cornerRadiusNorm
+        self.aspectRatio = aspectRatio
+    }
+}
+
+public enum MetalRendererError: Error, Sendable {
+    case metalDeviceUnavailable
+    case commandQueueUnavailable
+    case shaderCompilationFailed(String)
+    case textureCacheCreationFailed(CVReturn)
+}
+
+private final class RetainedGPUResources: @unchecked Sendable {
+    let objects: [AnyObject]
+    init(_ objects: [AnyObject]) { self.objects = objects }
+}
+
+/// 基于 CVMetalTextureCache 的低延迟 Metal 视频渲染器（支持 NV12 双平面与 BGRA 单平面）。
+///
+/// 关键保证：
+/// - 视口矩形严格复用 `CoordinateMapper.transformedContentRect`，保证画面绘制与输入坐标换算完全一致；
+/// - 支持运行时安全重绑 `frameSlot` 与 `SurfaceBindingKey`，确保画布、目标设备与实际呈现帧一一对应；
+/// - 仅在真实上屏回调（`MTLDrawable.addPresentedHandler`）中写入 `PresentationReceipt` 与 `presentedAtNanoseconds`；
+/// - 将 CVMetalTexture 与 CVPixelBuffer 持有到 GPU 命令缓冲执行完毕，避免渲染中途帧被释放。
+public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
+    public let device: MTLDevice
+
+    private let commandQueue: MTLCommandQueue
+    private let bgraPipelineState: MTLRenderPipelineState
+    private let nv12PipelineState: MTLRenderPipelineState
+    private let textureCache: CVMetalTextureCache
+    private let clock: any MonotonicClock
+
+    private struct RendererState {
+        var frameSlot: LatestFrameSlot
+        var bindingKey: SurfaceBindingKey?
+        var onPresented: (@Sendable (PresentationReceipt) -> Void)?
+        var zoomScale: Double = 1.0
+        var panOffset: CGPoint = .zero
+        var lastPresentedFrameID: UInt64 = 0
+        var renderedDrawCount: UInt64 = 0
+    }
+
+    private let stateLock: OSAllocatedUnfairLock<RendererState>
+
+    public init(
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        frameSlot: LatestFrameSlot,
+        bindingKey: SurfaceBindingKey? = nil,
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        colorPixelFormat: MTLPixelFormat = .bgra8Unorm,
+        onPresented: (@Sendable (PresentationReceipt) -> Void)? = nil
+    ) throws {
+        guard let device else {
+            throw MetalRendererError.metalDeviceUnavailable
+        }
+        guard let commandQueue = device.makeCommandQueue() else {
+            throw MetalRendererError.commandQueueUnavailable
+        }
+
+        let library = try Self.loadShaderLibrary(device: device)
+
+        guard let vertexFn = library.makeFunction(name: "flynVideoVertex"),
+              let bgraFn = library.makeFunction(name: "flynBGRAFragment"),
+              let nv12Fn = library.makeFunction(name: "flynNV12Fragment") else {
+            throw MetalRendererError.shaderCompilationFailed("缺少必需的 Metal 着色器入口")
+        }
+
+        let bgraDesc = MTLRenderPipelineDescriptor()
+        bgraDesc.vertexFunction = vertexFn
+        bgraDesc.fragmentFunction = bgraFn
+        bgraDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+        let bgraPipeline = try device.makeRenderPipelineState(descriptor: bgraDesc)
+
+        let nv12Desc = MTLRenderPipelineDescriptor()
+        nv12Desc.vertexFunction = vertexFn
+        nv12Desc.fragmentFunction = nv12Fn
+        nv12Desc.colorAttachments[0].pixelFormat = colorPixelFormat
+        let nv12Pipeline = try device.makeRenderPipelineState(descriptor: nv12Desc)
+
+        var cache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        guard cacheStatus == kCVReturnSuccess, let textureCache = cache else {
+            throw MetalRendererError.textureCacheCreationFailed(cacheStatus)
+        }
+
+        self.device = device
+        self.commandQueue = commandQueue
+        self.bgraPipelineState = bgraPipeline
+        self.nv12PipelineState = nv12Pipeline
+        self.textureCache = textureCache
+        self.clock = clock
+        self.stateLock = OSAllocatedUnfairLock(
+            initialState: RendererState(
+                frameSlot: frameSlot,
+                bindingKey: bindingKey,
+                onPresented: onPresented
+            )
+        )
+        super.init()
+    }
+
+    public var frameSlot: LatestFrameSlot {
+        stateLock.withLock { $0.frameSlot }
+    }
+
+    public var currentBindingKey: SurfaceBindingKey? {
+        stateLock.withLock { $0.bindingKey }
+    }
+
+    /// 原子重绑渲染器到新的帧槽与画布绑定键（修复 SwiftUI 复用 NSView 时帧槽不切换的错绑风险）。
+    public func rebind(
+        frameSlot: LatestFrameSlot,
+        bindingKey: SurfaceBindingKey,
+        onPresented: (@Sendable (PresentationReceipt) -> Void)?
+    ) {
+        stateLock.withLock { state in
+            state.frameSlot = frameSlot
+            state.bindingKey = bindingKey
+            state.onPresented = onPresented
+            state.lastPresentedFrameID = 0
+        }
+    }
+
+    public func setViewTransform(zoomScale: Double, panOffset: CGPoint) {
+        stateLock.withLock { state in
+            state.zoomScale = max(0.25, zoomScale)
+            state.panOffset = panOffset
+        }
+    }
+
+    public var renderedDrawCount: UInt64 {
+        stateLock.withLock { $0.renderedDrawCount }
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    public func draw(in view: MTKView) {
+        let current = stateLock.withLock { state in
+            (
+                slot: state.frameSlot,
+                bindingKey: state.bindingKey,
+                onPresented: state.onPresented,
+                zoomScale: state.zoomScale,
+                panOffset: state.panOffset
+            )
+        }
+        guard !current.slot.isRenderingPaused else { return }
+        guard let drawable = view.currentDrawable,
+              let renderPassDescriptor = view.currentRenderPassDescriptor else {
+            return
+        }
+
+        renderPassDescriptor.colorAttachments[0].loadAction = .clear
+        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
+        renderPassDescriptor.colorAttachments[0].storeAction = .store
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            return
+        }
+
+        var retainedObjects: [AnyObject] = []
+        var drawnSnapshot: FrameSnapshot? = nil
+
+        if let presented = current.slot.readLatest(),
+           presented.snapshot.session.deviceID == current.slot.deviceID,
+           (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) {
+            let viewport = SurfaceViewport(
+                boundsSize: view.bounds.size,
+                zoomScale: current.zoomScale,
+                panOffset: current.panOffset,
+                isTopLeftOrigin: true
+            )
+
+            if var uniforms = Self.makeUniforms(viewport: viewport, frame: presented.snapshot, pixelBuffer: presented.pixelBuffer) {
+                let pixelFormat = CVPixelBufferGetPixelFormatType(presented.pixelBuffer)
+                var didEncodeDraw = false
+
+                if pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                    pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                    if let (yTexRef, cbcrTexRef, yTex, cbcrTex) = makeNV12Textures(pixelBuffer: presented.pixelBuffer) {
+                        retainedObjects.append(presented)
+                        retainedObjects.append(yTexRef)
+                        retainedObjects.append(cbcrTexRef)
+
+                        encoder.setRenderPipelineState(nv12PipelineState)
+                        encoder.setVertexBytes(&uniforms, length: MemoryLayout<MetalVideoUniforms>.stride, index: 0)
+                        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MetalVideoUniforms>.stride, index: 0)
+                        encoder.setFragmentTexture(yTex, index: 0)
+                        encoder.setFragmentTexture(cbcrTex, index: 1)
+                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        didEncodeDraw = true
+                    }
+                } else if pixelFormat == kCVPixelFormatType_32BGRA {
+                    if let (texRef, texture) = makeBGRATexture(pixelBuffer: presented.pixelBuffer) {
+                        retainedObjects.append(presented)
+                        retainedObjects.append(texRef)
+
+                        encoder.setRenderPipelineState(bgraPipelineState)
+                        encoder.setVertexBytes(&uniforms, length: MemoryLayout<MetalVideoUniforms>.stride, index: 0)
+                        encoder.setFragmentTexture(texture, index: 0)
+                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        didEncodeDraw = true
+                    }
+                }
+
+                if didEncodeDraw {
+                    drawnSnapshot = presented.snapshot
+                    stateLock.withLock { state in
+                        state.lastPresentedFrameID = presented.snapshot.frameID
+                        state.renderedDrawCount &+= 1
+                    }
+                }
+            }
+        }
+
+        encoder.endEncoding()
+
+        // 仅在真正上屏的 MTLDrawable 呈现回调中写入 presentedAt 并回传 PresentationReceipt。
+        if let drawnSnapshot, let bindingKey = current.bindingKey {
+            let slot = current.slot
+            let clock = self.clock
+            let callback = current.onPresented
+            drawable.addPresentedHandler { _ in
+                let presentedAt = max(clock.nowNanoseconds(), drawnSnapshot.receivedAtNanoseconds)
+                let receipt = PresentationReceipt(
+                    binding: bindingKey,
+                    session: drawnSnapshot.session,
+                    frameID: drawnSnapshot.frameID,
+                    geometryID: drawnSnapshot.geometryID,
+                    generatedAtNanoseconds: drawnSnapshot.receivedAtNanoseconds,
+                    presentedAtNanoseconds: presentedAt
+                )
+                slot.recordPresented(receipt)
+                callback?(receipt)
+            }
+        }
+
+        commandBuffer.present(drawable)
+
+        // 保留纹理与像素缓冲引用直至 GPU 渲染完成。
+        let holdUntilComplete = RetainedGPUResources(retainedObjects)
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(holdUntilComplete) {}
+        }
+        commandBuffer.commit()
+    }
+
+    /// 计算与 CoordinateMapper 完全一致的绘制 Uniforms（同时可供离线单测核对几何一致性）。
+    public static func makeUniforms(
+        viewport: SurfaceViewport,
+        frame: FrameSnapshot,
+        pixelBuffer: CVPixelBuffer?
+    ) -> MetalVideoUniforms? {
+        guard viewport.boundsSize.width > 0, viewport.boundsSize.height > 0,
+              let rect = CoordinateMapper.transformedContentRect(in: viewport, frame: frame) else {
+            return nil
+        }
+
+        let normRect = SIMD4<Float>(
+            Float(rect.minX / viewport.boundsSize.width),
+            Float(rect.minY / viewport.boundsSize.height),
+            Float(rect.width / viewport.boundsSize.width),
+            Float(rect.height / viewport.boundsSize.height)
+        )
+        let cropRect = SIMD4<Float>(
+            Float(frame.activeCrop.x),
+            Float(frame.activeCrop.y),
+            Float(frame.activeCrop.width),
+            Float(frame.activeCrop.height)
+        )
+        let rotationSteps: Int32
+        switch frame.orientation {
+        case .portrait0, .unknown: rotationSteps = 0
+        case .landscape90: rotationSteps = 1
+        case .portrait180: rotationSteps = 2
+        case .landscape270: rotationSteps = 3
+        }
+
+        let colorSpaceMode = detectColorSpaceMode(pixelBuffer: pixelBuffer)
+        return MetalVideoUniforms(
+            viewportRect: normRect,
+            activeCrop: cropRect,
+            rotationSteps: rotationSteps,
+            colorSpaceMode: colorSpaceMode,
+            cornerRadiusNorm: 0,
+            aspectRatio: Float(frame.displayContentPixelSize.aspectRatio)
+        )
+    }
+
+    private static func detectColorSpaceMode(pixelBuffer: CVPixelBuffer?) -> Int32 {
+        guard let pixelBuffer else { return 0 }
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let isFullRange = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        let matrixAttachment = CVBufferCopyAttachment(
+            pixelBuffer,
+            kCVImageBufferYCbCrMatrixKey,
+            nil
+        ) as? String
+        let isBT601 = (matrixAttachment == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String))
+
+        switch (isBT601, isFullRange) {
+        case (false, false): return 0
+        case (false, true): return 1
+        case (true, false): return 2
+        case (true, true): return 3
+        }
+    }
+
+    private func makeBGRATexture(pixelBuffer: CVPixelBuffer) -> (CVMetalTexture, MTLTexture)? {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        var cvTexture: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            pixelBuffer,
+            nil,
+            .bgra8Unorm,
+            width,
+            height,
+            0,
+            &cvTexture
+        )
+        guard status == kCVReturnSuccess, let cvTexture, let mtlTexture = CVMetalTextureGetTexture(cvTexture) else {
+            return nil
+        }
+        return (cvTexture, mtlTexture)
+    }
+
+    private func makeNV12Textures(pixelBuffer: CVPixelBuffer) -> (CVMetalTexture, CVMetalTexture, MTLTexture, MTLTexture)? {
+        let yWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let yHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let uvWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let uvHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+
+        var yRef: CVMetalTexture?
+        var uvRef: CVMetalTexture?
+
+        let yStatus = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            pixelBuffer,
+            nil,
+            .r8Unorm,
+            yWidth,
+            yHeight,
+            0,
+            &yRef
+        )
+        let uvStatus = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            pixelBuffer,
+            nil,
+            .rg8Unorm,
+            uvWidth,
+            uvHeight,
+            1,
+            &uvRef
+        )
+        guard yStatus == kCVReturnSuccess, uvStatus == kCVReturnSuccess,
+              let yRef, let uvRef,
+              let yTex = CVMetalTextureGetTexture(yRef),
+              let uvTex = CVMetalTextureGetTexture(uvRef) else {
+            return nil
+        }
+        return (yRef, uvRef, yTex, uvTex)
+    }
+
+    private static func loadShaderLibrary(device: MTLDevice) throws -> MTLLibrary {
+        if let defaultLib = try? device.makeDefaultLibrary(bundle: Bundle.module) {
+            return defaultLib
+        }
+        if let shaderURL = Bundle.module.url(forResource: "VideoShaders", withExtension: "metal"),
+           let source = try? String(contentsOf: shaderURL, encoding: .utf8) {
+            return try device.makeLibrary(source: source, options: nil)
+        }
+        throw MetalRendererError.shaderCompilationFailed("无法从 Media 资源包加载 VideoShaders.metal")
+    }
+}

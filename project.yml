@@ -1,0 +1,56 @@
+name: Flyn
+options:
+  bundleIdPrefix: app.flyn
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+packages:
+  FlynKit:
+    path: Packages/FlynKit
+settings:
+  base:
+    ARCHS: arm64
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+targets:
+  Flyn:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: App/Flyn
+        excludes:
+          - Resources/Info.plist
+    info:
+      path: App/Flyn/Resources/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.flyn.desktop
+        PRODUCT_NAME: Flyn
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/Flyn/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - package: FlynKit
+        product: DeviceCore
+      - package: FlynKit
+        product: Media
+      - package: FlynKit
+        product: AndroidBridge
+      - package: FlynKit
+        product: AppleBridge
+schemes:
+  Flyn:
+    build:
+      targets:
+        Flyn: all
+    run:
+      config: Debug

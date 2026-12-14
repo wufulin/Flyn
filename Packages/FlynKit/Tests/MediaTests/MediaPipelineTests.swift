@@ -1,0 +1,408 @@
+import CoreMedia
+import CoreVideo
+import DeviceCore
+import Foundation
+import Media
+import Metal
+import Testing
+import VideoToolbox
+import os
+
+/// 离线测试辅助：使用 VideoToolbox 本地编码几帧真实 H.264 Annex B 码流，验证解码、变分辨率与断流恢复。
+private enum LocalH264FixtureEncoder {
+    static func encodeAnnexBFrames(
+        size: PixelSize,
+        frameCount: Int,
+        startPTSNanoseconds: UInt64 = 0
+    ) throws -> [EncodedVideoUnit] {
+        var session: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(size.width),
+            height: Int32(size.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        )
+        guard createStatus == noErr, let session else {
+            throw BitstreamParseError.unsupportedFormatDescription(createStatus)
+        }
+        defer { VTCompressionSessionInvalidate(session) }
+
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 30 as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+
+        let unitsLock = OSAllocatedUnfairLock<[EncodedVideoUnit]>(initialState: [])
+
+        for idx in 0..<frameCount {
+            guard let pb = SyntheticFrameGenerator.makeBGRAPixelBuffer(
+                state: .init(
+                    title: "H264 回放",
+                    subtitle: "离线编解码测试",
+                    sourceSize: size,
+                    frameIndex: UInt64(idx + 1)
+                )
+            ) else {
+                continue
+            }
+
+            let ptsNS = startPTSNanoseconds + UInt64(idx) * 33_333_333
+            let pts = CMTime(value: Int64(ptsNS), timescale: 1_000_000_000)
+            let frameProps: CFDictionary? = (idx == 0)
+                ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+                : nil
+
+            let encodeStatus = VTCompressionSessionEncodeFrame(
+                session,
+                imageBuffer: pb,
+                presentationTimeStamp: pts,
+                duration: .invalid,
+                frameProperties: frameProps,
+                infoFlagsOut: nil
+            ) { status, _, sampleBuffer in
+                guard status == noErr, let sampleBuffer else { return }
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
+                let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+                let isKeyframe = !notSync
+
+                var nalUnits: [Data] = []
+                if isKeyframe, let desc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+                    var count = 0
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+                    for pIndex in 0..<count {
+                        var ptr: UnsafePointer<UInt8>?
+                        var len = 0
+                        if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: pIndex, parameterSetPointerOut: &ptr, parameterSetSizeOut: &len, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                           let ptr, len > 0 {
+                            nalUnits.append(Data(bytes: ptr, count: len))
+                        }
+                    }
+                }
+
+                if let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                    var totalLength = 0
+                    var dataPointer: UnsafeMutablePointer<Int8>?
+                    if CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPointer) == kCMBlockBufferNoErr,
+                       let dataPointer, totalLength > 0 {
+                        let rawAVCC = Data(bytes: dataPointer, count: totalLength)
+                        if let slices = try? VideoBitstreamParser.splitLengthPrefixedNALUnits(rawAVCC) {
+                            nalUnits.append(contentsOf: slices)
+                        }
+                    }
+                }
+
+                guard !nalUnits.isEmpty else { return }
+                let annexB = VideoBitstreamParser.makeAnnexBData(from: nalUnits)
+                unitsLock.withLock { list in
+                    list.append(
+                        EncodedVideoUnit(
+                            codec: .h264,
+                            framing: .annexB,
+                            payload: annexB,
+                            presentationTimestampNanoseconds: ptsNS,
+                            isConfig: false,
+                            isKeyframe: isKeyframe
+                        )
+                    )
+                }
+            }
+
+            if encodeStatus != noErr {
+                throw BitstreamParseError.unsupportedFormatDescription(encodeStatus)
+            }
+        }
+
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        return unitsLock.withLock { $0 }
+    }
+}
+
+@Suite("Media 码流解析、VideoToolbox 解码与预算测试")
+struct MediaPipelineTests {
+
+    @Test("Annex B 3/4 字节起始码与 AVCC 长前缀互转及 H.264/HEVC 参数集提取")
+    func bitstreamParsingAndParameterSetExtraction() throws {
+        // 构造混合 3 字节与 4 字节起始码的 H.264 Annex B 码流：SPS(7) + PPS(8) + IDR(5)。
+        let sps = Data([0x67, 0x64, 0x00, 0x1F])
+        let pps = Data([0x68, 0xEE, 0x3C, 0x80])
+        let idr = Data([0x65, 0x88, 0x84, 0x00, 0x11])
+
+        var annexB = Data([0x00, 0x00, 0x00, 0x01])
+        annexB.append(sps)
+        annexB.append(contentsOf: [0x00, 0x00, 0x01])
+        annexB.append(pps)
+        annexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        annexB.append(idr)
+
+        let split = VideoBitstreamParser.splitAnnexBNALUnits(annexB)
+        #expect(split == [sps, pps, idr])
+
+        let inspected = VideoBitstreamParser.inspectNALUnits(split, codec: .h264)
+        #expect(inspected.parameterSets.sps == [sps])
+        #expect(inspected.parameterSets.pps == [pps])
+        #expect(inspected.sliceNALUnits == [idr])
+        #expect(inspected.containsKeyframe == true)
+
+        let avcc = VideoBitstreamParser.makeLengthPrefixedData(from: split)
+        let roundTripped = try VideoBitstreamParser.splitLengthPrefixedNALUnits(avcc)
+        #expect(roundTripped == split)
+
+        // 截断或非法长度前缀必须报错。
+        #expect(throws: BitstreamParseError.truncatedLengthPrefix) {
+            _ = try VideoBitstreamParser.splitLengthPrefixedNALUnits(Data([0x00, 0x01]))
+        }
+        #expect(throws: BitstreamParseError.invalidNALUnitLength) {
+            _ = try VideoBitstreamParser.splitLengthPrefixedNALUnits(Data([0x00, 0x00, 0x00, 0x10, 0x65]))
+        }
+
+        // HEVC 参数集（VPS=32, SPS=33, PPS=34, IDR=19）提取验证。
+        let vps = Data([32 << 1, 0x01, 0xAA])
+        let hsps = Data([33 << 1, 0x01, 0xBB])
+        let hpps = Data([34 << 1, 0x01, 0xCC])
+        let hidr = Data([19 << 1, 0x01, 0xDD])
+        let hevc = VideoBitstreamParser.inspectNALUnits([vps, hsps, hpps, hidr], codec: .hevc)
+        #expect(hevc.parameterSets.isComplete(for: .hevc))
+        #expect(hevc.containsKeyframe == true)
+        #expect(hevc.sliceNALUnits == [hidr])
+    }
+
+    @Test("真实 VideoToolbox H.264 解码：支持旋转、变分辨率重建与断流关键帧恢复")
+    func videoToolboxDecodesRotatesResizesAndRecoversAfterInterruption() throws {
+        let deviceID = UUID()
+        let sessionKey = SessionKey(deviceID: deviceID, generation: 1)
+        let clock = ManualClock(initialNanoseconds: 5_000_000_000)
+        let slot = LatestFrameSlot(deviceID: deviceID)
+        let decoder = VideoToolboxDecoder(deviceID: deviceID, initialSession: sessionKey, frameSlot: slot, clock: clock)
+
+        let eventsLock = OSAllocatedUnfairLock<[VideoDecoderEvent]>(initialState: [])
+        decoder.setOnEvent { event in
+            eventsLock.withLock { $0.append(event) }
+        }
+
+        // 1. 首段 320x640 H.264 码流（1 个 IDR + 2 个 P 帧）。
+        let batch1 = try LocalH264FixtureEncoder.encodeAnnexBFrames(size: PixelSize(width: 320, height: 640), frameCount: 3)
+        #expect(batch1.count == 3)
+        for unit in batch1 {
+            decoder.decodeSynchronously(unit, for: sessionKey)
+        }
+
+        let firstFrame = try #require(slot.readLatest())
+        #expect(firstFrame.snapshot.sourceSize == PixelSize(width: 320, height: 640))
+        #expect(firstFrame.snapshot.orientation == .portrait0)
+        let initialFormatGen = firstFrame.formatGeneration
+        let initialGeometryID = firstFrame.snapshot.geometryID
+
+        // 2. 旋转画面方向并验证 geometryID 递增。
+        decoder.updateDisplayGeometry(orientation: .landscape90)
+        let rotatedBatch = try LocalH264FixtureEncoder.encodeAnnexBFrames(size: PixelSize(width: 320, height: 640), frameCount: 1, startPTSNanoseconds: 200_000_000)
+        decoder.decodeSynchronously(rotatedBatch[0], for: sessionKey)
+        let rotatedFrame = try #require(slot.readLatest())
+        #expect(rotatedFrame.snapshot.orientation == .landscape90)
+        #expect(rotatedFrame.snapshot.geometryID > initialGeometryID)
+
+        // 3. 中途变分辨率为 480x864：应递增 formatGeneration 并重建解码器。
+        let batch2 = try LocalH264FixtureEncoder.encodeAnnexBFrames(size: PixelSize(width: 480, height: 864), frameCount: 3, startPTSNanoseconds: 400_000_000)
+        for unit in batch2 {
+            decoder.decodeSynchronously(unit, for: sessionKey)
+        }
+        let resizedFrame = try #require(slot.readLatest())
+        #expect(resizedFrame.snapshot.sourceSize == PixelSize(width: 480, height: 864))
+        #expect(resizedFrame.formatGeneration > initialFormatGen)
+        #expect(decoder.metrics.formatRebuilds >= 2)
+
+        // 4. 模拟断流：非关键帧被丢弃，直到下一关键帧恢复。
+        decoder.markStreamInterrupted()
+        let nonKeyUnit = batch2.last!
+        #expect(nonKeyUnit.isKeyframe == false)
+        decoder.decodeSynchronously(nonKeyUnit, for: sessionKey)
+        #expect(decoder.metrics.droppedNonKeyframeWhileRecovering >= 1)
+
+        // 送入新的关键帧恢复输出。
+        let recoveryBatch = try LocalH264FixtureEncoder.encodeAnnexBFrames(size: PixelSize(width: 480, height: 864), frameCount: 1, startPTSNanoseconds: 900_000_000)
+        decoder.decodeSynchronously(recoveryBatch[0], for: sessionKey)
+        let recoveredFrame = try #require(slot.readLatest())
+        #expect(recoveredFrame.snapshot.frameID > resizedFrame.snapshot.frameID)
+
+        // 5. 模拟旧 formatGeneration 的迟到回调：绝不能覆盖最新帧。
+        let staleFrame = PresentedFrame(
+            pixelBuffer: firstFrame.pixelBuffer,
+            snapshot: firstFrame.snapshot,
+            formatGeneration: initialFormatGen
+        )
+        #expect(slot.publish(staleFrame) == false)
+        #expect(slot.readLatest()?.snapshot.frameID == recoveredFrame.snapshot.frameID)
+
+        // 6. 验证从 LatestFrameSlot 内存截图输出与当前呈现帧版本一致。
+        let capture = try #require(slot.captureCGImage())
+        #expect(capture.snapshot.frameID == recoveredFrame.snapshot.frameID)
+        #expect(capture.image.width == 480 && capture.image.height == 864)
+    }
+
+    @Test("ADR 0007 解码预算：不可见暂停绘制不虚减解码开销，超限时拒绝新流而不降级操控设备")
+    func decodeBudgetSeparatesDecodeFromRenderAndProtectsActiveControl() {
+        let budget = DecodeBudget(maxActiveStreams: 2, maxDecodePixelsPerSecond: 150_000_000)
+        let controlDevice = UUID()
+        let previewDevice = UUID()
+        let extraDevice = UUID()
+
+        let controlEntry = StreamBudgetEntry(
+            deviceID: controlDevice,
+            tier: .control,
+            sourceSize: PixelSize(width: 1080, height: 1920),
+            decodeFPS: 60,
+            renderFPS: 60,
+            isVisible: true,
+            isActiveControlTarget: true
+        )
+        // 1080 * 1920 * 60 = 124,416,000 px/s
+        if case .admitted = budget.admit(controlEntry) {} else {
+            Issue.record("首路操控流应通过准入")
+        }
+
+        // 将首路设为不可见：绘制吞吐变为 0，但解码吞吐仍占 124.4M px/s。
+        budget.updateVisibility(for: controlDevice, isVisible: false, renderFPS: 0)
+        let snapAfterHide = budget.snapshot()
+        #expect(snapAfterHide.totalRenderPixelsPerSecond == 0)
+        #expect(snapAfterHide.totalDecodePixelsPerSecond == 124_416_000)
+
+        // 加入第二路预览流超出 150M 预算，应被拒绝且保留原操控流。
+        let heavyPreview = StreamBudgetEntry(
+            deviceID: previewDevice,
+            tier: .preview,
+            sourceSize: PixelSize(width: 1080, height: 1920),
+            decodeFPS: 30,
+            renderFPS: 30
+        )
+        if case .rejected = budget.admit(heavyPreview) {} else {
+            Issue.record("超预算的新流应被拒绝")
+        }
+
+        // 加入轻量的总览流（720x1280 @ 15fps = 13.8M）应通过。
+        let lightOverview = StreamBudgetEntry(
+            deviceID: previewDevice,
+            tier: .overview,
+            sourceSize: PixelSize(width: 720, height: 1280),
+            decodeFPS: 15,
+            renderFPS: 15
+        )
+        if case .admitted = budget.admit(lightOverview) {} else {
+            Issue.record("预算内的总览流应通过")
+        }
+
+        // 超出最大路数上限（2 路）时拒绝第 3 路。
+        let third = StreamBudgetEntry(
+            deviceID: extraDevice,
+            tier: .overview,
+            sourceSize: PixelSize(width: 360, height: 640),
+            decodeFPS: 15,
+            renderFPS: 15
+        )
+        if case .rejected(_, let activeCount, let maxStreams) = budget.admit(third) {
+            #expect(activeCount == 2 && maxStreams == 2)
+        } else {
+            Issue.record("超过最大路数上限应被拒绝")
+        }
+    }
+
+    @Test("MetalVideoRenderer 着色器编译与几何 Uniforms 一致性校验")
+    func metalRendererUniformsAndShaderCompilation() throws {
+        let deviceID = UUID()
+        let frame = FrameSnapshot(
+            session: SessionKey(deviceID: deviceID, generation: 1),
+            frameID: 1,
+            geometryID: 1,
+            sourceSize: PixelSize(width: 1080, height: 2340),
+            orientation: .landscape90,
+            activeCrop: .full,
+            receivedAtNanoseconds: 100
+        )
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 800, height: 400))
+        let uniforms = try #require(MetalVideoRenderer.makeUniforms(viewport: viewport, frame: frame, pixelBuffer: nil))
+        #expect(uniforms.rotationSteps == 1)
+        #expect(uniforms.viewportRect.z > 0 && uniforms.viewportRect.w > 0)
+
+        if let mtlDevice = MTLCreateSystemDefaultDevice() {
+            let slotA = LatestFrameSlot(deviceID: deviceID)
+            let bindingA = SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(), bindingGeneration: 1, deviceID: deviceID)
+            let renderer = try MetalVideoRenderer(device: mtlDevice, frameSlot: slotA, bindingKey: bindingA)
+            #expect(renderer.renderedDrawCount == 0)
+            #expect(renderer.frameSlot === slotA)
+            #expect(renderer.currentBindingKey == bindingA)
+
+            // 验证运行时帧槽重绑（Rune 静态审查项：DeviceMetalSurfaceView.updateNSView 复用时必须切换帧槽与绑定代次）。
+            let deviceB = UUID()
+            let slotB = LatestFrameSlot(deviceID: deviceB)
+            let bindingB = SurfaceBindingKey(windowID: "window.main", surfaceID: bindingA.surfaceID, bindingGeneration: 2, deviceID: deviceB)
+            renderer.rebind(frameSlot: slotB, bindingKey: bindingB, onPresented: nil)
+            #expect(renderer.frameSlot === slotB)
+            #expect(renderer.currentBindingKey == bindingB)
+        }
+    }
+
+    @Test("LatestFrameSlot 分开统计帧生成时间与真实上屏呈现时间，生产帧绝不伪造 presentedAt")
+    func frameSlotSeparatesGenerationAndPresentationMetrics() throws {
+        let deviceID = UUID()
+        let slot = LatestFrameSlot(deviceID: deviceID)
+        let pb = try #require(
+            SyntheticFrameGenerator.makeBGRAPixelBuffer(
+                state: .init(
+                    title: "演示 A",
+                    subtitle: "水印测试",
+                    sourceSize: PixelSize(width: 240, height: 480),
+                    frameIndex: 1,
+                    watermarkID: "WM-A",
+                    tapCount: 3,
+                    sessionGeneration: 2
+                )
+            )
+        )
+
+        let generatedSnap = FrameSnapshot(
+            session: SessionKey(deviceID: deviceID, generation: 2),
+            frameID: 10,
+            geometryID: 1,
+            sourceSize: PixelSize(width: 240, height: 480),
+            orientation: .portrait0,
+            receivedAtNanoseconds: 1_000_000,
+            presentedAtNanoseconds: nil
+        )
+        #expect(slot.publish(PresentedFrame(pixelBuffer: pb, snapshot: generatedSnap, formatGeneration: 1)))
+        #expect(slot.readLatest()?.snapshot.presentedAtNanoseconds == nil)
+        #expect(slot.timingMetrics.generatedFrameCount == 1)
+        #expect(slot.timingMetrics.presentedFrameCount == 0)
+        #expect(slot.timingMetrics.lastPresentedAtNanoseconds == nil)
+
+        // 仅在真实上屏回执到达后递增 presentedFrameCount 并计算上屏延迟。
+        let receipt = PresentationReceipt(
+            binding: SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(), bindingGeneration: 1, deviceID: deviceID),
+            session: generatedSnap.session,
+            frameID: 10,
+            geometryID: 1,
+            generatedAtNanoseconds: 1_000_000,
+            presentedAtNanoseconds: 1_016_000
+        )
+        slot.recordPresented(receipt)
+        #expect(slot.timingMetrics.presentedFrameCount == 1)
+        #expect(slot.timingMetrics.lastPresentedAtNanoseconds == 1_016_000)
+        #expect(slot.timingMetrics.lastPresentLatencyNanoseconds == 16_000)
+
+        // 倒退时间回执被拒绝。
+        let regressive = PresentationReceipt(
+            binding: receipt.binding,
+            session: generatedSnap.session,
+            frameID: 9,
+            geometryID: 1,
+            generatedAtNanoseconds: 900_000,
+            presentedAtNanoseconds: 1_005_000
+        )
+        slot.recordPresented(regressive)
+        #expect(slot.timingMetrics.presentedFrameCount == 1)
+        #expect(slot.timingMetrics.rejectedPresentationReceiptCount == 1)
+    }
+}
