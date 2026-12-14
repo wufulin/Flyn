@@ -20,7 +20,9 @@ try {
   assert(preview.equals(fs.readFileSync(path.join(prototype, 'Flyn.html'))),
     'Stale Flyn.html. Run node docs/prototype/Source/build.cjs');
   assert.doesNotMatch(preview.toString(), /@(MARK|LAKE)@|\/\*(STYLE|SCRIPTS)\*\/|<script[^>]+src=/i);
-  for (const file of ['README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/prototype/使用说明.md']) {
+  const decisions = fs.readdirSync(path.join(root, 'docs/decisions'))
+    .filter(name => name.endsWith('.md')).map(name => 'docs/decisions/' + name);
+  for (const file of ['README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/prototype/使用说明.md', ...decisions]) {
     const doc = path.join(root, file);
     for (const [, href] of fs.readFileSync(doc, 'utf8').matchAll(/\]\(([^)]+)\)/g)) {
       if (/^(https?:|#)/.test(href)) continue;

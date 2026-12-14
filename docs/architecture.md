@@ -4,7 +4,7 @@
 
 [离线原型](prototype/Flyn.html) 使用 JavaScript、Canvas 和本地素材模拟设备。设备数量上限 32 只用于检验布局。原型没有读取 USB、监听 AirPlay、执行 ADB 或发送输入。以下为原生端的建议设计，性能、系统兼容范围和并发上限待测。
 
-详细设计与工作量估算见 [macOS App 技术开发方案与排期](macos-development-plan.md)。本文维护长期架构边界，阶段目标、验收阈值及路线选择在开发方案中维护。
+详细设计与工作量估算见 [macOS App 技术开发方案与排期](macos-development-plan.md)。本文维护长期架构边界，阶段目标、验收阈值及路线选择在开发方案中维护。影响工程骨架、交付形态或安全边界的待定事项记录在[架构决策记录](decisions/README.md)中，决策接受后再更新本文。
 
 ## 建议的原生模块
 
