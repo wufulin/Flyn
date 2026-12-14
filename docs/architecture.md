@@ -10,11 +10,11 @@
 
 | 边界 | 职责 |
 | --- | --- |
-| SwiftUI 控制台与 AppKit 窗口 (`App/Flyn`) | 管理双窗口独立布局、缩放、焦点优先快捷键、悬停零位移名称区及 MetalKit 画布绑定（重用时递增 `bindingGeneration` 并重绑帧槽） |
-| 离线工作区控制器与隔离边界 (`DeviceCore`) | `OfflineWorkspaceController` 维护跨窗唯一全局输入目标、首击只选中与副窗关闭/重开生命周期；`OfflineZeroSideEffectGateway` 硬隔离真机枚举、外部驱动与真实账本回收 |
+| SwiftUI 控制台与 AppKit 窗口 (`App/Flyn`) | 采用单实例 `Window` 场景与归属窗口隔离弹层；直接接入 `WorkspaceLayoutMetrics` 布局模型与共享 `OfflineWorkspaceEventCoordinator`；画布初始化与重绑均先同步失效旧凭据并注册新绑定后再启用 `MetalVideoRenderer` |
+| 离线工作区控制器与共享事件协调器 (`DeviceCore`) | `OfflineWorkspaceController` 维护跨窗唯一全局输入目标、首击连击抑制、单机同步切换、B 恢复待呈现冻结与副窗关闭/重开生命周期；`OfflineWorkspaceEventCoordinator` 保证主线程 FIFO 事件顺序与同步抢占撤权；`OfflineZeroSideEffectGateway` 硬隔离真机枚举、外部驱动与真实账本回收 |
 | 设备注册表 (`DeviceRegistry`) | 使用稳定的内部设备 ID 关联发现记录。USB 与无线地址可变，禁止仅凭设备名称或列表位置合并 |
-| 设备会话 (`DeviceSession`) | 每台设备独立管理连接、能力、代次、单调授权序号与真实呈现凭据（`PresentationReceipt`）。换机、重绑、旋转或重连时清空呈现凭据并递增代次 |
-| 视频管线 (`Media`) | 协议适配器解析视频，VideoToolbox 按序解码，Metal 仅保留最新可用帧并仅在 `MTLDrawable.addPresentedHandler` 真实上屏回调中写入 `presentedAt`，分开统计生成与呈现时间 |
+| 设备会话 (`DeviceSession`) | 每台设备独立管理连接、能力、代次、单调授权序号（与撤权同锁原子分配）与真实呈现凭据（`PresentationReceipt`）。换机、重绑、旋转或重连时清空呈现凭据并递增代次 |
+| 视频管线 (`Media`) | 协议适配器解析视频，VideoToolbox 按序解码，Metal 严格区分 `producedAt`、`submittedAt` 与源自 `MTLDrawable.presentedTime` 的 `presentedAt`（不可用时保持 `nil` 并由门禁拒绝，绝不伪造上屏时间），按 `(generation, binding, frameID)` 唯一帧去重并在冻结期零上报 |
 | 输入路由与串行临界区 (`InputRouter` / `DeviceInputExecutor`) | 按下固定目标、绑定、代次、几何、操作者及授权序号；`AtomicInputPermitBox` 临界区锁严格串行化最终校验、同步写入与撤权，消除 TOCTOU；仅投屏在分发层阻断 |
 | 外部进程监管 (`ProcessSupervisor`) | 统一管理未来真机阶段的子进程组、持久化账本与重启限流；离线演示模式不激活真实账本回收 |
 

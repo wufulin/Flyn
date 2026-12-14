@@ -405,4 +405,80 @@ struct MediaPipelineTests {
         #expect(slot.timingMetrics.presentedFrameCount == 1)
         #expect(slot.timingMetrics.rejectedPresentationReceiptCount == 1)
     }
+
+    @Test("P1-1 三时间戳换算、presentedAt==nil 拒绝、30fps 重绘唯一帧去重与掉线冻结零上报")
+    func metalRendererThreeTimestampsDeduplicationAndFrozenSuppression() throws {
+        let deviceID = UUID()
+        let slot = LatestFrameSlot(deviceID: deviceID)
+        let binding = SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(), bindingGeneration: 1, deviceID: deviceID)
+        let snapshot = FrameSnapshot(
+            session: SessionKey(deviceID: deviceID, generation: 1),
+            frameID: 42,
+            geometryID: 1,
+            sourceSize: PixelSize(width: 240, height: 480),
+            orientation: .portrait0,
+            receivedAtNanoseconds: 10_000_000_000,
+            submittedAtNanoseconds: nil,
+            presentedAtNanoseconds: nil
+        )
+
+        // 1. drawable.presentedTime <= 0 必须换算为 nil，绝不伪造上屏时间。
+        #expect(MetalVideoRenderer.convertDrawablePresentedTimeToNanoseconds(0) == nil)
+        #expect(MetalVideoRenderer.convertDrawablePresentedTimeToNanoseconds(-0.5) == nil)
+        #expect(MetalVideoRenderer.convertDrawablePresentedTimeToNanoseconds(10.016) == 10_016_000_000)
+
+        let missingReceipt = MetalVideoRenderer.makePresentationReceipt(
+            binding: binding,
+            snapshot: snapshot,
+            submittedAtNanoseconds: 10_004_000_000,
+            drawablePresentedTime: 0,
+            callbackObservedAtNanoseconds: 10_020_000_000
+        )
+        #expect(missingReceipt.producedAtNanoseconds == 10_000_000_000)
+        #expect(missingReceipt.submittedAtNanoseconds == 10_004_000_000)
+        #expect(missingReceipt.presentedAtNanoseconds == nil)
+        #expect(missingReceipt.callbackObservedAtNanoseconds == 10_020_000_000)
+        #expect(slot.recordPresented(missingReceipt) == false)
+        #expect(slot.timingMetrics.missingDisplayTimestampReceiptCount == 1)
+        #expect(slot.timingMetrics.presentedFrameCount == 0)
+
+        // 2. 合法三时间戳回执通过，且同一 (generation, binding, frameID) 重复上报被去重。
+        slot.recordSubmitted(frameID: 42, producedAtNanoseconds: 10_000_000_000, submittedAtNanoseconds: 10_004_000_000)
+        let validReceipt = MetalVideoRenderer.makePresentationReceipt(
+            binding: binding,
+            snapshot: snapshot,
+            submittedAtNanoseconds: 10_004_000_000,
+            drawablePresentedTime: 10.016,
+            callbackObservedAtNanoseconds: 10_017_000_000
+        )
+        #expect(slot.recordPresented(validReceipt) == true)
+        #expect(slot.recordPresented(validReceipt) == false)
+        #expect(slot.timingMetrics.submittedFrameCount == 1)
+        #expect(slot.timingMetrics.presentedFrameCount == 1)
+        #expect(slot.timingMetrics.duplicatePresentationReceiptCount == 1)
+        #expect(slot.timingMetrics.lastSubmitLatencyNanoseconds == 4_000_000)
+        #expect(slot.timingMetrics.lastPresentLatencyNanoseconds == 16_000_000)
+
+        // 3. MetalVideoRenderer 唯一帧提交去重与冻结态零上报。
+        if let mtlDevice = MTLCreateSystemDefaultDevice() {
+            let renderer = try MetalVideoRenderer(device: mtlDevice, frameSlot: slot, bindingKey: binding)
+            #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: snapshot, bindingKey: binding, isFrozenForDisconnect: false) == true)
+            // 30fps 重绘同一 15fps 帧必须跳过提交回执。
+            #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: snapshot, bindingKey: binding, isFrozenForDisconnect: false) == false)
+            // 冻结期即便有不同帧号也不得提交回执。
+            let nextSnap = FrameSnapshot(
+                session: snapshot.session,
+                frameID: 43,
+                geometryID: 1,
+                sourceSize: snapshot.sourceSize,
+                orientation: .portrait0,
+                receivedAtNanoseconds: 10_050_000_000
+            )
+            #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: nextSnap, bindingKey: binding, isFrozenForDisconnect: true) == false)
+            // 重绑新 binding 后允许首次提交。
+            let binding2 = SurfaceBindingKey(windowID: "window.main", surfaceID: binding.surfaceID, bindingGeneration: 2, deviceID: deviceID)
+            renderer.rebind(frameSlot: slot, bindingKey: binding2, onPresented: nil)
+            #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: snapshot, bindingKey: binding2, isFrozenForDisconnect: false) == true)
+        }
+    }
 }

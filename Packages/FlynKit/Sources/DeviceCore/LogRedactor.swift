@@ -73,6 +73,7 @@ public struct TimelineEvent: Sendable, Equatable, Identifiable {
     }
 
     public let id: UUID
+    public let sequence: UInt64
     public let timestampNanoseconds: UInt64
     public let deviceID: UUID?
     public let sessionGeneration: UInt64?
@@ -82,6 +83,7 @@ public struct TimelineEvent: Sendable, Equatable, Identifiable {
 
     public init(
         id: UUID = UUID(),
+        sequence: UInt64 = 0,
         timestampNanoseconds: UInt64,
         deviceID: UUID? = nil,
         sessionGeneration: UInt64? = nil,
@@ -90,6 +92,7 @@ public struct TimelineEvent: Sendable, Equatable, Identifiable {
         message: String
     ) {
         self.id = id
+        self.sequence = sequence
         self.timestampNanoseconds = timestampNanoseconds
         self.deviceID = deviceID
         self.sessionGeneration = sessionGeneration
@@ -101,10 +104,15 @@ public struct TimelineEvent: Sendable, Equatable, Identifiable {
 
 /// 线程安全的脱敏事件时间线，有界环形缓存避免长时间运行内存无限增长。
 public final class EventTimeline: Sendable {
+    private struct StorageState {
+        var nextSequence: UInt64 = 0
+        var events: [TimelineEvent] = []
+    }
+
     private let capacity: Int
     private let redactor: LogRedactor
     private let clock: any MonotonicClock
-    private let storage: OSAllocatedUnfairLock<[TimelineEvent]>
+    private let storage: OSAllocatedUnfairLock<StorageState>
 
     public init(
         capacity: Int = 500,
@@ -114,7 +122,7 @@ public final class EventTimeline: Sendable {
         self.capacity = max(1, capacity)
         self.redactor = redactor
         self.clock = clock
-        self.storage = OSAllocatedUnfairLock(initialState: [])
+        self.storage = OSAllocatedUnfairLock(initialState: StorageState())
     }
 
     @discardableResult
@@ -126,27 +134,30 @@ public final class EventTimeline: Sendable {
         message: String
     ) -> TimelineEvent {
         let sanitized = redactor.redact(message)
-        let event = TimelineEvent(
-            timestampNanoseconds: clock.nowNanoseconds(),
-            deviceID: deviceID,
-            sessionGeneration: sessionGeneration,
-            category: category,
-            level: level,
-            message: sanitized
-        )
-        storage.withLock { list in
-            list.append(event)
-            if list.count > capacity {
-                list.removeFirst(list.count - capacity)
+        let timestamp = clock.nowNanoseconds()
+        return storage.withLock { state in
+            state.nextSequence &+= 1
+            let event = TimelineEvent(
+                sequence: state.nextSequence,
+                timestampNanoseconds: timestamp,
+                deviceID: deviceID,
+                sessionGeneration: sessionGeneration,
+                category: category,
+                level: level,
+                message: sanitized
+            )
+            state.events.append(event)
+            if state.events.count > capacity {
+                state.events.removeFirst(state.events.count - capacity)
             }
+            return event
         }
-        return event
     }
 
     public func events(for deviceID: UUID? = nil) -> [TimelineEvent] {
-        storage.withLock { list in
-            guard let deviceID else { return list }
-            return list.filter { $0.deviceID == deviceID }
+        storage.withLock { state in
+            guard let deviceID else { return state.events }
+            return state.events.filter { $0.deviceID == deviceID }
         }
     }
 }

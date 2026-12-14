@@ -3,6 +3,7 @@ import DeviceCore
 import Foundation
 import Testing
 import os
+import os
 
 @Suite("FLYN-003 / FLYN-004 / FLYN-005 / FLYN-007 离线双窗口三路完整回归套件")
 struct OfflineDualWindowRegressionTests {
@@ -166,9 +167,12 @@ struct OfflineDualWindowRegressionTests {
         #expect(ctrl.globalInputTargetID == nil)
         #expect(devA.transport.receivedCommands.isEmpty)
 
-        // 3. 首击 A（含 clickCount==2 与拖动抬起）：只选中 A，绝不发送输入！
-        let firstDownA = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport, clickCount: 2)
+        // 3. 首击 A（真实连击序列 down/up(1) -> down/up(2) + 拖动抬起）：整段只选中 A，绝不发送输入！
+        let firstDownA = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport, clickCount: 1)
         if case .selectedOnly(devA.id, _) = firstDownA {} else { Issue.record("首击 A 应仅选中，得到 \(firstDownA)") }
+        _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
+        let secondClickInFirstChain = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport, clickCount: 2)
+        if case .selectedOnly(devA.id, _) = secondClickInFirstChain {} else { Issue.record("首击同连击 clickCount=2 仍应仅选中，得到 \(secondClickInFirstChain)") }
         _ = ctrl.pointerDragged(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 220, y: 360), viewport: rig.viewport)
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 220, y: 360), viewport: rig.viewport)
         #expect(ctrl.globalInputTargetID == devA.id)
@@ -319,7 +323,8 @@ struct OfflineDualWindowRegressionTests {
             #expect(devA.transport.receivedCommands.count == beforeCount)
         }
 
-        // 交错场景 2（10 轮）：先在临界区完成校验与回放收包（增量恰 1）-> 立即撤权 -> 同旧授权后续请求增量必为 0。
+        // 交错场景 2（10 轮真正并发屏障）：并发发送线程先在临界区完成首笔收包（增量恰 1）-> 通知并发撤权线程立即撤权 ->
+        // 撤权落地后放行并发发送线程继续发送同旧授权后续请求 -> 增量必为 0，且逐笔校验收包序号！
         for round in 1...10 {
             let authSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
             #expect(seenAuthSequences.insert(authSeq).inserted)
@@ -327,40 +332,42 @@ struct OfflineDualWindowRegressionTests {
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
             let beforeCount = devA.transport.receivedCommands.count
+            let firstSeq = UInt64(100 + round * 2)
+            let secondSeq = UInt64(100 + round * 2 + 1)
 
             let firstIntent = InputIntent(
                 session: snap.session,
                 geometryID: geo,
                 owner: .localUser,
-                sequence: UInt64(100 + round * 2),
+                sequence: firstSeq,
                 action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
                 enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
                 expectedBinding: bindingA,
                 authorizationSequence: authSeq
             )
-            let firstResult = devA.session.inputExecutor.dispatchSynchronously(firstIntent)
-            #expect(firstResult.wasDispatched)
-            #expect(devA.transport.receivedCommands.count == beforeCount + 1)
-
-            // 立即撤权并验证旧授权不可复用。
-            let revokedSeq = devA.session.revokeAuthorizationSynchronously(endActiveGestureIfTrusted: false)
-            #expect(seenAuthSequences.insert(revokedSeq).inserted)
-
             let secondIntent = InputIntent(
                 session: snap.session,
                 geometryID: geo,
                 owner: .localUser,
-                sequence: UInt64(100 + round * 2 + 1),
+                sequence: secondSeq,
                 action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
                 enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
                 expectedBinding: bindingA,
                 authorizationSequence: authSeq
             )
-            let secondResult = devA.session.inputExecutor.dispatchSynchronously(secondIntent)
+
+            let (firstResult, secondResult, revokedSeq) = await Self.runConcurrentFirstThenRevoke(
+                session: devA.session,
+                firstIntent: firstIntent,
+                secondIntent: secondIntent
+            )
+            #expect(seenAuthSequences.insert(revokedSeq).inserted)
+            #expect(firstResult.wasDispatched)
             if case .rejected(.unauthorizedOrRevoked) = secondResult {} else {
                 Issue.record("撤权后复用旧授权应拒绝，实际得到 \(secondResult)")
             }
             #expect(devA.transport.receivedCommands.count == beforeCount + 1)
+            #expect(devA.transport.receivedCommands.last?.sequence == firstSeq)
         }
     }
 
@@ -796,7 +803,7 @@ struct OfflineDualWindowRegressionTests {
 
     // MARK: - 7. 三档窗口尺寸、零位移名称区与脱敏日志审计
 
-    @Test("三档主窗与副窗尺寸无裁切重叠，名称显隐视频画面位移严格为 0 pt")
+    @Test("无头布局模型契约（不替代实窗目视验收）：三档主窗与副窗尺寸无裁切重叠，名称显隐视频画面位移严格为 0 pt")
     func layoutMetricsAcrossThreeMainSizesAndSecondaryMinimumWithZeroCaptionShift() {
         let a = UUID()
         let b = UUID()
@@ -887,6 +894,50 @@ struct OfflineDualWindowRegressionTests {
             #expect(!event.message.contains("OFFLINE-WM-A"))
             #expect(!event.message.contains("pixelBuffer"))
             #expect(!event.message.contains("CVPixelBuffer"))
+        }
+    }
+
+    private static func runConcurrentFirstThenRevoke(
+        session: DeviceSession,
+        firstIntent: InputIntent,
+        secondIntent: InputIntent
+    ) async -> (InputDispatchResult, InputDispatchResult, UInt64) {
+        await withCheckedContinuation { continuation in
+            let firstDispatched = DispatchSemaphore(value: 0)
+            let revokeCompleted = DispatchSemaphore(value: 0)
+            let group = DispatchGroup()
+            let resultsLock = OSAllocatedUnfairLock<(InputDispatchResult?, InputDispatchResult?, UInt64?)>(
+                initialState: (nil, nil, nil)
+            )
+
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                let firstResult = session.inputExecutor.dispatchSynchronously(firstIntent)
+                firstDispatched.signal()
+                _ = revokeCompleted.wait(timeout: .now() + 2.0)
+                let secondResult = session.inputExecutor.dispatchSynchronously(secondIntent)
+                resultsLock.withLock { state in
+                    state.0 = firstResult
+                    state.1 = secondResult
+                }
+                group.leave()
+            }
+
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                _ = firstDispatched.wait(timeout: .now() + 2.0)
+                let seq = session.revokeAuthorizationSynchronously(endActiveGestureIfTrusted: false)
+                revokeCompleted.signal()
+                resultsLock.withLock { state in
+                    state.2 = seq
+                }
+                group.leave()
+            }
+
+            group.notify(queue: DispatchQueue.global(qos: .userInteractive)) {
+                let tuple = resultsLock.withLock { ($0.0!, $0.1!, $0.2!) }
+                continuation.resume(returning: tuple)
+            }
         }
     }
 

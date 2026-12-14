@@ -24,6 +24,12 @@ public final class PresentedFrame: @unchecked Sendable {
 
 /// 单台设备的最新帧槽位：只保留最新可展示的像素缓冲，拒绝旧会话代次或旧格式代次的回调覆盖新帧。
 public final class LatestFrameSlot: @unchecked Sendable {
+    private struct UniquePresentationKey: Equatable {
+        var sessionGeneration: UInt64
+        var binding: SurfaceBindingKey
+        var frameID: UInt64
+    }
+
     private struct SlotState {
         var latest: PresentedFrame?
         var activeSessionGeneration: UInt64 = 0
@@ -31,8 +37,10 @@ public final class LatestFrameSlot: @unchecked Sendable {
         var droppedStaleFrameCount: UInt64 = 0
         var acceptedFrameCount: UInt64 = 0
         var isPausedForVisibility: Bool = false
+        var isFrozenForDisconnect: Bool = false
         var timingMetrics: FrameTimingMetrics = FrameTimingMetrics()
         var lastPresentedReceipt: PresentationReceipt?
+        var lastAcceptedPresentationKey: UniquePresentationKey?
     }
 
     public let deviceID: UUID
@@ -121,26 +129,91 @@ public final class LatestFrameSlot: @unchecked Sendable {
         lock.withLock { $0.isPausedForVisibility }
     }
 
+    /// 模拟掉线或故障冻结期间标记槽位冻结：允许保留最后一帧画面，但渲染器不得继续为旧代次上报回执或虚增统计。
+    public func setFrozenForDisconnect(_ frozen: Bool) {
+        lock.withLock { $0.isFrozenForDisconnect = frozen }
+    }
+
+    public var isFrozenForDisconnect: Bool {
+        lock.withLock { $0.isFrozenForDisconnect }
+    }
+
     public var statistics: (accepted: UInt64, droppedStale: UInt64) {
         lock.withLock { ($0.acceptedFrameCount, $0.droppedStaleFrameCount) }
     }
 
-    /// 仅由真实绘制/上屏呈现路径调用，单独记录上屏时间与延迟，绝不在生产帧时提前写入。
-    public func recordPresented(_ receipt: PresentationReceipt) {
+    /// 在 GPU 提交 `commandBuffer.present(drawable)` 时记录提交时间（独立于 `producedAt` 与真实显示 `presentedAt`）。
+    public func recordSubmitted(
+        frameID: UInt64,
+        producedAtNanoseconds: UInt64,
+        submittedAtNanoseconds: UInt64
+    ) {
+        lock.withLock { state in
+            guard submittedAtNanoseconds >= producedAtNanoseconds else { return }
+            state.timingMetrics.submittedFrameCount &+= 1
+            state.timingMetrics.lastSubmittedAtNanoseconds = submittedAtNanoseconds
+            state.timingMetrics.lastSubmitLatencyNanoseconds = submittedAtNanoseconds - producedAtNanoseconds
+            if let existing = state.latest, existing.snapshot.frameID == frameID {
+                state.latest = PresentedFrame(
+                    pixelBuffer: existing.pixelBuffer,
+                    snapshot: existing.snapshot.withPresentationTimestamps(
+                        submittedAtNanoseconds: submittedAtNanoseconds,
+                        presentedAtNanoseconds: existing.snapshot.presentedAtNanoseconds
+                    ),
+                    formatGeneration: existing.formatGeneration
+                )
+            }
+        }
+    }
+
+    /// 仅由真实绘制/上屏呈现路径调用：
+    /// - 严格校验 `presentedAtNanoseconds`（来自 `MTLDrawable.presentedTime`），为 `nil` 时明确拒绝而不伪造上屏时间；
+    /// - 按 `(session.generation, binding, frameID)` 去重，防止 30fps 重绘同一 15fps 帧虚增 `presentedFrameCount`。
+    @discardableResult
+    public func recordPresented(_ receipt: PresentationReceipt) -> Bool {
         lock.withLock { state in
             guard receipt.binding.deviceID == deviceID else {
                 state.timingMetrics.rejectedPresentationReceiptCount &+= 1
-                return
+                return false
             }
-            if let lastPresented = state.timingMetrics.lastPresentedAtNanoseconds,
-               receipt.presentedAtNanoseconds < lastPresented {
+            guard let presentedAt = receipt.presentedAtNanoseconds,
+                  presentedAt > 0,
+                  presentedAt >= receipt.producedAtNanoseconds else {
+                state.timingMetrics.missingDisplayTimestampReceiptCount &+= 1
                 state.timingMetrics.rejectedPresentationReceiptCount &+= 1
-                return
+                return false
+            }
+            if let submittedAt = receipt.submittedAtNanoseconds,
+               submittedAt < receipt.producedAtNanoseconds {
+                state.timingMetrics.rejectedPresentationReceiptCount &+= 1
+                return false
+            }
+            let uniqueKey = UniquePresentationKey(
+                sessionGeneration: receipt.session.generation,
+                binding: receipt.binding,
+                frameID: receipt.frameID
+            )
+            if state.lastAcceptedPresentationKey == uniqueKey {
+                state.timingMetrics.duplicatePresentationReceiptCount &+= 1
+                return false
+            }
+            if let lastReceipt = state.lastPresentedReceipt,
+               lastReceipt.binding == receipt.binding,
+               let lastPresented = lastReceipt.presentedAtNanoseconds,
+               presentedAt < lastPresented {
+                state.timingMetrics.rejectedPresentationReceiptCount &+= 1
+                return false
             }
             state.lastPresentedReceipt = receipt
+            state.lastAcceptedPresentationKey = uniqueKey
             state.timingMetrics.presentedFrameCount &+= 1
-            state.timingMetrics.lastPresentedAtNanoseconds = receipt.presentedAtNanoseconds
+            state.timingMetrics.lastPresentedAtNanoseconds = presentedAt
             state.timingMetrics.lastPresentLatencyNanoseconds = receipt.presentationLatencyNanoseconds
+            if let submittedAt = receipt.submittedAtNanoseconds {
+                state.timingMetrics.lastSubmittedAtNanoseconds = submittedAt
+                state.timingMetrics.lastSubmitLatencyNanoseconds = receipt.submitLatencyNanoseconds
+            }
+            return true
         }
     }
 

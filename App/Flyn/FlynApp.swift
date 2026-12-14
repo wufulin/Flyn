@@ -65,16 +65,21 @@ final class FlynAppDelegate: NSObject, NSApplicationDelegate {
         let isModal = (window?.attachedSheet != nil)
             || (NSApp.modalWindow != nil)
             || (window?.level != .normal && window != nil)
+            || (viewModel?.controller.isModalOrPopoverPresented == true)
             || (viewModel?.isShowingOfflineBoundaryInfo == true)
             || (viewModel?.capturedScreenshot != nil)
 
+        let isMenuOpen = (NSApp.mainMenu?.highlightedItem != nil)
+        // 注：AppKit `firstResponder` 可可靠识别文本框、弹窗及开启全键盘访问后的按钮/控件；
+        // SwiftUI 未启用全键盘访问时的焦点语义需在真实桌面实窗阶段人工核验。
         let responder = window?.firstResponder
         let isTextInput = (responder is NSTextView) || (responder is NSTextField)
         let isButtonOrControl = (responder is NSButton) || (responder is NSControl)
         return ShortcutFocusState(
             isTextInputFocused: isTextInput,
             isButtonOrControlFocused: isButtonOrControl,
-            isModalOrPopoverPresented: isModal
+            isModalOrPopoverPresented: isModal,
+            isMenuOpen: isMenuOpen
         )
     }
 
@@ -120,7 +125,8 @@ struct FlynApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("Flyn · 翎幕（离线演示）", id: "main-workspace") {
+        // P1-3：主窗与副窗均采用单实例 Window 场景，重复点击按钮或快捷键仅复用唯一实例，不另开副本。
+        Window("Flyn · 翎幕（离线演示）", id: "main-workspace") {
             WorkspaceView(
                 viewModel: viewModel,
                 windowID: .main,
@@ -138,6 +144,10 @@ struct FlynApp: App {
                 if !didAutoOpenSecondaryWindow {
                     didAutoOpenSecondaryWindow = true
                     openWindow(id: "secondary-workspace")
+                    // 冷启动打开副窗后将焦点归还主窗（不自动授予任何设备输入权）。
+                    Task { @MainActor in
+                        NSApp.windows.first(where: { $0.title.contains("主") || $0.title.contains("翎幕") })?.makeKeyAndOrderFront(nil)
+                    }
                 }
             }
         }
@@ -167,7 +177,7 @@ struct FlynApp: App {
                     _ = viewModel.handleShortcut(.escapeRestore, focus: .canvas)
                 }
                 Button("收起或展开控制台 (C)") {
-                    _ = viewModel.handleShortcut(.toggleConsole, focus: .canvas)
+                    _ = viewModel.handleShortcut(.toggleConsole, focus: .canvas, in: .main)
                 }
                 Button("视频像素坐标 (Option / M)") {
                     _ = viewModel.handleShortcut(.togglePrecision, focus: .canvas)
@@ -181,12 +191,12 @@ struct FlynApp: App {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Button("查看离线隔离边界状态…") {
-                    viewModel.requestBlockedRealDeviceInfo()
+                    viewModel.requestBlockedRealDeviceInfo(in: .main)
                 }
             }
         }
 
-        WindowGroup("Flyn · 副窗口（仅投屏）", id: "secondary-workspace") {
+        Window("Flyn · 副窗口（仅投屏）", id: "secondary-workspace") {
             WorkspaceView(
                 viewModel: viewModel,
                 windowID: .secondary,

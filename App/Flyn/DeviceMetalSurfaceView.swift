@@ -4,8 +4,10 @@ import Media
 import MetalKit
 import SwiftUI
 
-/// AppKit 交互承载视图：托管 MetalKit 渲染面，支持运行时帧槽重绑、真实呈现回执与完整按下/拖动/抬起事件序列。
+/// AppKit 交互承载视图：托管 MetalKit 渲染面，严格保证“先同步失效旧凭据并注册新绑定，再重绑渲染器与启用 MTKView”（P0-3）。
 final class InteractiveMetalHostView: NSView {
+    typealias SurfaceBindCallback = (SurfaceBindingKey, @escaping (SurfaceBindingKey) -> Void) -> Void
+
     let surfaceID: UUID = UUID()
     let mtkView: MTKView
     private let renderer: MetalVideoRenderer?
@@ -22,7 +24,7 @@ final class InteractiveMetalHostView: NSView {
         }
     }
 
-    var onSurfaceBound: ((SurfaceBindingKey) -> Void)?
+    var onBindSurface: SurfaceBindCallback?
     var onFramePresented: (@Sendable (PresentationReceipt) -> Void)?
     var onPointerDown: ((UUID, CGPoint, SurfaceViewport, Int) -> Void)?
     var onPointerDragged: ((UUID, CGPoint, SurfaceViewport) -> Void)?
@@ -37,13 +39,13 @@ final class InteractiveMetalHostView: NSView {
         windowID: WorkspaceWindowID,
         deviceID: UUID,
         frameSlot: LatestFrameSlot,
-        onSurfaceBound: ((SurfaceBindingKey) -> Void)?,
+        onBindSurface: SurfaceBindCallback?,
         onFramePresented: (@Sendable (PresentationReceipt) -> Void)?
     ) {
         self.boundWindowID = windowID
         self.boundDeviceID = deviceID
         self.frameSlot = frameSlot
-        self.onSurfaceBound = onSurfaceBound
+        self.onBindSurface = onBindSurface
         self.onFramePresented = onFramePresented
 
         let initialKey = SurfaceBindingKey(
@@ -60,18 +62,18 @@ final class InteractiveMetalHostView: NSView {
         self.mtkView.clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
         self.mtkView.preferredFramesPerSecond = 30
         self.mtkView.enableSetNeedsDisplay = false
-        self.mtkView.isPaused = false
+        // P0-3：初始化阶段保持暂停且不挂载 delegate，直到同步注册新 SurfaceBindingKey 完成后再启用渲染。
+        self.mtkView.isPaused = true
         self.mtkView.translatesAutoresizingMaskIntoConstraints = false
 
         if let device,
            let created = try? MetalVideoRenderer(
                device: device,
                frameSlot: frameSlot,
-               bindingKey: initialKey,
-               onPresented: onFramePresented
+               bindingKey: nil,
+               onPresented: nil
            ) {
             self.renderer = created
-            self.mtkView.delegate = created
         } else {
             self.renderer = nil
         }
@@ -86,7 +88,22 @@ final class InteractiveMetalHostView: NSView {
             mtkView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
-        onSurfaceBound?(initialKey)
+        let activateRenderer: (SurfaceBindingKey) -> Void = { [weak self] boundKey in
+            guard let self else { return }
+            self.renderer?.rebind(
+                frameSlot: frameSlot,
+                bindingKey: boundKey,
+                onPresented: onFramePresented
+            )
+            self.mtkView.delegate = self.renderer
+            self.mtkView.isPaused = false
+        }
+
+        if let onBindSurface {
+            onBindSurface(initialKey, activateRenderer)
+        } else {
+            activateRenderer(initialKey)
+        }
     }
 
     @available(*, unavailable)
@@ -94,16 +111,17 @@ final class InteractiveMetalHostView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 修复 SwiftUI 复用 NSView 时未重绑帧槽的风险：
-    /// 只要设备 ID、窗口 ID 或帧槽实例发生变化，立即递增绑定代次、清空旧按压并原子重绑渲染器。
+    /// 修复 SwiftUI 复用 NSView 时未重绑帧槽与初始化/重绑先后竞态（P0-3）：
+    /// 只要设备 ID、窗口 ID 或帧槽实例发生变化，立即暂停 MTKView、递增绑定代次、清空旧按压，
+    /// 通过共享协调器先同步使旧呈现凭据与旧授权失效并注册新绑定，之后再原子重绑 Metal 渲染器并恢复绘制。
     func rebindIfNeeded(
         windowID: WorkspaceWindowID,
         deviceID: UUID,
         frameSlot: LatestFrameSlot,
-        onSurfaceBound: ((SurfaceBindingKey) -> Void)?,
+        onBindSurface: SurfaceBindCallback?,
         onFramePresented: (@Sendable (PresentationReceipt) -> Void)?
     ) {
-        self.onSurfaceBound = onSurfaceBound
+        self.onBindSurface = onBindSurface
         self.onFramePresented = onFramePresented
 
         let needsRebind = (self.boundWindowID != windowID)
@@ -112,6 +130,7 @@ final class InteractiveMetalHostView: NSView {
 
         guard needsRebind else { return }
 
+        self.mtkView.isPaused = true
         self.isPointerDown = false
         self.boundWindowID = windowID
         self.boundDeviceID = deviceID
@@ -126,9 +145,22 @@ final class InteractiveMetalHostView: NSView {
         )
         self.currentBindingKey = newKey
 
-        // 先通知上层清空旧呈现凭据，再重绑 Metal 渲染器接收新槽位帧。
-        onSurfaceBound?(newKey)
-        renderer?.rebind(frameSlot: frameSlot, bindingKey: newKey, onPresented: onFramePresented)
+        let applyRendererRebind: (SurfaceBindingKey) -> Void = { [weak self] boundKey in
+            guard let self else { return }
+            self.renderer?.rebind(
+                frameSlot: frameSlot,
+                bindingKey: boundKey,
+                onPresented: onFramePresented
+            )
+            self.mtkView.delegate = self.renderer
+            self.mtkView.isPaused = false
+        }
+
+        if let onBindSurface {
+            onBindSurface(newKey, applyRendererRebind)
+        } else {
+            applyRendererRebind(newKey)
+        }
     }
 
     override var isFlipped: Bool { true }
@@ -193,13 +225,13 @@ final class InteractiveMetalHostView: NSView {
     }
 }
 
-/// SwiftUI 包装器，将 Metal 视频画布嵌入工作区布局，确保画布重用时可靠重绑帧槽与绑定代次。
+/// SwiftUI 包装器，将 Metal 视频画布嵌入工作区布局，确保画布初始化与重用时可靠同步重绑帧槽与绑定代次。
 struct DeviceMetalSurfaceView: NSViewRepresentable {
     let windowID: WorkspaceWindowID
     let deviceID: UUID
     let frameSlot: LatestFrameSlot
     let zoomScale: Double
-    let onSurfaceBound: (SurfaceBindingKey) -> Void
+    let onBindSurface: InteractiveMetalHostView.SurfaceBindCallback
     let onFramePresented: @Sendable (PresentationReceipt) -> Void
     let onPointerDown: (UUID, CGPoint, SurfaceViewport, Int) -> Void
     let onPointerDragged: (UUID, CGPoint, SurfaceViewport) -> Void
@@ -212,7 +244,7 @@ struct DeviceMetalSurfaceView: NSViewRepresentable {
             windowID: windowID,
             deviceID: deviceID,
             frameSlot: frameSlot,
-            onSurfaceBound: onSurfaceBound,
+            onBindSurface: onBindSurface,
             onFramePresented: onFramePresented
         )
         view.zoomScale = zoomScale
@@ -229,7 +261,7 @@ struct DeviceMetalSurfaceView: NSViewRepresentable {
             windowID: windowID,
             deviceID: deviceID,
             frameSlot: frameSlot,
-            onSurfaceBound: onSurfaceBound,
+            onBindSurface: onBindSurface,
             onFramePresented: onFramePresented
         )
         nsView.zoomScale = zoomScale

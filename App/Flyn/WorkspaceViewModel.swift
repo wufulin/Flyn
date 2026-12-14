@@ -33,6 +33,7 @@ final class LocalReplayProducer: @unchecked Sendable {
     private let queue: DispatchQueue
     private let clock: any MonotonicClock
     private let configLock: OSAllocatedUnfairLock<Config>
+    private let onFrameProduced: (@Sendable (FrameSnapshot) -> Void)?
     private var timer: DispatchSourceTimer?
 
     init(
@@ -46,12 +47,14 @@ final class LocalReplayProducer: @unchecked Sendable {
         initialSession: SessionKey,
         frameSlot: LatestFrameSlot,
         transport: ReplayInputTransport,
-        clock: any MonotonicClock = SystemMonotonicClock()
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        onFrameProduced: (@Sendable (FrameSnapshot) -> Void)? = nil
     ) {
         self.deviceID = deviceID
         self.frameSlot = frameSlot
         self.transport = transport
         self.clock = clock
+        self.onFrameProduced = onFrameProduced
         self.queue = DispatchQueue(label: "com.flyn.replay.producer.\(deviceID.uuidString)", qos: .userInitiated)
         self.configLock = OSAllocatedUnfairLock(
             initialState: Config(
@@ -167,7 +170,7 @@ final class LocalReplayProducer: @unchecked Sendable {
         }
 
         let generatedAt = clock.nowNanoseconds()
-        // 严禁在生产帧时填入 presentedAtNanoseconds；真实上屏时间仅由 MetalDrawable.addPresentedHandler 写入。
+        // 严禁在生产帧时填入 submittedAt 或 presentedAt；真实提交与显示时间仅由 Metal 呈现路径分别写入。
         let snapshot = FrameSnapshot(
             session: current.session,
             frameID: current.frameID,
@@ -176,6 +179,7 @@ final class LocalReplayProducer: @unchecked Sendable {
             orientation: current.orientation,
             activeCrop: .full,
             receivedAtNanoseconds: generatedAt,
+            submittedAtNanoseconds: nil,
             presentedAtNanoseconds: nil
         )
         let presented = PresentedFrame(
@@ -183,13 +187,16 @@ final class LocalReplayProducer: @unchecked Sendable {
             snapshot: snapshot,
             formatGeneration: current.formatGeneration
         )
-        frameSlot.publish(presented)
+        if frameSlot.publish(presented) {
+            onFrameProduced?(snapshot)
+        }
     }
 }
 
-/// 内存截图预览模型（不落盘）。
+/// 内存截图预览模型（不落盘；绑定明确归属窗口防止双窗同弹）。
 struct CapturedScreenshotItem: Identifiable {
     let id = UUID()
+    let ownerWindow: WorkspaceWindowID
     let deviceName: String
     let image: NSImage
     let snapshot: FrameSnapshot
@@ -213,15 +220,18 @@ struct ManagedDeviceEntry: Identifiable {
     var receivedTapCount: Int
 }
 
-/// MainActor 工作区视图模型：薄包装 `OfflineWorkspaceController`，严格运行在 `.offlineDemo` 零副作用模式。
+/// MainActor 工作区视图模型：通过 `OfflineWorkspaceEventCoordinator` 薄包装 `OfflineWorkspaceController`，
+/// 严格运行在 `.offlineDemo` 零副作用模式。
 ///
-/// 离线隔离保证：
+/// 离线隔离与事件有序性保证：
 /// - 启动、运行与退出全程不创建真实 `ProcessSupervisor` 账本、不执行孤儿进程回收、不调用真机枚举或外部驱动；
-/// - 真机副作用计数器由 `OfflineZeroSideEffectGateway` 统一审计，恒为 0。
+/// - 真机副作用计数器由 `OfflineZeroSideEffectGateway` 统一审计，恒为 0；
+/// - 全部指针、窗口焦点、弹层守卫与画布重绑事件均经由与无头回归共用的 `OfflineWorkspaceEventCoordinator` 串行调度。
 @MainActor
 @Observable
 final class WorkspaceViewModel {
     let controller: OfflineWorkspaceController
+    let coordinator: OfflineWorkspaceEventCoordinator
 
     var devices: [ManagedDeviceEntry] = []
     var hoveredDeviceID: UUID? = nil
@@ -235,14 +245,20 @@ final class WorkspaceViewModel {
     var isShiftPressed: Bool = false
     var statusBanner: String? = nil
     var activeInspection: PrecisionInspection? = nil
+    var activePrecisionOverlay: ActivePrecisionOverlay? = nil
     var capturedScreenshot: CapturedScreenshotItem? = nil
-    var isShowingOfflineBoundaryInfo: Bool = false
+    var offlineBoundaryOwnerWindow: WorkspaceWindowID? = nil
 
     private var snapshotTasks: [UUID: Task<Void, Never>] = [:]
     private var bannerClearTask: Task<Void, Never>?
+    private var hasCompletedColdStartSecondaryOpen: Bool = false
 
     var runtimeMode: WorkspaceRuntimeMode { controller.runtimeMode }
     var sideEffectCounters: RealDeviceSideEffectCounters { controller.sideEffectGateway.counters }
+
+    var isShowingOfflineBoundaryInfo: Bool {
+        offlineBoundaryOwnerWindow != nil
+    }
 
     var isPrecisionActive: Bool {
         isPrecisionPinned || isOptionPressed
@@ -264,6 +280,10 @@ final class WorkspaceViewModel {
         )
     ) {
         self.controller = controller
+        self.coordinator = OfflineWorkspaceEventCoordinator(controller: controller)
+        self.coordinator.onStateDidChange = { [weak self] in
+            self?.syncPublishedStateFromController()
+        }
         bootstrapOfflineEntries()
     }
 
@@ -271,6 +291,7 @@ final class WorkspaceViewModel {
         var entries: [ManagedDeviceEntry] = []
         for dev in controller.devices {
             let slot = LatestFrameSlot(deviceID: dev.id)
+            let session = dev.session
             let producer = LocalReplayProducer(
                 deviceID: dev.id,
                 title: dev.displayName,
@@ -282,7 +303,20 @@ final class WorkspaceViewModel {
                 initialSession: dev.session.currentSnapshot.session,
                 frameSlot: slot,
                 transport: dev.transport,
-                clock: controller.clock
+                clock: controller.clock,
+                onFrameProduced: { snapshot in
+                    // P1-1：将每次生产帧同步至 DeviceSession，使会话帧号与渲染帧槽保持一致且绝不提前写入 presentedAt。
+                    Task {
+                        _ = await session.acceptFrameMetadata(
+                            session: snapshot.session,
+                            frameID: snapshot.frameID,
+                            sourceSize: snapshot.sourceSize,
+                            orientation: snapshot.orientation,
+                            activeCrop: snapshot.activeCrop,
+                            receivedAtNanoseconds: snapshot.producedAtNanoseconds
+                        )
+                    }
+                }
             )
             entries.append(
                 ManagedDeviceEntry(
@@ -364,29 +398,30 @@ final class WorkspaceViewModel {
         windowID == .main ? mainWindowState : secondaryWindowState
     }
 
-    // MARK: - 画布绑定与真实呈现回执
+    // MARK: - 画布初始化/重绑与真实呈现回执（P0-3）
 
-    func handleSurfaceBound(_ binding: SurfaceBindingKey, windowID: WorkspaceWindowID) {
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.controller.bindSurface(
-                windowID: windowID,
-                surfaceID: binding.surfaceID,
-                bindingGeneration: binding.bindingGeneration,
-                deviceID: binding.deviceID
-            )
-            self.syncPublishedStateFromController()
-        }
+    func handleSurfaceBind(
+        _ binding: SurfaceBindingKey,
+        windowID: WorkspaceWindowID,
+        onRendererRebind: (SurfaceBindingKey) -> Void
+    ) {
+        _ = coordinator.bindSurfaceSynchronously(
+            windowID: windowID,
+            surfaceID: binding.surfaceID,
+            bindingGeneration: binding.bindingGeneration,
+            deviceID: binding.deviceID,
+            onRendererRebind: onRendererRebind
+        )
     }
 
     nonisolated func handleFramePresented(_ receipt: PresentationReceipt) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await self.controller.receivePresentationReceipt(receipt)
+            self.coordinator.dispatchPresentationReceipt(receipt)
         }
     }
 
-    // MARK: - 指针交互序列（直接委托给 OfflineWorkspaceController）
+    // MARK: - 指针交互序列（经由共享生产协调器 FIFO 串行调度 · P0-1 / P0-2）
 
     func handlePointerDown(
         windowID: WorkspaceWindowID,
@@ -396,18 +431,16 @@ final class WorkspaceViewModel {
         viewport: SurfaceViewport,
         clickCount: Int
     ) {
-        Task { [weak self] in
-            guard let self else { return }
-            let outcome = await self.controller.pointerDown(
-                in: windowID,
-                surfaceID: surfaceID,
-                deviceID: deviceID,
-                viewPoint: viewPoint,
-                viewport: viewport,
-                clickCount: clickCount
-            )
-            self.syncPublishedStateFromController()
-            self.surfaceOutcomeBannerIfNeeded(outcome)
+        let payload = OfflineWorkspaceEventCoordinator.PointerPayload(
+            windowID: windowID,
+            surfaceID: surfaceID,
+            deviceID: deviceID,
+            viewPoint: viewPoint,
+            viewport: viewport,
+            clickCount: clickCount
+        )
+        coordinator.dispatchPointerDown(payload) { [weak self] outcome in
+            self?.surfaceOutcomeBannerIfNeeded(outcome)
         }
     }
 
@@ -418,17 +451,18 @@ final class WorkspaceViewModel {
         viewPoint: CGPoint,
         viewport: SurfaceViewport
     ) {
-        let outcome = controller.pointerDragged(
-            in: windowID,
+        let payload = OfflineWorkspaceEventCoordinator.PointerPayload(
+            windowID: windowID,
             surfaceID: surfaceID,
             deviceID: deviceID,
             viewPoint: viewPoint,
             viewport: viewport
         )
-        if case .dispatched(let id, let result) = outcome, result.wasDispatched {
-            refreshEntryCounterAndFrame(deviceID: id)
+        coordinator.dispatchPointerDragged(payload) { [weak self] outcome in
+            if case .dispatched(let id, let result) = outcome, result.wasDispatched {
+                self?.refreshEntryCounterAndFrame(deviceID: id)
+            }
         }
-        syncPublishedStateFromController()
     }
 
     func handlePointerUp(
@@ -438,18 +472,19 @@ final class WorkspaceViewModel {
         viewPoint: CGPoint,
         viewport: SurfaceViewport
     ) {
-        let outcome = controller.pointerUp(
-            in: windowID,
+        let payload = OfflineWorkspaceEventCoordinator.PointerPayload(
+            windowID: windowID,
             surfaceID: surfaceID,
             deviceID: deviceID,
             viewPoint: viewPoint,
             viewport: viewport
         )
-        if case .dispatched(let id, let result) = outcome, result.wasDispatched {
-            refreshEntryCounterAndFrame(deviceID: id)
+        coordinator.dispatchPointerUp(payload) { [weak self] outcome in
+            if case .dispatched(let id, let result) = outcome, result.wasDispatched {
+                self?.refreshEntryCounterAndFrame(deviceID: id)
+            }
+            self?.surfaceOutcomeBannerIfNeeded(outcome)
         }
-        syncPublishedStateFromController()
-        surfaceOutcomeBannerIfNeeded(outcome)
     }
 
     private func refreshEntryCounterAndFrame(deviceID: UUID) {
@@ -474,38 +509,31 @@ final class WorkspaceViewModel {
         }
     }
 
-    // MARK: - 窗口生命周期与焦点撤权
+    // MARK: - 窗口生命周期与焦点撤权（P0-2 / P1-3）
 
     func handleWindowActivated(_ windowID: WorkspaceWindowID) {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.activateWindow(windowID)
-            self.syncPublishedStateFromController()
-        }
+        coordinator.dispatchWindowActivated(windowID)
     }
 
     func handleApplicationResignedActive() {
-        controller.revokeGlobalInputTargetSynchronously(reason: "应用失焦", endActiveGestureIfTrusted: true)
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.setApplicationActive(false)
-            self.syncPublishedStateFromController()
-        }
+        coordinator.dispatchApplicationActiveChanged(false)
     }
 
     func handleApplicationDidBecomeActive() {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.setApplicationActive(true)
-            self.syncPublishedStateFromController()
-        }
+        coordinator.dispatchApplicationActiveChanged(true)
     }
 
     func handleSecondaryWindowClosed() {
-        Task { [weak self] in
+        if capturedScreenshot?.ownerWindow == .secondary {
+            dismissScreenshot()
+        }
+        if offlineBoundaryOwnerWindow == .secondary {
+            dismissOfflineBoundaryInfo()
+        }
+        coordinator.dispatchCloseSecondaryWindow()
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.controller.closeSecondaryWindow()
-            self.syncPublishedStateFromController()
+            await self.coordinator.drainPendingEvents()
             if let msg = self.controller.lastStatusMessage {
                 self.showBanner(msg)
             }
@@ -513,12 +541,16 @@ final class WorkspaceViewModel {
     }
 
     func handleSecondaryWindowOpened() {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.reopenSecondaryWindow()
-            self.syncPublishedStateFromController()
-            if let msg = self.controller.lastStatusMessage {
-                self.showBanner(msg)
+        let isColdStart = !hasCompletedColdStartSecondaryOpen
+        hasCompletedColdStartSecondaryOpen = true
+        coordinator.dispatchReopenSecondaryWindow(isColdStart: isColdStart)
+        if !isColdStart {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.coordinator.drainPendingEvents()
+                if let msg = self.controller.lastStatusMessage {
+                    self.showBanner(msg)
+                }
             }
         }
     }
@@ -528,76 +560,58 @@ final class WorkspaceViewModel {
     @discardableResult
     func handleShortcut(
         _ action: WorkspaceShortcutAction,
-        focus: ShortcutFocusState
+        focus: ShortcutFocusState,
+        in explicitWindowID: WorkspaceWindowID? = nil
     ) -> Bool {
-        if focus.isTextInputFocused || focus.isModalOrPopoverPresented {
+        if focus.isTextInputFocused || focus.isModalOrPopoverPresented || focus.isMenuOpen || controller.isModalOrPopoverPresented {
             return false
         }
         if focus.isButtonOrControlFocused {
             switch action {
-            case .toggleSolo, .selectPrevious, .selectNext:
+            case .toggleSolo, .selectPrevious, .selectNext, .layoutTile, .layoutFocus, .layoutOverview, .toggleConsole, .togglePrecision:
                 return false
             default:
                 break
             }
         }
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.controller.handleShortcut(action, focus: focus)
-            self.syncPublishedStateFromController()
+        let targetWindow = explicitWindowID ?? activeWindowID
+        if action == .toggleConsole && targetWindow != .main {
+            return false
         }
+        coordinator.dispatchShortcut(action, focus: focus, in: targetWindow)
         return true
     }
 
     func setLayoutMode(_ mode: WorkspaceLayoutMode, in windowID: WorkspaceWindowID) {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.setLayoutMode(mode, in: windowID)
-            self.syncPublishedStateFromController()
-        }
+        coordinator.dispatchLayoutMode(mode, in: windowID)
     }
 
     func toggleSolo(in windowID: WorkspaceWindowID, deviceID: UUID? = nil) {
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.toggleSolo(in: windowID, deviceID: deviceID)
-            self.syncPublishedStateFromController()
-        }
+        coordinator.dispatchToggleSolo(in: windowID, deviceID: deviceID)
     }
 
     func escapeRestore(in windowID: WorkspaceWindowID) {
-        controller.escapeRestore(in: windowID)
-        syncPublishedStateFromController()
+        coordinator.dispatchEscapeRestore(in: windowID)
     }
 
     func adjustZoom(delta: Double, in windowID: WorkspaceWindowID) {
-        controller.adjustZoom(delta: delta, in: windowID)
-        syncPublishedStateFromController()
+        coordinator.dispatchZoomAdjusted(delta: delta, in: windowID)
     }
 
     func resetZoom(in windowID: WorkspaceWindowID) {
-        controller.resetZoom(in: windowID)
-        syncPublishedStateFromController()
+        coordinator.dispatchZoomReset(in: windowID)
     }
 
     func toggleConsoleCollapsed() {
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await self.controller.handleShortcut(.toggleConsole, focus: .canvas)
-            self.syncPublishedStateFromController()
-        }
+        coordinator.dispatchShortcut(.toggleConsole, focus: .canvas, in: .main)
     }
 
     func selectDeviceFromConsole(_ deviceID: UUID) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
         let targetWindow: WorkspaceWindowID = (entry.displayGroupID == WorkspaceWindowID.secondaryDisplayID) ? .secondary : .main
-        Task { [weak self] in
-            guard let self else { return }
-            await self.controller.selectDeviceExplicitly(deviceID, in: targetWindow)
-            self.syncPublishedStateFromController()
-            if let msg = self.controller.lastStatusMessage, entry.isPermanentlyViewOnly {
-                self.showBanner(msg)
-            }
+        coordinator.dispatchSelectDevice(deviceID, in: targetWindow)
+        if entry.isPermanentlyViewOnly {
+            showBanner("仅投屏模式已阻断输入")
         }
     }
 
@@ -628,6 +642,7 @@ final class WorkspaceViewModel {
                 guard let self else { return }
                 let frame = await self.controller.simulateRecover(deviceID: deviceID, produceMetadataFrame: true)
                 let newKey = await entry.session.currentSessionKey()
+                entry.frameSlot.setFrozenForDisconnect(false)
                 entry.producer.update(
                     session: newKey,
                     isFrozenDisconnected: false,
@@ -642,8 +657,9 @@ final class WorkspaceViewModel {
         } else {
             Task { [weak self] in
                 guard let self else { return }
-                await self.controller.simulateDisconnect(deviceID: deviceID, reason: "模拟掉线并冻结画面")
+                entry.frameSlot.setFrozenForDisconnect(true)
                 entry.producer.update(isFrozenDisconnected: true, renderImmediately: false)
+                await self.controller.simulateDisconnect(deviceID: deviceID, reason: "模拟掉线并冻结画面")
                 self.syncPublishedStateFromController()
                 if let msg = self.controller.lastStatusMessage {
                     self.showBanner(msg)
@@ -652,7 +668,7 @@ final class WorkspaceViewModel {
         }
     }
 
-    func captureScreenshot(of deviceID: UUID) {
+    func captureScreenshot(of deviceID: UUID, in windowID: WorkspaceWindowID = .main) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
         guard entry.snapshot.canCaptureScreenshot,
               let captured = entry.frameSlot.captureCGImage() else {
@@ -663,11 +679,22 @@ final class WorkspaceViewModel {
             cgImage: captured.image,
             size: NSSize(width: captured.image.width, height: captured.image.height)
         )
+        coordinator.dispatchModalPresentationChanged(
+            ActiveModalPresentation(ownerWindow: windowID, kind: .popover)
+        )
         capturedScreenshot = CapturedScreenshotItem(
+            ownerWindow: windowID,
             deviceName: entry.snapshot.record.effectiveName,
             image: nsImage,
             snapshot: captured.snapshot
         )
+    }
+
+    func dismissScreenshot() {
+        capturedScreenshot = nil
+        if offlineBoundaryOwnerWindow == nil {
+            coordinator.dispatchModalPresentationChanged(nil)
+        }
     }
 
     func updateModifierFlags(optionPressed: Bool, shiftPressed: Bool) {
@@ -677,19 +704,34 @@ final class WorkspaceViewModel {
         controller.isShiftPressed = shiftPressed
         if !isPrecisionActive {
             activeInspection = nil
+            activePrecisionOverlay = nil
             controller.activeInspection = nil
         }
     }
 
-    func updatePrecisionHover(on deviceID: UUID, viewPoint: CGPoint?, viewport: SurfaceViewport) {
-        controller.updatePrecisionHover(on: deviceID, viewPoint: viewPoint, viewport: viewport)
-        activeInspection = controller.activeInspection
+    func updatePrecisionHover(
+        in windowID: WorkspaceWindowID,
+        on deviceID: UUID,
+        viewPoint: CGPoint?,
+        viewport: SurfaceViewport
+    ) {
+        coordinator.dispatchPrecisionHover(in: windowID, on: deviceID, viewPoint: viewPoint, viewport: viewport)
     }
 
-    func requestBlockedRealDeviceInfo() {
+    func requestBlockedRealDeviceInfo(in windowID: WorkspaceWindowID = .main) {
         _ = controller.attemptRealDeviceDiscoveryGuarded()
-        isShowingOfflineBoundaryInfo = true
+        coordinator.dispatchModalPresentationChanged(
+            ActiveModalPresentation(ownerWindow: windowID, kind: .onboarding)
+        )
+        offlineBoundaryOwnerWindow = windowID
         showBanner("离线演示模式：已隔离真机发现、外部驱动与真实账本")
+    }
+
+    func dismissOfflineBoundaryInfo() {
+        offlineBoundaryOwnerWindow = nil
+        if capturedScreenshot == nil {
+            coordinator.dispatchModalPresentationChanged(nil)
+        }
     }
 
     func syncPublishedStateFromController() {
@@ -700,6 +742,7 @@ final class WorkspaceViewModel {
         isConsoleCollapsed = controller.isConsoleCollapsed
         isPrecisionPinned = controller.isPrecisionPinned
         activeInspection = controller.activeInspection
+        activePrecisionOverlay = controller.activePrecisionOverlay
 
         // 同步设备顺序与显示分组（保持既有 producer/frameSlot，绝不重建 A/B）。
         var byID: [UUID: ManagedDeviceEntry] = [:]

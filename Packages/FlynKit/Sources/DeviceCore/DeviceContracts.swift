@@ -235,14 +235,45 @@ public struct SurfaceBindingKey: Sendable, Hashable, Codable {
     }
 }
 
-/// 真实呈现回执：仅允许由渲染/上屏路径在真实呈现后写入，严禁在生产帧时伪造。
+/// 真实呈现回执：明确区分生产（producedAt）、提交（submittedAt）与真实显示呈现（presentedAt）三时间戳。
+///
+/// 口径约束（FLYN-005 / FLYN-007 P1-1）：
+/// - `producedAtNanoseconds`：帧生产/解码完成时间（统一单调时钟）；
+/// - `submittedAtNanoseconds`：渲染提交时间（于 `commandBuffer.present(drawable)` 前记录，提交前为 `nil`）；
+/// - `presentedAtNanoseconds`：真实显示呈现时间，严格源自 `MTLDrawable.presentedTime > 0` 换算到统一单调时钟域；
+///   当 `presentedTime <= 0` 或不可用时必须保持 `nil`，严禁用回调到达时间冒充上屏时间；
+/// - `callbackObservedAtNanoseconds`：仅记录呈现回调到达时刻作诊断参考，绝不充当 `presentedAt` 或上屏延迟。
 public struct PresentationReceipt: Sendable, Equatable {
     public let binding: SurfaceBindingKey
     public let session: SessionKey
     public let frameID: UInt64
     public let geometryID: UInt64
-    public let generatedAtNanoseconds: UInt64
-    public let presentedAtNanoseconds: UInt64
+    public let producedAtNanoseconds: UInt64
+    public let submittedAtNanoseconds: UInt64?
+    public let presentedAtNanoseconds: UInt64?
+    public let callbackObservedAtNanoseconds: UInt64?
+
+    public var generatedAtNanoseconds: UInt64 { producedAtNanoseconds }
+
+    public init(
+        binding: SurfaceBindingKey,
+        session: SessionKey,
+        frameID: UInt64,
+        geometryID: UInt64,
+        producedAtNanoseconds: UInt64,
+        submittedAtNanoseconds: UInt64? = nil,
+        presentedAtNanoseconds: UInt64?,
+        callbackObservedAtNanoseconds: UInt64? = nil
+    ) {
+        self.binding = binding
+        self.session = session
+        self.frameID = frameID
+        self.geometryID = geometryID
+        self.producedAtNanoseconds = producedAtNanoseconds
+        self.submittedAtNanoseconds = submittedAtNanoseconds
+        self.presentedAtNanoseconds = presentedAtNanoseconds
+        self.callbackObservedAtNanoseconds = callbackObservedAtNanoseconds
+    }
 
     public init(
         binding: SurfaceBindingKey,
@@ -250,44 +281,89 @@ public struct PresentationReceipt: Sendable, Equatable {
         frameID: UInt64,
         geometryID: UInt64,
         generatedAtNanoseconds: UInt64,
-        presentedAtNanoseconds: UInt64
+        submittedAtNanoseconds: UInt64? = nil,
+        presentedAtNanoseconds: UInt64?,
+        callbackObservedAtNanoseconds: UInt64? = nil
     ) {
-        self.binding = binding
-        self.session = session
-        self.frameID = frameID
-        self.geometryID = geometryID
-        self.generatedAtNanoseconds = generatedAtNanoseconds
-        self.presentedAtNanoseconds = presentedAtNanoseconds
+        self.init(
+            binding: binding,
+            session: session,
+            frameID: frameID,
+            geometryID: geometryID,
+            producedAtNanoseconds: generatedAtNanoseconds,
+            submittedAtNanoseconds: submittedAtNanoseconds,
+            presentedAtNanoseconds: presentedAtNanoseconds,
+            callbackObservedAtNanoseconds: callbackObservedAtNanoseconds
+        )
+    }
+
+    public var hasValidDisplayPresentationTimestamp: Bool {
+        guard let presentedAtNanoseconds else { return false }
+        return presentedAtNanoseconds > 0 && presentedAtNanoseconds >= producedAtNanoseconds
+    }
+
+    public var submitLatencyNanoseconds: UInt64? {
+        guard let submittedAtNanoseconds, submittedAtNanoseconds >= producedAtNanoseconds else { return nil }
+        return submittedAtNanoseconds - producedAtNanoseconds
     }
 
     public var presentationLatencyNanoseconds: UInt64? {
-        guard presentedAtNanoseconds >= generatedAtNanoseconds else { return nil }
-        return presentedAtNanoseconds - generatedAtNanoseconds
+        guard let presentedAtNanoseconds,
+              presentedAtNanoseconds > 0,
+              presentedAtNanoseconds >= producedAtNanoseconds else {
+            return nil
+        }
+        return presentedAtNanoseconds - producedAtNanoseconds
     }
 }
 
-/// 分开统计的单路帧生成与真实上屏指标。
+/// 分开统计的单路帧生产、提交与真实上屏指标（按唯一帧去重）。
 public struct FrameTimingMetrics: Sendable, Equatable {
     public var generatedFrameCount: UInt64
     public var lastGeneratedAtNanoseconds: UInt64?
+    public var submittedFrameCount: UInt64
+    public var lastSubmittedAtNanoseconds: UInt64?
+    public var lastSubmitLatencyNanoseconds: UInt64?
     public var presentedFrameCount: UInt64
     public var lastPresentedAtNanoseconds: UInt64?
     public var lastPresentLatencyNanoseconds: UInt64?
+    public var duplicatePresentationReceiptCount: UInt64
+    public var missingDisplayTimestampReceiptCount: UInt64
     public var rejectedPresentationReceiptCount: UInt64
+
+    public var producedFrameCount: UInt64 {
+        get { generatedFrameCount }
+        set { generatedFrameCount = newValue }
+    }
+
+    public var lastProducedAtNanoseconds: UInt64? {
+        get { lastGeneratedAtNanoseconds }
+        set { lastGeneratedAtNanoseconds = newValue }
+    }
 
     public init(
         generatedFrameCount: UInt64 = 0,
         lastGeneratedAtNanoseconds: UInt64? = nil,
+        submittedFrameCount: UInt64 = 0,
+        lastSubmittedAtNanoseconds: UInt64? = nil,
+        lastSubmitLatencyNanoseconds: UInt64? = nil,
         presentedFrameCount: UInt64 = 0,
         lastPresentedAtNanoseconds: UInt64? = nil,
         lastPresentLatencyNanoseconds: UInt64? = nil,
+        duplicatePresentationReceiptCount: UInt64 = 0,
+        missingDisplayTimestampReceiptCount: UInt64 = 0,
         rejectedPresentationReceiptCount: UInt64 = 0
     ) {
         self.generatedFrameCount = generatedFrameCount
         self.lastGeneratedAtNanoseconds = lastGeneratedAtNanoseconds
+        self.submittedFrameCount = submittedFrameCount
+        self.lastSubmittedAtNanoseconds = lastSubmittedAtNanoseconds
+        self.lastSubmitLatencyNanoseconds = lastSubmitLatencyNanoseconds
         self.presentedFrameCount = presentedFrameCount
         self.lastPresentedAtNanoseconds = lastPresentedAtNanoseconds
         self.lastPresentLatencyNanoseconds = lastPresentLatencyNanoseconds
+        self.duplicatePresentationReceiptCount = duplicatePresentationReceiptCount
+        self.missingDisplayTimestampReceiptCount = missingDisplayTimestampReceiptCount
         self.rejectedPresentationReceiptCount = rejectedPresentationReceiptCount
     }
 }
@@ -301,7 +377,10 @@ public struct FrameSnapshot: Sendable, Equatable {
     public let orientation: VideoOrientation
     public let activeCrop: NormalizedRect
     public let receivedAtNanoseconds: UInt64
+    public let submittedAtNanoseconds: UInt64?
     public let presentedAtNanoseconds: UInt64?
+
+    public var producedAtNanoseconds: UInt64 { receivedAtNanoseconds }
 
     public init(
         session: SessionKey,
@@ -311,6 +390,7 @@ public struct FrameSnapshot: Sendable, Equatable {
         orientation: VideoOrientation = .portrait0,
         activeCrop: NormalizedRect = .full,
         receivedAtNanoseconds: UInt64,
+        submittedAtNanoseconds: UInt64? = nil,
         presentedAtNanoseconds: UInt64? = nil
     ) {
         self.session = session
@@ -320,6 +400,7 @@ public struct FrameSnapshot: Sendable, Equatable {
         self.orientation = orientation
         self.activeCrop = activeCrop
         self.receivedAtNanoseconds = receivedAtNanoseconds
+        self.submittedAtNanoseconds = submittedAtNanoseconds
         self.presentedAtNanoseconds = presentedAtNanoseconds
     }
 
@@ -335,7 +416,10 @@ public struct FrameSnapshot: Sendable, Equatable {
         sourceSize.isValid && orientation.isKnown && activeCrop.isValid
     }
 
-    public func withPresentedAt(_ presentedAtNanoseconds: UInt64) -> FrameSnapshot {
+    public func withPresentationTimestamps(
+        submittedAtNanoseconds: UInt64?,
+        presentedAtNanoseconds: UInt64?
+    ) -> FrameSnapshot {
         FrameSnapshot(
             session: session,
             frameID: frameID,
@@ -344,8 +428,13 @@ public struct FrameSnapshot: Sendable, Equatable {
             orientation: orientation,
             activeCrop: activeCrop,
             receivedAtNanoseconds: receivedAtNanoseconds,
-            presentedAtNanoseconds: presentedAtNanoseconds
+            submittedAtNanoseconds: submittedAtNanoseconds ?? self.submittedAtNanoseconds,
+            presentedAtNanoseconds: presentedAtNanoseconds ?? self.presentedAtNanoseconds
         )
+    }
+
+    public func withPresentedAt(_ presentedAtNanoseconds: UInt64) -> FrameSnapshot {
+        withPresentationTimestamps(submittedAtNanoseconds: submittedAtNanoseconds, presentedAtNanoseconds: presentedAtNanoseconds)
     }
 }
 
