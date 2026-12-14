@@ -32,7 +32,7 @@
 
 触控单独评估 CoreDevice HID。首轮建议使用 USB 信任配对，在手机开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并重启确认后，检查[开发者隧道、磁盘映像与服务](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L594-L604)，再开启投屏。
 
-[单机探测记录与权限假设](decisions/0001-distribution-and-privileges.md)显示，开发机上的非 root 进程可通过 macOS 系统隧道读取一台 iPhone 15 的设备信息并连接 Indigo HID。探测未发送输入。[独立触控记录](https://github.com/doronz88/pymobiledevice3/pull/2241)来自上游。Flyn 的实际触控、AirPlay 共存、跨版本支持、多机并发与中文输入仍待验证。
+[首次探测](decisions/0001-distribution-and-privileges.md#单机验证记录)确认非 root 进程可以通过 macOS 系统隧道连接 Indigo HID。随后用独立工具完成了 [P0 单机触控](validation/2026-12-14-iphone-p0.md)，iPhone 15 上点按、滑动、长按、Home 各通过 20/20。横屏需要按设备方向变换归一化坐标。客户端集成、视频共存、跨版本支持、多机并发与中文输入仍待验证。
 
 ## 会话与输入安全
 
@@ -44,7 +44,7 @@
 
 ## 分阶段验收
 
-首周并行开展本地回放、Android 取流和 iPhone 独立触控实验。第二周先评审 iPhone 共存与同机核对，再决定混合控制范围。
+首周并行开展本地回放、Android 取流和 iPhone 独立触控复测。第二周先评审 iPhone 共存与同机核对，再决定混合控制范围。
 
 | 阶段 | 可观察的结果 |
 | --- | --- |

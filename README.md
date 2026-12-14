@@ -14,7 +14,7 @@
 - 在「＋」菜单选择 32 台，滚动或双指滑动翻页。双击一台手机放大，按 Esc 还原。鼠标移开时设备名称自动隐藏。
 - 按 1、2、3 进入平铺、聚焦、总览。按住 Option 检查坐标。
 
-[完整交互说明](docs/prototype/使用说明.md) · [翻页录像](docs/prototype/Previews/08-Swipe.mp4) · [品牌素材](docs/prototype/Brand/) · [架构与真机验证计划](docs/architecture.md)
+[完整交互说明](docs/prototype/使用说明.md) · [翻页录像](docs/prototype/Previews/08-Swipe.mp4) · [品牌素材](docs/prototype/Brand/) · [架构说明](docs/architecture.md) · [真机验证进度与记录](docs/macos-development-plan.md#5-真机验证)
 
 ## 开发
 
