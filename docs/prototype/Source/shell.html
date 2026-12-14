@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Flyn · 翎幕 · 多设备桌面演示</title>
+<link rel="icon" href="@MARK@">
+<style>/*STYLE*/</style>
+</head>
+<body>
+<main>
+  <section id="workspace" aria-label="无框投屏演示">
+    <div id="viewport"><div id="board"><div id="pageClip"><div id="pageLive"></div></div></div></div>
+    <div id="pageGhostClip" inert hidden aria-hidden="true"><div id="pageGhost"></div></div>
+    <div id="soloTools" hidden><button data-act="unzoom" data-icon="left">返回</button></div>
+    <div id="empty" hidden></div>
+  </section>
+  <aside id="console" aria-label="Flyn 控制台">
+    <header>
+      <button class="brand" data-act="fold" aria-label="收起控制台" aria-expanded="true"><img alt="" src="@MARK@" width="39" height="39"><b>Flyn</b></button>
+      <div class="actions">
+        <button data-act="display" id="mon" data-icon="monitor" aria-label="分配显示器"></button>
+        <button data-act="add" data-icon="plus" aria-label="添加设备"></button>
+      </div>
+    </header>
+    <div class="body">
+      <nav aria-label="布局">
+        <button data-act="mode:tile">平铺</button>
+        <button data-act="mode:focus">聚焦</button>
+        <button data-act="mode:all">总览</button>
+      </nav>
+      <div class="labels">
+        <button class="text" id="count" data-act="devices" aria-label="查看全部设备"></button>
+        <button class="text" id="density" data-act="density" aria-label="每页显示数量"></button>
+      </div>
+      <div id="list" aria-label="本页设备"></div>
+      <div id="pages" aria-live="polite" aria-atomic="true"></div>
+      <button id="connection" hidden></button>
+      <div id="coord" hidden></div>
+      <footer class="tools">
+        <button data-act="back" data-icon="back" aria-label="返回上一步"></button>
+        <button data-act="home" data-icon="home" aria-label="主屏幕"></button>
+        <button data-act="apps" data-icon="stack" aria-label="切换应用"></button>
+        <button data-act="type" data-icon="key" aria-label="在备忘录输入"></button>
+        <button data-act="capture" data-icon="capture" aria-label="截取画面"></button>
+        <button data-act="settings" data-icon="gear" aria-label="设置"></button>
+      </footer>
+    </div>
+  </aside>
+</main>
+<div id="magnifier" hidden><canvas width="440" height="440"></canvas><span></span></div>
+<div id="bubble" hidden role="status"></div><div id="tip" hidden></div>
+<div id="shade" hidden></div><div id="popup" hidden></div>
+<script>
+'use strict';
+/*SCRIPTS*/
+</script></body></html>

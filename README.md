@@ -1,0 +1,41 @@
+# Flyn · 翎幕
+
+一台 Mac 上的多手机工作台。用小型控制台管理 iPhone 和 Android，在无框画面之间切换、对照和定位。
+
+![Flyn 平铺视图，四台手机和右侧控制台](docs/prototype/Previews/01-Tile.png)
+
+**当前交付是可交互的离线原型。** 设备、画面、连接和控制均为模拟。仓库暂未包含 Xcode 工程、可安装的 macOS App 或真机驱动。
+
+## 体验原型
+
+克隆仓库后，在 Finder 中双击 [Flyn.html](docs/prototype/Flyn.html)。也可以单独复制这个 HTML 文件，无需安装依赖。GitHub 文件页用于查看源码。
+
+- 点右上角「＋」体验 [iPhone 配置](docs/prototype/Previews/10-iPhone.png) 或 [Android 无线配对](docs/prototype/Previews/13-Wireless.png)。配对页点「填入示例」，请勿填写真实凭据。
+- 在「＋」菜单选择 32 台，滚动或双指滑动翻页。双击一台手机放大，按 Esc 还原。鼠标移开时设备名称自动隐藏。
+- 按 1、2、3 进入平铺、聚焦、总览。按住 Option 检查坐标。
+
+[完整交互说明](docs/prototype/使用说明.md) · [翻页录像](docs/prototype/Previews/08-Swipe.mp4) · [品牌素材](docs/prototype/Brand/) · [架构与真机验证计划](docs/architecture.md)
+
+## 开发
+
+原型工具只需 Node.js，CI 使用 Node.js 22。在仓库根目录运行以下命令。
+
+```sh
+# 修改 Source 后重新生成可分享的 HTML
+node docs/prototype/Source/build.cjs
+
+# 在临时目录复建，对比已提交的 HTML 并检查文档链接
+node scripts/check-prototype.cjs
+```
+
+如已安装独立的 chrome-headless-shell，可用以下命令运行两种尺寸的离屏交互检查。检查不会改写已有的 QA 报告。
+
+```sh
+FLYN_HEADLESS_SHELL=/absolute/path/to/chrome-headless-shell node scripts/check-prototype.cjs
+```
+
+[Source](docs/prototype/Source/) 是原型的修改入口。[QA](docs/prototype/QA/) 保存检查脚本和原型阶段的历史记录。原生端建议先做可回放的单设备会话，逐步接入 Android 与 iPhone，具体边界见[开发约定](AGENTS.md)。
+
+## 分发
+
+尚未选定开源许可证。发布前需确认代码、品牌、壁纸和示例照片的授权范围，并核对拟随 App 分发的第三方组件及其许可。
