@@ -1,0 +1,542 @@
+import AppleBridge
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Darwin
+import DeviceCore
+import Foundation
+import Media
+import Testing
+import VideoToolbox
+import os
+
+private final class MockCoreDeviceBridgeHandle: ManagedProcessHandle, @unchecked Sendable {
+    let pid: Int32 = 4242
+    let processGroupID: Int32 = 4242
+    let startTimeUnixMicros: Int64 = 1_700_000_000_000_000
+
+    private let lock = OSAllocatedUnfairLock(initialState: (running: true, receivedRequests: [BridgeRequestMessage]()))
+    private let onStdoutLine: @Sendable (Data) -> Void
+    private let onExit: @Sendable (Int32) -> Void
+    private let onRequest: @Sendable (BridgeRequestMessage, @escaping @Sendable (BridgeResponseMessage) -> Void) -> Void
+
+    init(
+        onStdoutLine: @escaping @Sendable (Data) -> Void,
+        onExit: @escaping @Sendable (Int32) -> Void,
+        onRequest: @escaping @Sendable (BridgeRequestMessage, @escaping @Sendable (BridgeResponseMessage) -> Void) -> Void
+    ) {
+        self.onStdoutLine = onStdoutLine
+        self.onExit = onExit
+        self.onRequest = onRequest
+    }
+
+    var isRunning: Bool { lock.withLock { $0.running } }
+
+    var receivedRequests: [BridgeRequestMessage] {
+        lock.withLock { $0.receivedRequests }
+    }
+
+    func writeStdin(_ data: Data) throws {
+        guard isRunning else { throw ProcessSupervisorError.stdinUnavailable }
+        let line = data.last == 0x0A ? data.dropLast() : data
+        let req = try JSONDecoder().decode(BridgeRequestMessage.self, from: line)
+        lock.withLock { $0.receivedRequests.append(req) }
+        let emit: @Sendable (BridgeResponseMessage) -> Void = { [weak self] resp in
+            guard let self, let encoded = try? BridgePipeCodec.encodeResponse(resp) else { return }
+            let trimmed = encoded.last == 0x0A ? Data(encoded.dropLast()) : encoded
+            self.onStdoutLine(trimmed)
+        }
+        onRequest(req, emit)
+    }
+
+    func closeStdin() {}
+
+    func terminateGracefully() {
+        lock.withLock { $0.running = false }
+    }
+
+    func killProcessGroup() {
+        lock.withLock { $0.running = false }
+    }
+
+    func simulateCrash(exitCode: Int32) {
+        lock.withLock { $0.running = false }
+        onExit(exitCode)
+    }
+}
+
+private final class MockCoreDeviceProcessBackend: ProcessExecutionBackend, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: (specs: [ProcessLaunchSpec](), handles: [MockCoreDeviceBridgeHandle]()))
+    private let onRequest: @Sendable (BridgeRequestMessage, @escaping @Sendable (BridgeResponseMessage) -> Void) -> Void
+
+    init(onRequest: @escaping @Sendable (BridgeRequestMessage, @escaping @Sendable (BridgeResponseMessage) -> Void) -> Void) {
+        self.onRequest = onRequest
+    }
+
+    var launchedSpecs: [ProcessLaunchSpec] { lock.withLock { $0.specs } }
+    var lastHandle: MockCoreDeviceBridgeHandle? { lock.withLock { $0.handles.last } }
+
+    func launch(
+        spec: ProcessLaunchSpec,
+        onStdoutLine: @escaping @Sendable (Data) -> Void,
+        onStderrLine: @escaping @Sendable (String) -> Void,
+        onExit: @escaping @Sendable (Int32) -> Void
+    ) throws -> any ManagedProcessHandle {
+        let handle = MockCoreDeviceBridgeHandle(onStdoutLine: onStdoutLine, onExit: onExit, onRequest: onRequest)
+        lock.withLock {
+            $0.specs.append(spec)
+            $0.handles.append(handle)
+        }
+        return handle
+    }
+
+    func processStartTimeUnixMicros(pid: Int32) -> Int64? { nil }
+    func terminateOrphan(pid: Int32, processGroupID: Int32) -> Bool { false }
+    func removeTempFile(atPath path: String) {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+}
+
+private enum OfflineVideoFixtureHelper {
+    static func encodeOneH264Keyframe(size: PixelSize) -> Data? {
+        var session: VTCompressionSession?
+        guard VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(size.width),
+            height: Int32(size.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        ) == noErr, let session else {
+            return nil
+        }
+        defer { VTCompressionSessionInvalidate(session) }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+
+        guard let pb = SyntheticFrameGenerator.makeBGRAPixelBuffer(
+            state: .init(title: "Driver Test", subtitle: "AF_UNIX", sourceSize: size, frameIndex: 1)
+        ) else {
+            return nil
+        }
+
+        let outLock = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        let props: CFDictionary = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pb,
+            presentationTimeStamp: CMTime(value: 0, timescale: 1_000_000_000),
+            duration: .invalid,
+            frameProperties: props,
+            infoFlagsOut: nil
+        ) { status, _, sampleBuffer in
+            guard status == noErr, let sampleBuffer else { return }
+            var nalUnits: [Data] = []
+            if let desc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+                var count = 0
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+                for idx in 0..<count {
+                    var ptr: UnsafePointer<UInt8>?
+                    var len = 0
+                    if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &len, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                       let ptr, len > 0 {
+                        nalUnits.append(Data(bytes: ptr, count: len))
+                    }
+                }
+            }
+            if let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                var totalLength = 0
+                var dataPointer: UnsafeMutablePointer<Int8>?
+                if CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPointer) == kCMBlockBufferNoErr,
+                   let dataPointer, totalLength > 0,
+                   let slices = try? VideoBitstreamParser.splitLengthPrefixedNALUnits(Data(bytes: dataPointer, count: totalLength)) {
+                    nalUnits.append(contentsOf: slices)
+                }
+            }
+            guard !nalUnits.isEmpty else { return }
+            let encoded = VideoBitstreamParser.makeLengthPrefixedData(from: nalUnits)
+            outLock.withLock { $0 = encoded }
+        }
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        return outLock.withLock { $0 }
+    }
+
+    static func sendPacketToUnixSocket(path: String, data: Data) -> Bool {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count < maxLen else { return false }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { dest in
+                for i in 0..<bytes.count { dest[i] = bytes[i] }
+                dest[bytes.count] = 0
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            return Darwin.write(fd, base, data.count) == data.count
+        }
+    }
+}
+
+@Suite("CoreDevice 真实驱动基础层离线测试")
+struct CoreDeviceDriverTests {
+
+    @Test("devicectl JSON 解析：过滤模拟器并提取物理 USB/Wi-Fi iPhone，脱敏标识")
+    func parsesDeviceCtlJSONAndFiltersSimulators() throws {
+        let json = """
+        {
+          "result": {
+            "devices": [
+              {
+                "identifier": "UUID-1",
+                "connectionProperties": { "pairingState": "paired", "transportType": "wired", "tunnelState": "disconnected" },
+                "deviceProperties": { "name": "Test Phone A", "osVersionNumber": "27.2.1", "developerModeStatus": "enabled" },
+                "hardwareProperties": { "platform": "iOS", "reality": "physical", "marketingName": "iPhone 15", "productType": "iPhone15,4", "udid": "00008120-0011223344556677" }
+              },
+              {
+                "identifier": "UUID-2",
+                "connectionProperties": { "pairingState": "paired", "transportType": "localNetwork", "tunnelState": "connected" },
+                "deviceProperties": { "name": "Test Phone B", "osVersionNumber": "27.2.1", "developerModeStatus": "disabled" },
+                "hardwareProperties": { "platform": "iOS", "reality": "physical", "marketingName": "iPhone 16", "productType": "iPhone17,3", "udid": "00008140-9988776655443322" }
+              },
+              {
+                "identifier": "SIM-1",
+                "connectionProperties": { "pairingState": "paired", "transportType": "sameMachine", "tunnelState": "disconnected" },
+                "deviceProperties": { "name": "Simulator", "osVersionNumber": "27.2" },
+                "hardwareProperties": { "platform": "iOS", "reality": "virtual", "marketingName": "iPhone 18 Pro", "productType": "iPhone18,2", "udid": "SIM-UDID" }
+              }
+            ]
+          }
+        }
+        """
+
+        let devices = try CoreDeviceDiscovery.parseDeviceCtlJSON(Data(json.utf8))
+        #expect(devices.count == 2)
+        #expect(devices[0].marketingName == "iPhone 15")
+        #expect(devices[0].transport == .usb)
+        #expect(devices[0].isPaired == true && devices[0].developerModeEnabled == true)
+        #expect(!devices[0].id.contains("00008120"))
+
+        #expect(devices[1].marketingName == "iPhone 16")
+        #expect(devices[1].transport == .wifi)
+        #expect(devices[1].developerModeEnabled == false)
+    }
+
+    @Test("私有视频通道 FLNV 封包：逐字节拆包、粘包、非法魔数与包长度限制")
+    func videoFramingHandlesSplitStickyInvalidMagicAndSizeLimit() throws {
+        let p1 = CoreDeviceVideoFramePacket(
+            sessionGeneration: 2,
+            orientation: .portrait0,
+            unit: EncodedVideoUnit(
+                codec: .hevc,
+                framing: .lengthPrefixed4Byte,
+                payload: Data([0x00, 0x00, 0x00, 0x03, 0x40, 0x01, 0xAA]),
+                presentationTimestampNanoseconds: 16_666_667,
+                isConfig: false,
+                isKeyframe: true
+            )
+        )
+        let p2 = CoreDeviceVideoFramePacket(
+            sessionGeneration: 2,
+            orientation: .landscape90,
+            unit: EncodedVideoUnit(
+                codec: .hevc,
+                framing: .lengthPrefixed4Byte,
+                payload: Data([0x00, 0x00, 0x00, 0x02, 0x02, 0xBB]),
+                presentationTimestampNanoseconds: 33_333_334,
+                isConfig: false,
+                isKeyframe: false
+            )
+        )
+
+        let combined = CoreDeviceVideoStreamDemuxer.encodePacket(p1) + CoreDeviceVideoStreamDemuxer.encodePacket(p2)
+
+        var splitDemuxer = CoreDeviceVideoStreamDemuxer()
+        var splitOut: [CoreDeviceVideoFramePacket] = []
+        for byte in combined {
+            splitOut.append(contentsOf: try splitDemuxer.feed(Data([byte])))
+        }
+        try splitDemuxer.checkCleanEOF()
+
+        var stickyDemuxer = CoreDeviceVideoStreamDemuxer()
+        let stickyOut = try stickyDemuxer.feed(combined)
+        try stickyDemuxer.checkCleanEOF()
+
+        #expect(splitOut == [p1, p2])
+        #expect(stickyOut == [p1, p2])
+
+        var badMagicDemuxer = CoreDeviceVideoStreamDemuxer()
+        #expect(throws: CoreDeviceVideoFramingError.invalidMagic(0xDEADBEEF)) {
+            _ = try badMagicDemuxer.feed(Data([0xDE, 0xAD, 0xBE, 0xEF] + Array(repeating: 0, count: 28)))
+        }
+
+        var smallLimitDemuxer = CoreDeviceVideoStreamDemuxer(maxPacketBytes: 1024)
+        let huge = CoreDeviceVideoFramePacket(
+            sessionGeneration: 1,
+            orientation: .portrait0,
+            unit: EncodedVideoUnit(codec: .hevc, payload: Data(repeating: 1, count: 2048), presentationTimestampNanoseconds: 0)
+        )
+        #expect(throws: CoreDeviceVideoFramingError.packetTooLarge(size: 2048, limit: 1024)) {
+            _ = try smallLimitDemuxer.feed(CoreDeviceVideoStreamDemuxer.encodePacket(huge))
+        }
+    }
+
+    @Test("CoreDeviceDriver 离线端到端闭环：AF_UNIX 视频解码、同步触控、仅投屏阻断与崩溃恢复")
+    func coreDeviceDriverEndToEndWithMockBridge() async throws {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-driver-test-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let keyframePayload = try #require(OfflineVideoFixtureHelper.encodeOneH264Keyframe(size: PixelSize(width: 320, height: 640)))
+        let secretUDID = "00008120-00AABBCCDDEEFF00"
+
+        let backend = MockCoreDeviceProcessBackend { req, reply in
+            switch req.method {
+            case "connect":
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true,
+                    payload: [
+                        "productType": "iPhone15,4",
+                        "displayServiceAvailable": "true",
+                        "indigoHIDAvailable": "true",
+                        "indigoConnected": "true",
+                        "width": "320",
+                        "height": "640",
+                        "rsdSessionToken": "rsd-mock-1"
+                    ]
+                ))
+            case "start_video":
+                let sockPath = req.parameters["videoSocketPath"] ?? ""
+                let framePacket = CoreDeviceVideoFramePacket(
+                    sessionGeneration: req.sessionGeneration,
+                    orientation: .portrait0,
+                    unit: EncodedVideoUnit(
+                        codec: .h264,
+                        framing: .lengthPrefixed4Byte,
+                        payload: keyframePayload,
+                        presentationTimestampNanoseconds: 1_000_000,
+                        isConfig: false,
+                        isKeyframe: true
+                    )
+                )
+                let rawPacket = CoreDeviceVideoStreamDemuxer.encodePacket(framePacket)
+                DispatchQueue.global().async {
+                    _ = OfflineVideoFixtureHelper.sendPacketToUnixSocket(path: sockPath, data: rawPacket)
+                }
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true,
+                    payload: ["streamStarted": "true"]
+                ))
+            case "stop_video":
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true,
+                    payload: ["activeSessionsAfterStop": "0", "rtpPacketsReceived": "12", "accessUnitsSent": "1"]
+                ))
+            default:
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true
+                ))
+            }
+        }
+
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+        let identity = DeviceIdentityToken(verifiedIdentifier: secretUDID)
+        let record = DeviceRecord(platform: .iOS, verifiedIdentity: identity, displayName: "Mock iPhone 15", transport: .usb)
+
+        let driver = CoreDeviceDriver(
+            record: record,
+            identity: identity,
+            isViewOnly: false,
+            supervisor: supervisor,
+            launchOptions: CoreDeviceBridgeLaunchOptions(executablePath: "/usr/bin/mock-bridge", arguments: ["--stdio"])
+        )
+
+        let connReport = try await driver.start(startVideo: true)
+        #expect(connReport.videoStarted == true)
+        #expect(connReport.indigoConnected == true)
+
+        // 核验：真实 UDID 绝不出现在命令行参数中（防止 ps aux 泄露）。
+        let spec = try #require(backend.launchedSpecs.first)
+        #expect(!spec.arguments.joined(separator: " ").contains(secretUDID))
+
+        // 等待 AF_UNIX 视频帧完成 VideoToolbox 硬件解码并同步到 DeviceSession。
+        for _ in 0..<40 {
+            if driver.frameSlot.readLatest() != nil && driver.session.currentSnapshot.latestFrame != nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let decodedFrame = try #require(driver.frameSlot.readLatest())
+        #expect(decodedFrame.snapshot.sourceSize == PixelSize(width: 320, height: 640))
+        #expect(driver.session.currentSnapshot.latestFrame != nil)
+
+        // 通过 InputRouter 发送点击，核验同步写入到桥接 stdin。
+        let router = InputRouter()
+        router.register(session: driver.session)
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 320, height: 640))
+        let tapResult = router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport)
+        #expect(tapResult.wasDispatched)
+
+        let handle = try #require(backend.lastHandle)
+        let tapRequests = handle.receivedRequests.filter { $0.method == "tap" }
+        #expect(tapRequests.count == 1)
+        #expect(tapRequests[0].parameters["u"] == "0.500000")
+        #expect(tapRequests[0].parameters["v"] == "0.500000")
+
+        // 切换为仅投屏模式后，点击必须在 Swift 分发层被阻断，桥接 stdin 收到 0 条新 tap！
+        await driver.setViewOnly(true)
+        let blockedTap = router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport)
+        if case .rejected(.viewOnlyBlocked) = blockedTap {} else {
+            Issue.record("仅投屏应阻断点击，实际得到 \(blockedTap)")
+        }
+        #expect(handle.receivedRequests.filter { $0.method == "tap" }.count == 1)
+
+        // 停止驱动：释放媒体会话并清空 ProcessSupervisor 账本。
+        let stopReport = await driver.stop()
+        #expect(stopReport.activeMediaSessionsAfterStop == 0)
+        #expect(stopReport.decodedFrames >= 1)
+        #expect(await supervisor.runningEntries().isEmpty)
+    }
+
+    @Test("桥接脚本已打包在 AppleBridge 资源包内")
+    func bridgeScriptResourceIsBundled() {
+        let url = CoreDeviceDiscovery.bundledBridgeScriptURL()
+        #expect(url != nil)
+        if let url {
+            #expect(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    @Test(
+        "真机只读集成验证（需显式设置 FLYN_LIVE_IPHONE_SMOKE=1，不发送任何输入、不保存画面）",
+        .enabled(if: ProcessInfo.processInfo.environment["FLYN_LIVE_IPHONE_SMOKE"] == "1")
+    )
+    func liveReadOnlyIPhoneDriverSmoke() async throws {
+        let startClock = DispatchTime.now().uptimeNanoseconds
+        let tool = await CoreDeviceDiscovery.probeBridgeTool()
+        #expect(tool.isReady, "外部桥接工具未就绪：\(tool)")
+
+        let discovered = try await CoreDeviceDiscovery.discoverPhysicalDevices()
+        let readyPhones = discovered.filter { $0.isPaired && $0.developerModeEnabled }
+        #expect(readyPhones.count == 1, "仅在唯一一台已配对且开启开发者模式的授权真机上运行，当前数量：\(readyPhones.count)")
+        let target = try #require(readyPhones.first)
+
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-live-smoke-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let timeline = EventTimeline()
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, timeline: timeline)
+        let launchOptions = try CoreDeviceBridgeLaunchOptions.defaultUvxLaunch(userUvxPath: tool.uvxPath)
+        let record = DeviceRecord(
+            platform: .iOS,
+            verifiedIdentity: target.identity,
+            displayName: target.marketingName,
+            transport: target.transport
+        )
+
+        let driver = CoreDeviceDriver(
+            record: record,
+            identity: target.identity,
+            isViewOnly: true,
+            supervisor: supervisor,
+            launchOptions: launchOptions,
+            timeline: timeline
+        )
+
+        let connStart = DispatchTime.now().uptimeNanoseconds
+        let connReport = try await driver.start(startVideo: true)
+        let connDone = DispatchTime.now().uptimeNanoseconds
+
+        // 等待首个解码帧到达（限时 8 秒），无论成功或失败均确保调用 driver.stop() 释放媒体会话。
+        var firstFrameAt: UInt64?
+        for _ in 0..<320 {
+            if driver.frameSlot.readLatest() != nil {
+                firstFrameAt = DispatchTime.now().uptimeNanoseconds
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let firstFrame = driver.frameSlot.readLatest()
+        if firstFrame != nil {
+            try? await Task.sleep(for: .seconds(3))
+        }
+
+        // 确认仅投屏分发层阻断输入。
+        let router = InputRouter()
+        router.register(session: driver.session)
+        let blocked = router.sendTap(
+            to: record.id,
+            viewPoint: CGPoint(x: 100, y: 100),
+            viewport: SurfaceViewport(boundsSize: CGSize(width: 300, height: 650))
+        )
+
+        let metricsBeforeStop = driver.decoder.metrics
+        let latest = driver.frameSlot.readLatest()
+        let stopReport = await driver.stop()
+        let totalMs = Double(DispatchTime.now().uptimeNanoseconds - startClock) / 1_000_000.0
+        let connectMs = Double(connDone - connStart) / 1_000_000.0
+        let firstFrameMs = firstFrameAt.map { Double($0 - connDone) / 1_000_000.0 } ?? -1
+
+        for event in timeline.events() {
+            print("[TIMELINE][\(event.category)] \(event.message)")
+        }
+
+        // 打印脱敏指标摘要（不含 UDID、不含画面像素）。
+        print(
+            """
+            [LIVE_READONLY_SMOKE] product=\(connReport.productType) os=\(target.osVersion) transport=\(target.transport.rawValue) \
+            connectMs=\(String(format: "%.1f", connectMs)) firstFrameMs=\(String(format: "%.1f", firstFrameMs)) \
+            decodedSize=\(latest?.snapshot.sourceSize.width ?? 0)x\(latest?.snapshot.sourceSize.height ?? 0) \
+            decodedFrames=\(stopReport.decodedFrames) receivedUnits=\(metricsBeforeStop.receivedUnits) decodeErrors=\(metricsBeforeStop.decodeErrors) \
+            rtpPackets=\(stopReport.rtpPacketsReceived) ausSent=\(stopReport.accessUnitsSent) \
+            activeMediaAfterStop=\(stopReport.activeMediaSessionsAfterStop) totalMs=\(String(format: "%.1f", totalMs)) \
+            firstFrameID=\(firstFrame?.snapshot.frameID ?? 0)
+            """
+        )
+
+        #expect(connReport.displayServiceAvailable == true)
+        #expect(connReport.indigoHIDAvailable == true)
+        #expect(connReport.indigoConnected == false)
+        #expect(connReport.videoStarted == true)
+        #expect(firstFrame != nil, "8 秒内未收到 VideoToolbox 解码帧")
+        if case .rejected(.viewOnlyBlocked) = blocked {} else {
+            Issue.record("仅投屏模式下必须阻断输入，实际得到 \(blocked)")
+        }
+        #expect(stopReport.decodedFrames >= 10)
+        #expect(metricsBeforeStop.decodeErrors == 0)
+        #expect(stopReport.activeMediaSessionsAfterStop == 0)
+        #expect(await supervisor.runningEntries().isEmpty)
+    }
+}

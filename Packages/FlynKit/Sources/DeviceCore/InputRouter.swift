@@ -1,0 +1,429 @@
+import CoreGraphics
+import Foundation
+import os
+
+/// 工作区布局模式。
+public enum WorkspaceLayoutMode: String, Sendable, CaseIterable, Codable {
+    case tile
+    case focus
+    case overview
+
+    public var displayTitle: String {
+        switch self {
+        case .tile: return "平铺"
+        case .focus: return "聚焦"
+        case .overview: return "总览"
+        }
+    }
+}
+
+/// 指针点击来源与修饰键上下文，用于判定首击选中与已选即发策略（FLYN-004 / FLYN-005 / ADR 0009）。
+public struct PointerClickContext: Sendable, Equatable {
+    public let deviceID: UUID
+    public let isSelected: Bool
+    public let isSoloMode: Bool
+    public let layoutMode: WorkspaceLayoutMode
+    public let isViewOnly: Bool
+    public let isControlReady: Bool
+    public let clickCount: Int
+    public let commandKeyPressed: Bool
+    public let clickedCaptionLabel: Bool
+
+    public init(
+        deviceID: UUID,
+        isSelected: Bool,
+        isSoloMode: Bool,
+        layoutMode: WorkspaceLayoutMode,
+        isViewOnly: Bool,
+        isControlReady: Bool,
+        clickCount: Int,
+        commandKeyPressed: Bool = false,
+        clickedCaptionLabel: Bool = false
+    ) {
+        self.deviceID = deviceID
+        self.isSelected = isSelected
+        self.isSoloMode = isSoloMode
+        self.layoutMode = layoutMode
+        self.isViewOnly = isViewOnly
+        self.isControlReady = isControlReady
+        self.clickCount = clickCount
+        self.commandKeyPressed = commandKeyPressed
+        self.clickedCaptionLabel = clickedCaptionLabel
+    }
+}
+
+/// FLYN-004 / FLYN-005 点击决策结果。
+public enum PointerClickDecision: Sendable, Equatable {
+    /// 仅选中/浏览目标设备，不向手机下发点击。
+    case selectOnly(UUID)
+    /// 立即向手机下发点击（无 315 ms 双击等待，连续快速点按不漏发）。
+    case forwardTapImmediately(UUID)
+    /// 放大进入单机模式（通过 Space 或显式按钮触发，不再依赖画面双击）。
+    case enterSolo(UUID)
+    /// 阻断下发，并向用户提示禁用原因（例如仅投屏或控制未就绪）。
+    case blockAndExplain(UUID, reason: String)
+}
+
+/// 实现 FLYN-004 / FLYN-005（及 ADR 0009 修订）的点击决策器：
+/// - 总览全程只导航，绝不下发控制；
+/// - 未选中设备首击（含同一连击）只选中不下发；
+/// - 已选中且可控设备点按立即下发，不以画面双击放大作为承诺，消除连续事件漏发；
+/// - 放大/还原统一使用 Space 或明确按钮 + Esc。
+public enum InputInteractionPolicy {
+    public static func decide(_ context: PointerClickContext) -> PointerClickDecision {
+        // 总览模式：全程只导航，绝不向设备发送操作。
+        if context.layoutMode == .overview {
+            return .selectOnly(context.deviceID)
+        }
+
+        // 画面外名称区：仅用于选中/导航，不向设备透传点击。
+        if context.clickedCaptionLabel {
+            return .selectOnly(context.deviceID)
+        }
+
+        // 仅投屏设备：始终阻断输入，绝不透传（也不以画面双击放大）。
+        if context.isViewOnly {
+            return .blockAndExplain(context.deviceID, reason: "仅投屏模式已阻断输入")
+        }
+
+        // 控制未就绪（例如离线冻结或等待有效呈现）：阻断下发。
+        if !context.isControlReady {
+            return .blockAndExplain(context.deviceID, reason: "控制通道未就绪，暂无法操作")
+        }
+
+        // 未选中的就绪可控设备：首击（含同一连击）只选中，绝不透传操作。
+        if !context.isSelected {
+            return .selectOnly(context.deviceID)
+        }
+
+        // 已选中且可控设备（含单机放大与平铺/聚焦）：点按与连续快速点击全部立即下发，无 315 ms 等待。
+        return .forwardTapImmediately(context.deviceID)
+    }
+}
+
+/// 多设备输入路由器：绑定目标设备、手势生命周期与坐标变换，严格防止跨机串控。
+public final class InputRouter: @unchecked Sendable {
+    private struct PinnedGesture {
+        let gestureID: UUID
+        let deviceID: UUID
+        let session: SessionKey
+        let geometryID: UInt64
+        let owner: InputOwner
+        let binding: SurfaceBindingKey?
+        let authorizationSequence: UInt64?
+    }
+
+    private struct RouterState {
+        var sessions: [UUID: DeviceSession] = [:]
+        var selectedDeviceID: UUID?
+        var nextSequence: UInt64 = 1
+        var pinnedGesture: PinnedGesture?
+    }
+
+    private let clock: any MonotonicClock
+    private let stateLock: OSAllocatedUnfairLock<RouterState>
+
+    public init(clock: any MonotonicClock = SystemMonotonicClock()) {
+        self.clock = clock
+        self.stateLock = OSAllocatedUnfairLock(initialState: RouterState())
+    }
+
+    public func register(session: DeviceSession) {
+        stateLock.withLock { state in
+            state.sessions[session.deviceID] = session
+        }
+    }
+
+    public func unregister(deviceID: UUID) {
+        let removedSession: DeviceSession? = stateLock.withLock { state in
+            if state.selectedDeviceID == deviceID {
+                state.selectedDeviceID = nil
+            }
+            if state.pinnedGesture?.deviceID == deviceID {
+                state.pinnedGesture = nil
+            }
+            return state.sessions.removeValue(forKey: deviceID)
+        }
+        removedSession?.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: false)
+    }
+
+    public var selectedDeviceID: UUID? {
+        stateLock.withLock { $0.selectedDeviceID }
+    }
+
+    /// 切换选中目标：若原设备有进行中的手势，先在原通道可信时向原设备结束手势，绝不将后续抬起发给新设备。
+    public func selectDevice(_ deviceID: UUID?) {
+        let gestureToEnd: (DeviceSession, UInt64)? = stateLock.withLock { state in
+            let oldSelected = state.selectedDeviceID
+            state.selectedDeviceID = deviceID
+            guard oldSelected != deviceID,
+                  let pinned = state.pinnedGesture,
+                  pinned.deviceID != deviceID,
+                  let oldSession = state.sessions[pinned.deviceID] else {
+                return nil
+            }
+            state.pinnedGesture = nil
+            let seq = state.nextSequence
+            state.nextSequence &+= 1
+            return (oldSession, seq)
+        }
+
+        if let (oldSession, seq) = gestureToEnd {
+            oldSession.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: true, sequence: seq)
+        }
+    }
+
+    /// 翻页、副屏断开、旋转、失焦或人工停止时调用：安全结束当前固定手势。
+    public func cancelActiveGesture(forDevice deviceID: UUID? = nil, channelTrusted: Bool = true) {
+        let target: (DeviceSession, UInt64)? = stateLock.withLock { state in
+            guard let pinned = state.pinnedGesture else { return nil }
+            if let deviceID, pinned.deviceID != deviceID { return nil }
+            state.pinnedGesture = nil
+            guard let session = state.sessions[pinned.deviceID] else { return nil }
+            let seq = state.nextSequence
+            state.nextSequence &+= 1
+            return (session, seq)
+        }
+        if let (session, seq) = target {
+            session.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: channelTrusted, sequence: seq)
+        }
+    }
+
+    /// 发送一次点按（将视口坐标通过 CoordinateMapper 校验并送入目标设备的同步输入临界区）。
+    @discardableResult
+    public func sendTap(
+        to deviceID: UUID,
+        viewPoint: CGPoint,
+        viewport: SurfaceViewport,
+        owner: InputOwner = .localUser,
+        expectedBinding: SurfaceBindingKey? = nil,
+        authorizationSequence: UInt64? = nil,
+        pinnedSession: SessionKey? = nil,
+        pinnedGeometryID: UInt64? = nil
+    ) -> InputDispatchResult {
+        guard let session = sessionFor(deviceID) else {
+            return .rejected(.transportDisconnected)
+        }
+        let snapshot = session.currentSnapshot
+        guard let frame = snapshot.latestFrame else {
+            return .rejected(.videoNotReady)
+        }
+
+        switch CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
+        case .failure(let reason):
+            return .rejected(reason)
+        case .success(let mapped):
+            let intent = InputIntent(
+                session: pinnedSession ?? snapshot.session,
+                geometryID: pinnedGeometryID ?? frame.geometryID,
+                owner: owner,
+                gestureID: nil,
+                sequence: allocateSequence(),
+                action: .tap(mapped.displayNormalized),
+                enqueuedAtNanoseconds: clock.nowNanoseconds(),
+                expectedBinding: expectedBinding ?? snapshot.activePresentation?.binding,
+                authorizationSequence: authorizationSequence ?? snapshot.authorizationSequence
+            )
+            return session.inputExecutor.dispatchSynchronously(intent)
+        }
+    }
+
+    /// 开始一次拖动手势，在按下时固定目标设备、绑定、代次、几何版本、操作者及授权序号。
+    @discardableResult
+    public func beginGesture(
+        on deviceID: UUID,
+        viewPoint: CGPoint,
+        viewport: SurfaceViewport,
+        owner: InputOwner = .localUser,
+        expectedBinding: SurfaceBindingKey? = nil,
+        authorizationSequence: UInt64? = nil,
+        pinnedSession: SessionKey? = nil,
+        pinnedGeometryID: UInt64? = nil
+    ) -> (gestureID: UUID?, result: InputDispatchResult) {
+        // 先结束可能残留的上一条手势。
+        cancelActiveGesture(channelTrusted: true)
+
+        guard let session = sessionFor(deviceID) else {
+            return (nil, .rejected(.transportDisconnected))
+        }
+        let snapshot = session.currentSnapshot
+        guard let frame = snapshot.latestFrame else {
+            return (nil, .rejected(.videoNotReady))
+        }
+
+        let effectiveSession = pinnedSession ?? snapshot.session
+        let effectiveGeometry = pinnedGeometryID ?? frame.geometryID
+        let effectiveBinding = expectedBinding ?? snapshot.activePresentation?.binding
+        let effectiveAuth = authorizationSequence ?? snapshot.authorizationSequence
+
+        switch CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
+        case .failure(let reason):
+            return (nil, .rejected(reason))
+        case .success(let mapped):
+            let gestureID = UUID()
+            let intent = InputIntent(
+                session: effectiveSession,
+                geometryID: effectiveGeometry,
+                owner: owner,
+                gestureID: gestureID,
+                sequence: allocateSequence(),
+                action: .touchDown(mapped.displayNormalized),
+                enqueuedAtNanoseconds: clock.nowNanoseconds(),
+                expectedBinding: effectiveBinding,
+                authorizationSequence: effectiveAuth
+            )
+            let result = session.inputExecutor.dispatchSynchronously(intent)
+            if result.wasDispatched {
+                stateLock.withLock { state in
+                    state.pinnedGesture = PinnedGesture(
+                        gestureID: gestureID,
+                        deviceID: deviceID,
+                        session: effectiveSession,
+                        geometryID: effectiveGeometry,
+                        owner: owner,
+                        binding: effectiveBinding,
+                        authorizationSequence: effectiveAuth
+                    )
+                }
+                return (gestureID, result)
+            }
+            return (nil, result)
+        }
+    }
+
+    /// 拖动移动：严格路由至手势开始时锁定的设备、绑定、会话代次、几何与授权序号，绝不发给后来选中的设备。
+    /// 正常同几何进帧不取消手势。
+    @discardableResult
+    public func updateGesture(
+        gestureID: UUID,
+        viewPoint: CGPoint,
+        viewport: SurfaceViewport
+    ) -> InputDispatchResult {
+        guard let pinned = pinnedGestureMatching(gestureID),
+              let session = sessionFor(pinned.deviceID) else {
+            return .rejected(.gestureMismatch)
+        }
+        let snapshot = session.currentSnapshot
+        guard snapshot.session == pinned.session,
+              let frame = snapshot.latestFrame,
+              frame.geometryID == pinned.geometryID else {
+            cancelActiveGesture(forDevice: pinned.deviceID, channelTrusted: false)
+            return .rejected(.geometryMismatch(expected: snapshot.latestFrame?.geometryID ?? 0, actual: pinned.geometryID))
+        }
+
+        switch CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
+        case .failure(let reason):
+            return .rejected(reason)
+        case .success(let mapped):
+            let intent = InputIntent(
+                session: pinned.session,
+                geometryID: pinned.geometryID,
+                owner: pinned.owner,
+                gestureID: pinned.gestureID,
+                sequence: allocateSequence(),
+                action: .touchMove(mapped.displayNormalized),
+                enqueuedAtNanoseconds: clock.nowNanoseconds(),
+                expectedBinding: pinned.binding,
+                authorizationSequence: pinned.authorizationSequence
+            )
+            return session.inputExecutor.dispatchSynchronously(intent)
+        }
+    }
+
+    /// 结束拖动手势。
+    @discardableResult
+    public func endGesture(
+        gestureID: UUID,
+        viewPoint: CGPoint,
+        viewport: SurfaceViewport
+    ) -> InputDispatchResult {
+        guard let pinned = popPinnedGesture(matching: gestureID),
+              let session = sessionFor(pinned.deviceID) else {
+            return .rejected(.gestureMismatch)
+        }
+        let snapshot = session.currentSnapshot
+        guard snapshot.session == pinned.session,
+              let frame = snapshot.latestFrame,
+              frame.geometryID == pinned.geometryID else {
+            session.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: false)
+            return .rejected(.staleSession(expected: snapshot.session.generation, actual: pinned.session.generation))
+        }
+
+        let action: InputAction
+        if case .success(let mapped) = CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
+            action = .touchUp(mapped.displayNormalized)
+        } else {
+            action = .touchCancel
+        }
+
+        let intent = InputIntent(
+            session: pinned.session,
+            geometryID: pinned.geometryID,
+            owner: pinned.owner,
+            gestureID: pinned.gestureID,
+            sequence: allocateSequence(),
+            action: action,
+            enqueuedAtNanoseconds: clock.nowNanoseconds(),
+            expectedBinding: pinned.binding,
+            authorizationSequence: pinned.authorizationSequence
+        )
+        return session.inputExecutor.dispatchSynchronously(intent)
+    }
+
+    /// 发送非坐标控制动作（如 Home、按键、已脱敏文本提交）。
+    @discardableResult
+    public func sendAction(
+        _ action: InputAction,
+        to deviceID: UUID,
+        owner: InputOwner = .localUser,
+        expectedBinding: SurfaceBindingKey? = nil,
+        authorizationSequence: UInt64? = nil
+    ) -> InputDispatchResult {
+        guard let session = sessionFor(deviceID) else {
+            return .rejected(.transportDisconnected)
+        }
+        let snapshot = session.currentSnapshot
+        guard let frame = snapshot.latestFrame else {
+            return .rejected(.videoNotReady)
+        }
+        let intent = InputIntent(
+            session: snapshot.session,
+            geometryID: frame.geometryID,
+            owner: owner,
+            gestureID: nil,
+            sequence: allocateSequence(),
+            action: action,
+            enqueuedAtNanoseconds: clock.nowNanoseconds(),
+            expectedBinding: expectedBinding ?? snapshot.activePresentation?.binding,
+            authorizationSequence: authorizationSequence ?? snapshot.authorizationSequence
+        )
+        return session.inputExecutor.dispatchSynchronously(intent)
+    }
+
+    private func sessionFor(_ deviceID: UUID) -> DeviceSession? {
+        stateLock.withLock { $0.sessions[deviceID] }
+    }
+
+    private func pinnedGestureMatching(_ gestureID: UUID) -> PinnedGesture? {
+        stateLock.withLock { state in
+            guard let pinned = state.pinnedGesture, pinned.gestureID == gestureID else { return nil }
+            return pinned
+        }
+    }
+
+    private func popPinnedGesture(matching gestureID: UUID) -> PinnedGesture? {
+        stateLock.withLock { state in
+            guard let pinned = state.pinnedGesture, pinned.gestureID == gestureID else { return nil }
+            state.pinnedGesture = nil
+            return pinned
+        }
+    }
+
+    private func allocateSequence() -> UInt64 {
+        stateLock.withLock { state in
+            let current = state.nextSequence
+            state.nextSequence &+= 1
+            return current
+        }
+    }
+}

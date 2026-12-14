@@ -2,21 +2,23 @@
 
 ## 当前基线
 
-[离线原型](prototype/Flyn.html) 使用 JavaScript、Canvas 和本地素材模拟设备。设备数量上限 32 只用于检验布局。原型没有读取 USB、监听 AirPlay、执行 ADB 或发送输入。以下为原生端的建议设计，性能、系统兼容范围和并发上限待测。
+[离线原型](prototype/Flyn.html) 使用 JavaScript、Canvas 和本地素材模拟设备，设备数量上限 32 只用于检验布局。原生端已建立 [App/Flyn](../App/Flyn/) 与 Swift 6 模块 [Packages/FlynKit](../Packages/FlynKit/)，默认以零副作用离线演示模式运行双窗口三路回放（主窗 A/B 可控回放，副窗 C 常驻仅投屏），详见[原生离线演示说明](native-offline-demo.md)。真实桌面窗口呈现性能、真机客户端集成、系统兼容范围与并发上限仍待验证。
 
 详细设计与工作量估算见 [macOS App 技术开发方案与排期](macos-development-plan.md)。本文维护长期架构边界，阶段目标、验收阈值及路线选择在开发方案中维护。影响工程骨架、交付形态或安全边界的待定事项记录在[架构决策记录](decisions/README.md)中，决策接受后再更新本文。
 
-## 建议的原生模块
+## 原生模块边界
 
 | 边界 | 职责 |
 | --- | --- |
-| SwiftUI 控制台与 AppKit 窗口 | 管理目标选择、显示器分组、平铺、聚焦和总览。无框窗口在悬停时显示名称 |
-| 设备注册表 | 使用稳定的内部设备 ID 关联发现记录。USB 与无线地址可变，禁止仅凭设备名称或列表位置合并 |
-| 设备会话 | 每台设备独立管理连接、能力、重连和取消。换机或重连时递增会话代次 |
-| 视频管线 | 协议适配器解析视频。压缩码流按序解码，优先评估 VideoToolbox。Metal 渲染只保留最新可展示的像素缓冲 |
-| 输入路由 | 将目标 ID、会话代次和画面几何信息绑定到操作，校验能力后再交给对应平台 |
+| SwiftUI 控制台与 AppKit 窗口 (`App/Flyn`) | 管理双窗口独立布局、缩放、焦点优先快捷键、悬停零位移名称区及 MetalKit 画布绑定（重用时递增 `bindingGeneration` 并重绑帧槽） |
+| 离线工作区控制器与隔离边界 (`DeviceCore`) | `OfflineWorkspaceController` 维护跨窗唯一全局输入目标、首击只选中与副窗关闭/重开生命周期；`OfflineZeroSideEffectGateway` 硬隔离真机枚举、外部驱动与真实账本回收 |
+| 设备注册表 (`DeviceRegistry`) | 使用稳定的内部设备 ID 关联发现记录。USB 与无线地址可变，禁止仅凭设备名称或列表位置合并 |
+| 设备会话 (`DeviceSession`) | 每台设备独立管理连接、能力、代次、单调授权序号与真实呈现凭据（`PresentationReceipt`）。换机、重绑、旋转或重连时清空呈现凭据并递增代次 |
+| 视频管线 (`Media`) | 协议适配器解析视频，VideoToolbox 按序解码，Metal 仅保留最新可用帧并仅在 `MTLDrawable.addPresentedHandler` 真实上屏回调中写入 `presentedAt`，分开统计生成与呈现时间 |
+| 输入路由与串行临界区 (`InputRouter` / `DeviceInputExecutor`) | 按下固定目标、绑定、代次、几何、操作者及授权序号；`AtomicInputPermitBox` 临界区锁严格串行化最终校验、同步写入与撤权，消除 TOCTOU；仅投屏在分发层阻断 |
+| 外部进程监管 (`ProcessSupervisor`) | 统一管理未来真机阶段的子进程组、持久化账本与重启限流；离线演示模式不激活真实账本回收 |
 
-控制台与画面窗口共享同一份会话状态。窗口不直接启动外部进程。首个工程可先用一个 App target 和独立可测的 Swift 模块，确认需要进程隔离后再决定是否引入辅助服务。
+控制台与画面窗口共享同一份会话状态，各窗口独立维护浏览、缩放与单机状态，同一时刻全应用仅允许一个明确的输入目标。窗口不直接启动外部进程。
 
 ## 两条接入路径
 

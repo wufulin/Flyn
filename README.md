@@ -4,7 +4,7 @@
 
 ![Flyn 平铺视图，四台手机和右侧控制台](docs/prototype/Previews/01-Tile.png)
 
-**当前交付是可交互的离线原型。** 设备、画面、连接和控制均为模拟。仓库暂未包含 Xcode 工程、可安装的 macOS App 或真机驱动。
+**当前包含离线交互原型与原生 macOS 离线双窗口三路演示工程。** 离线原型用于单文件评审 32 台布局；原生工程位于 [App/Flyn](App/Flyn/) 与 [Packages/FlynKit](Packages/FlynKit/)，默认运行在严格隔离真机与外部驱动的离线演示模式（主窗 A/B 可控回放、副窗 C 常驻仅投屏）。桌面实窗验收、真机联调与签名分发尚未完成，详见[原生离线演示说明](docs/native-offline-demo.md)。
 
 ## 体验原型
 
@@ -14,9 +14,30 @@
 - 在「＋」菜单选择 32 台，滚动或双指滑动翻页。双击一台手机放大，按 Esc 还原。鼠标移开时设备名称自动隐藏。
 - 按 1、2、3 进入平铺、聚焦、总览。按住 Option 检查坐标。
 
-[完整交互说明](docs/prototype/使用说明.md) · [翻页录像](docs/prototype/Previews/08-Swipe.mp4) · [品牌素材](docs/prototype/Brand/) · [架构说明](docs/architecture.md) · [技术验证进度](docs/validation/README.md) · [历次真机记录](docs/macos-development-plan.md#验证进度)
+[完整交互说明](docs/prototype/使用说明.md) · [翻页录像](docs/prototype/Previews/08-Swipe.mp4) · [品牌素材](docs/prototype/Brand/) · [架构说明](docs/architecture.md) · [原生离线演示说明](docs/native-offline-demo.md) · [技术验证进度](docs/validation/README.md) · [历次真机记录](docs/macos-development-plan.md#验证进度)
 
 ## 开发
+
+### 原生 macOS 客户端（离线双窗口三路演示）
+
+原生工程位于 [App/Flyn](App/Flyn/) 与本地 Swift Package [Packages/FlynKit](Packages/FlynKit/)，工程配置由 [project.yml](project.yml) 生成 [Flyn.xcodeproj](Flyn.xcodeproj)。当前基线为 Apple Silicon (`arm64`)、macOS 15.0（开发暂定）、Swift 6.0 严格并发模式，默认无 Team ID、不写入未定 entitlement、0 个内嵌第三方二进制。
+
+在仓库根目录运行以下离线验证与无签名构建命令（不连接真机、不打开桌面窗口、不触碰真实会话账本）：
+
+```sh
+# 运行 FlynKit 全部 Swift 6 离线单元测试（含双窗口交互、临界区串行撤权、呈现回执与映射精度回归）
+swift test --package-path Packages/FlynKit
+
+# 无签名编译 macOS 原生 App
+xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \
+  -destination 'platform=macOS,arch=arm64' \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+# 修改 project.yml 后重新生成 Flyn.xcodeproj（需安装 xcodegen）
+xcodegen generate --spec project.yml
+```
+
+### 离线原型
 
 原型工具只需 Node.js，CI 使用 Node.js 22。在仓库根目录运行以下命令。
 

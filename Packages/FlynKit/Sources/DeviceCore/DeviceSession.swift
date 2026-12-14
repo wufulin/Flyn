@@ -1,0 +1,859 @@
+import Foundation
+import os
+
+/// 指数退避策略：临时传输故障按 1、2、4 秒尝试重连，3 次失败转为手动恢复。
+public struct ReconnectPolicy: Sendable, Equatable {
+    public let retryDelaysSeconds: [Double]
+
+    public static let `default` = ReconnectPolicy(retryDelaysSeconds: [1.0, 2.0, 4.0])
+
+    public init(retryDelaysSeconds: [Double]) {
+        self.retryDelaysSeconds = retryDelaysSeconds
+    }
+
+    public func nextStatus(afterFailureCount failureCount: Int, recoverable: Bool, reason: String) -> ReconnectStatus {
+        guard recoverable else {
+            return .manualRecoveryRequired(reason: reason)
+        }
+        guard failureCount >= 1, failureCount <= retryDelaysSeconds.count else {
+            return .manualRecoveryRequired(reason: "\(reason)（已重试 \(retryDelaysSeconds.count) 次，请手动恢复）")
+        }
+        return .scheduled(
+            attempt: failureCount,
+            delaySeconds: retryDelaysSeconds[failureCount - 1],
+            reason: reason
+        )
+    }
+}
+
+/// 单台设备的独立会话状态机（ADR 0006 / FLYN-005）。
+///
+/// 职责边界：
+/// - 在独立的 Swift actor 中管理连接状态、能力位、代次、绑定状态、真实呈现凭据与操作者归属；
+/// - 每次状态变化与撤权通过 `permitBox` 临界区锁原子同步，确保输入热路径的最终校验、写入与撤权严格串行；
+/// - 向上层 MainActor 仅发布不可变的 `SessionSnapshot` 值类型。
+public actor DeviceSession {
+    public nonisolated let deviceID: UUID
+    public nonisolated let inputExecutor: DeviceInputExecutor
+    public nonisolated let permitBox: AtomicInputPermitBox
+
+    private var record: DeviceRecord
+    private var session: SessionKey
+    private var isViewOnly: Bool
+    private let isPermanentlyViewOnly: Bool
+    private var videoState: VideoState
+    private var controlState: ControlState
+    private var capabilities: Capabilities
+    private var latestFrame: FrameSnapshot?
+    private var geometryID: UInt64
+    private var bindingRequired: Bool
+    private var bindingProof: BindingProof?
+    private var qualityTier: QualityTier
+    private var activeOwner: InputOwner?
+    private var reconnectStatus: ReconnectStatus
+    private var consecutiveFailureCount: Int
+    private var isOnline: Bool
+    private var requiresFreshFrameForControl: Bool
+
+    // FLYN-005：显式授权序号与真实呈现凭据。
+    private let requiresExplicitAuthorization: Bool
+    private var isInputAuthorized: Bool
+    private var authorizationSequence: UInt64
+    private let requiresPresentationEvidence: Bool
+    private var expectedSurfaceBinding: SurfaceBindingKey?
+    private var activePresentation: PresentationReceipt?
+    private var timingMetrics: FrameTimingMetrics
+
+    private let clock: any MonotonicClock
+    private let reconnectPolicy: ReconnectPolicy
+    private let snapshotLock: OSAllocatedUnfairLock<SessionSnapshot>
+    private var continuations: [UUID: AsyncStream<SessionSnapshot>.Continuation] = [:]
+
+    public init(
+        record: DeviceRecord,
+        isViewOnly: Bool = true,
+        isPermanentlyViewOnly: Bool = false,
+        bindingRequired: Bool = false,
+        initialCapabilities: Capabilities = Capabilities(),
+        initialTier: QualityTier = .preview,
+        activeOwner: InputOwner? = .localUser,
+        requiresExplicitAuthorization: Bool = false,
+        requiresPresentationEvidence: Bool = false,
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        reconnectPolicy: ReconnectPolicy = .default,
+        transport: (any SynchronousInputTransport)? = nil
+    ) {
+        let effectiveViewOnly = isViewOnly || isPermanentlyViewOnly
+        let initialSession = SessionKey(deviceID: record.id, generation: 1)
+        let initialControl: ControlState = effectiveViewOnly
+            ? .disabled(reason: "仅投屏模式已关闭控制")
+            : (bindingRequired ? .awaitingBinding(reason: "等待确认画面与控制来自同一台设备") : .disabled(reason: "控制通道尚未连接"))
+        let effectiveCaps = effectiveViewOnly ? Capabilities.viewOnly() : initialCapabilities
+        let initialAuthorized = !requiresExplicitAuthorization && !effectiveViewOnly
+        let initialAuthSequence: UInt64 = initialAuthorized ? 1 : 0
+
+        let initialPermit = InputPermit(
+            session: initialSession,
+            platform: record.platform,
+            isViewOnly: effectiveViewOnly,
+            videoReady: false,
+            controlState: initialControl,
+            geometryID: 0,
+            sourceSize: PixelSize(width: 0, height: 0),
+            orientation: .unknown,
+            activeCrop: .full,
+            capabilities: effectiveCaps,
+            bindingRequired: bindingRequired,
+            bindingProof: nil,
+            activeOwner: activeOwner,
+            requiresExplicitAuthorization: requiresExplicitAuthorization,
+            isInputAuthorized: initialAuthorized,
+            authorizationSequence: initialAuthSequence,
+            requiresPresentationEvidence: requiresPresentationEvidence,
+            expectedSurfaceBinding: nil,
+            activePresentation: nil
+        )
+
+        let permitBox = AtomicInputPermitBox(initialPermit: initialPermit)
+        let executor = DeviceInputExecutor(
+            deviceID: record.id,
+            permitBox: permitBox,
+            clock: clock,
+            transport: transport
+        )
+
+        let initialSnapshot = SessionSnapshot(
+            record: record,
+            session: initialSession,
+            isViewOnly: effectiveViewOnly,
+            isPermanentlyViewOnly: isPermanentlyViewOnly,
+            videoState: .waiting,
+            controlState: initialControl,
+            capabilities: effectiveCaps,
+            latestFrame: nil,
+            bindingProof: nil,
+            bindingRequired: bindingRequired,
+            qualityTier: initialTier,
+            activeOwner: activeOwner,
+            reconnectStatus: .idle,
+            isOnline: true,
+            isInputAuthorized: initialAuthorized,
+            authorizationSequence: initialAuthSequence,
+            requiresPresentationEvidence: requiresPresentationEvidence,
+            expectedSurfaceBinding: nil,
+            activePresentation: nil,
+            timingMetrics: FrameTimingMetrics()
+        )
+
+        self.deviceID = record.id
+        self.permitBox = permitBox
+        self.inputExecutor = executor
+        self.record = record
+        self.session = initialSession
+        self.isViewOnly = effectiveViewOnly
+        self.isPermanentlyViewOnly = isPermanentlyViewOnly
+        self.videoState = .waiting
+        self.controlState = initialControl
+        self.capabilities = effectiveCaps
+        self.latestFrame = nil
+        self.geometryID = 0
+        self.bindingRequired = bindingRequired
+        self.bindingProof = nil
+        self.qualityTier = initialTier
+        self.activeOwner = activeOwner
+        self.reconnectStatus = .idle
+        self.consecutiveFailureCount = 0
+        self.isOnline = true
+        self.requiresFreshFrameForControl = false
+        self.requiresExplicitAuthorization = requiresExplicitAuthorization
+        self.isInputAuthorized = initialAuthorized
+        self.authorizationSequence = initialAuthSequence
+        self.requiresPresentationEvidence = requiresPresentationEvidence
+        self.expectedSurfaceBinding = nil
+        self.activePresentation = nil
+        self.timingMetrics = FrameTimingMetrics()
+        self.clock = clock
+        self.reconnectPolicy = reconnectPolicy
+        self.snapshotLock = OSAllocatedUnfairLock(initialState: initialSnapshot)
+    }
+
+    /// 线程安全地即时读取最新快照（MainActor 界面层可直接同步读取初始态）。
+    public nonisolated var currentSnapshot: SessionSnapshot {
+        snapshotLock.withLock { $0 }
+    }
+
+    /// 订阅不可变状态快照流。
+    public func snapshots() -> AsyncStream<SessionSnapshot> {
+        let token = UUID()
+        let current = buildSnapshot()
+        return AsyncStream { continuation in
+            continuation.yield(current)
+            self.continuations[token] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(token) }
+            }
+        }
+    }
+
+    private func removeContinuation(_ token: UUID) {
+        continuations.removeValue(forKey: token)
+    }
+
+    public func currentSessionKey() -> SessionKey {
+        session
+    }
+
+    public func currentGeometryID() -> UInt64 {
+        geometryID
+    }
+
+    public func currentAuthorizationSequence() -> UInt64 {
+        let livePermit = permitBox.read()
+        return max(authorizationSequence, livePermit.authorizationSequence)
+    }
+
+    public func setTransport(_ transport: (any SynchronousInputTransport)?) {
+        inputExecutor.setTransport(transport)
+    }
+
+    public func updateRecord(_ transform: @Sendable (inout DeviceRecord) -> Void) {
+        transform(&record)
+        syncPermitAndPublish()
+    }
+
+    public func setDisplayGroup(_ displayGroupID: String) {
+        record.displayGroupID = displayGroupID
+        syncPermitAndPublish()
+    }
+
+    // MARK: - FLYN-005：画布绑定、真实呈现回执与单调输入授权
+
+    /// 绑定或重绑画布。重绑必须清空旧呈现凭据并取消旧手势，等待本窗本画布本次绑定实际呈现新帧。
+    public func bindSurface(_ binding: SurfaceBindingKey) {
+        guard binding.deviceID == deviceID else { return }
+        if expectedSurfaceBinding == binding {
+            return
+        }
+        expectedSurfaceBinding = binding
+        activePresentation = nil
+        syncPermitAndDrain(endActiveGestureIfTrusted: true)
+    }
+
+    /// 清空当前呈现凭据（例如映射/视口或窗口迁移变化，重新等待真实呈现）。
+    public func clearPresentationCredential(cancelGesture: Bool = true) {
+        activePresentation = nil
+        if cancelGesture {
+            syncPermitAndDrain(endActiveGestureIfTrusted: true)
+        } else {
+            syncPermitAndPublish()
+        }
+    }
+
+    /// 记录来自真实绘制/上屏路径的呈现回执。
+    /// 严格限定本窗、本画布、本次绑定、当前会话代次、当前几何版本，拒绝倒退、异窗、旧代次和迟到回执。
+    @discardableResult
+    public func recordPresentation(_ receipt: PresentationReceipt) -> Bool {
+        guard let expectedBinding = expectedSurfaceBinding,
+              receipt.binding == expectedBinding,
+              receipt.binding.deviceID == deviceID,
+              receipt.session == session,
+              videoState.isReady,
+              let frame = latestFrame,
+              frame.geometryID != 0,
+              receipt.geometryID == frame.geometryID,
+              receipt.presentedAtNanoseconds > 0,
+              receipt.presentedAtNanoseconds >= receipt.generatedAtNanoseconds else {
+            timingMetrics.rejectedPresentationReceiptCount &+= 1
+            publishSnapshotOnly()
+            return false
+        }
+
+        // 拒绝倒退或迟到回执（frameID 不得小于同绑定同会话已接受的呈现帧号）。
+        if let existing = activePresentation,
+           existing.binding == receipt.binding,
+           existing.session == receipt.session,
+           receipt.frameID < existing.frameID {
+            timingMetrics.rejectedPresentationReceiptCount &+= 1
+            publishSnapshotOnly()
+            return false
+        }
+
+        // 拒绝回执时间倒退。
+        if let lastPresented = timingMetrics.lastPresentedAtNanoseconds,
+           receipt.presentedAtNanoseconds < lastPresented {
+            timingMetrics.rejectedPresentationReceiptCount &+= 1
+            publishSnapshotOnly()
+            return false
+        }
+
+        activePresentation = receipt
+        if frame.frameID == receipt.frameID {
+            latestFrame = frame.withPresentedAt(receipt.presentedAtNanoseconds)
+        }
+        timingMetrics.presentedFrameCount &+= 1
+        timingMetrics.lastPresentedAtNanoseconds = receipt.presentedAtNanoseconds
+        timingMetrics.lastPresentLatencyNanoseconds = receipt.presentationLatencyNanoseconds
+        syncPermitAndPublish()
+        return true
+    }
+
+    /// 授予新的单调递增输入授权序号（切目标选中时调用）。若设备为仅投屏或未满足前提，返回 nil。
+    @discardableResult
+    public func grantInputAuthorization(owner: InputOwner = .localUser) -> UInt64? {
+        reconcileAuthFromPermitBox()
+        guard !isViewOnly && !isPermanentlyViewOnly && videoState.isReady && controlState.isReady else {
+            return nil
+        }
+        if requiresPresentationEvidence {
+            guard let expectedBinding = expectedSurfaceBinding,
+                  let presentation = activePresentation,
+                  presentation.binding == expectedBinding,
+                  presentation.session == session,
+                  presentation.geometryID == geometryID,
+                  geometryID != 0 else {
+                return nil
+            }
+        }
+        activeOwner = owner
+        authorizationSequence &+= 1
+        isInputAuthorized = true
+        syncPermitAndPublish(forceAuthOverride: true)
+        return authorizationSequence
+    }
+
+    /// 撤销当前设备的输入授权，递增单调授权序号（旧序号永不复用）并原子清空队列/结束手势。
+    @discardableResult
+    public func revokeInputAuthorization(endActiveGestureIfTrusted: Bool = true) -> UInt64 {
+        reconcileAuthFromPermitBox()
+        authorizationSequence &+= 1
+        isInputAuthorized = false
+        syncPermitAndDrain(endActiveGestureIfTrusted: endActiveGestureIfTrusted, forceAuthOverride: true)
+        return authorizationSequence
+    }
+
+    /// 同步立即撤权（用于预检屏障后、窗口失焦、应用失焦等需要无等待立即生效且与临界区严格串行的路径）。
+    @discardableResult
+    public nonisolated func revokeAuthorizationSynchronously(endActiveGestureIfTrusted: Bool = true) -> UInt64 {
+        let updatedPermit = inputExecutor.revokePermitAndDrain(endActiveGestureIfTrusted: endActiveGestureIfTrusted) { permit in
+            let nextSeq = permit.authorizationSequence &+ 1
+            permit = InputPermit(
+                session: permit.session,
+                platform: permit.platform,
+                isViewOnly: permit.isViewOnly,
+                videoReady: permit.videoReady,
+                controlState: permit.controlState,
+                geometryID: permit.geometryID,
+                sourceSize: permit.sourceSize,
+                orientation: permit.orientation,
+                activeCrop: permit.activeCrop,
+                capabilities: permit.capabilities,
+                bindingRequired: permit.bindingRequired,
+                bindingProof: permit.bindingProof,
+                activeOwner: permit.activeOwner,
+                requiresExplicitAuthorization: permit.requiresExplicitAuthorization,
+                isInputAuthorized: false,
+                authorizationSequence: nextSeq,
+                requiresPresentationEvidence: permit.requiresPresentationEvidence,
+                expectedSurfaceBinding: permit.expectedSurfaceBinding,
+                activePresentation: permit.activePresentation
+            )
+        }
+        let appliedSeq = updatedPermit.authorizationSequence
+        snapshotLock.withLock { snap in
+            snap = SessionSnapshot(
+                record: snap.record,
+                session: snap.session,
+                isViewOnly: snap.isViewOnly,
+                isPermanentlyViewOnly: snap.isPermanentlyViewOnly,
+                videoState: snap.videoState,
+                controlState: snap.controlState,
+                capabilities: snap.capabilities,
+                latestFrame: snap.latestFrame,
+                bindingProof: snap.bindingProof,
+                bindingRequired: snap.bindingRequired,
+                qualityTier: snap.qualityTier,
+                activeOwner: snap.activeOwner,
+                reconnectStatus: snap.reconnectStatus,
+                isOnline: snap.isOnline,
+                isInputAuthorized: false,
+                authorizationSequence: appliedSeq,
+                requiresPresentationEvidence: snap.requiresPresentationEvidence,
+                expectedSurfaceBinding: snap.expectedSurfaceBinding,
+                activePresentation: snap.activePresentation,
+                timingMetrics: snap.timingMetrics
+            )
+        }
+        return appliedSeq
+    }
+
+    // MARK: - 会话生命周期与状态更新
+
+    /// 切换仅投屏模式。切为仅投屏时立即撤销输入许可、递增代次与授权序号并原子清空队列。
+    /// 永久只读设备（如演示 C）禁止切为可控。
+    public func setViewOnly(
+        _ viewOnly: Bool,
+        reason: String = "仅投屏模式已关闭控制",
+        newCapabilities: Capabilities? = nil
+    ) {
+        reconcileAuthFromPermitBox()
+        if isPermanentlyViewOnly && !viewOnly {
+            return
+        }
+        if viewOnly {
+            isViewOnly = true
+            session = session.nextGeneration()
+            authorizationSequence &+= 1
+            isInputAuthorized = false
+            controlState = .disabled(reason: reason)
+            capabilities = Capabilities.viewOnly(reason: reason)
+            if videoState.isReady && latestFrame != nil {
+                capabilities.video = .available
+                capabilities.capture = .available
+            } else {
+                capabilities.video = .unavailable(reason: "等待视频流")
+                capabilities.capture = .unavailable(reason: "尚未收到画面")
+            }
+            // 在同一临界区锁内原子完成撤权与队列清空，消除 TOCTOU。
+            syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+        } else {
+            isViewOnly = false
+            if let newCapabilities {
+                capabilities = newCapabilities
+            }
+            if bindingRequired && bindingProof == nil {
+                controlState = .awaitingBinding(reason: "等待确认画面与控制来自同一台设备")
+            }
+            syncPermitAndPublish()
+        }
+    }
+
+    /// 发布新的视频帧元数据（仅记录生成/解码时间，严禁在此伪造 presentedAt）。
+    /// 旧会话代次的帧直接丢弃；几何或代次变化时清空旧呈现凭据并递增 geometryID；
+    /// 正常同几何进帧不取消进行中手势。
+    @discardableResult
+    public func acceptFrameMetadata(
+        session frameSession: SessionKey,
+        frameID: UInt64,
+        sourceSize: PixelSize,
+        orientation: VideoOrientation,
+        activeCrop: NormalizedRect = .full,
+        receivedAtNanoseconds: UInt64? = nil
+    ) -> FrameSnapshot? {
+        reconcileAuthFromPermitBox()
+        guard frameSession == session else {
+            return nil
+        }
+
+        let timestamp = receivedAtNanoseconds ?? clock.nowNanoseconds()
+        let geometryChanged: Bool
+        if let previous = latestFrame {
+            geometryChanged =
+                previous.sourceSize != sourceSize ||
+                previous.orientation != orientation ||
+                previous.activeCrop != activeCrop ||
+                previous.session != session
+        } else {
+            geometryChanged = true
+        }
+
+        if geometryChanged {
+            // 旋转、裁剪或分辨率变化：清空旧呈现凭据，递增几何代次，若原通道可信则先安全结束旧手势。
+            activePresentation = nil
+            if inputExecutor.hasActiveGesture {
+                inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: true)
+            }
+            geometryID &+= 1
+        }
+
+        let snapshot = FrameSnapshot(
+            session: session,
+            frameID: frameID,
+            geometryID: geometryID,
+            sourceSize: sourceSize,
+            orientation: orientation,
+            activeCrop: activeCrop,
+            receivedAtNanoseconds: timestamp,
+            presentedAtNanoseconds: nil
+        )
+
+        latestFrame = snapshot
+        videoState = .ready
+        isOnline = true
+        capabilities.video = .available
+        capabilities.capture = .available
+        timingMetrics.generatedFrameCount &+= 1
+        timingMetrics.lastGeneratedAtNanoseconds = timestamp
+
+        if requiresFreshFrameForControl {
+            requiresFreshFrameForControl = false
+        }
+
+        syncPermitAndPublish()
+        return snapshot
+    }
+
+    /// 标记视频中断：保留末帧与时间戳用于界面冻结展示，同时立即撤销呈现凭据与输入授权并清空队列。
+    public func handleVideoInterrupted(reason: String) {
+        reconcileAuthFromPermitBox()
+        let lastTime = latestFrame?.receivedAtNanoseconds
+        videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: lastTime)
+        capabilities.video = .unavailable(reason: reason)
+        activePresentation = nil
+        authorizationSequence &+= 1
+        if requiresExplicitAuthorization {
+            isInputAuthorized = false
+        }
+        syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+    }
+
+    /// 更新控制通道状态与单项能力。控制故障时保留可用视频和截图能力。
+    public func updateControl(
+        state: ControlState,
+        capabilities updatedCapabilities: Capabilities? = nil
+    ) {
+        reconcileAuthFromPermitBox()
+        if isViewOnly {
+            controlState = .disabled(reason: "仅投屏模式已关闭控制")
+            syncPermitAndPublish()
+            return
+        }
+
+        if var updatedCapabilities {
+            updatedCapabilities.video = videoState.isReady ? .available : .unavailable(reason: "等待视频流")
+            updatedCapabilities.capture = (videoState.isReady && latestFrame != nil)
+                ? .available
+                : .unavailable(reason: "尚未收到画面")
+            capabilities = updatedCapabilities
+        }
+
+        // 若要求先核对新画面，控制通道暂不直接开放输入。
+        if case .ready = state, requiresFreshFrameForControl {
+            controlState = .awaitingBinding(reason: "重连后需先核对新画面，暂未开放输入")
+        } else {
+            controlState = state
+        }
+
+        if !controlState.isReady {
+            authorizationSequence &+= 1
+            if requiresExplicitAuthorization {
+                isInputAuthorized = false
+            }
+            syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+        } else {
+            syncPermitAndPublish()
+        }
+    }
+
+    /// 核对并写入同机绑定证明。
+    public func setBindingProof(_ proof: BindingProof) {
+        reconcileAuthFromPermitBox()
+        bindingProof = proof
+        if !isViewOnly && !requiresFreshFrameForControl && !controlState.isReady {
+            if case .awaitingBinding = controlState {
+                controlState = .ready
+            }
+        }
+        syncPermitAndPublish()
+    }
+
+    /// 绑定失效（换源、RTSP 重连、感知比对失败或超时）：立即递增会话代次、撤权并清空输入队列。
+    public func invalidateBinding(reason: String) {
+        reconcileAuthFromPermitBox()
+        bindingProof = nil
+        session = session.nextGeneration()
+        activePresentation = nil
+        authorizationSequence &+= 1
+        if requiresExplicitAuthorization {
+            isInputAuthorized = false
+        }
+        if !isViewOnly {
+            controlState = .awaitingBinding(reason: reason)
+        }
+        syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+    }
+
+    /// 切换操作者归属。人工接管时先撤销旧持有者并等待其排队输入清空，再开放给新操作者。
+    public func claimOwnership(_ newOwner: InputOwner, humanTakeover: Bool = false) {
+        reconcileAuthFromPermitBox()
+        if activeOwner?.id == newOwner.id {
+            return
+        }
+        let previousTrusted = controlState.isReady && videoState.isReady && !isViewOnly
+        if humanTakeover {
+            // 先在同一临界区内撤销旧持有者并清空其排队输入。
+            activeOwner = nil
+            authorizationSequence &+= 1
+            syncPermitAndDrain(endActiveGestureIfTrusted: previousTrusted, forceAuthOverride: true)
+            // 确认旧队列已完全清空后再授予新操作者控制权。
+            activeOwner = newOwner
+            authorizationSequence &+= 1
+            syncPermitAndPublish(forceAuthOverride: true)
+        } else {
+            authorizationSequence &+= 1
+            syncPermitAndDrain(endActiveGestureIfTrusted: previousTrusted, forceAuthOverride: true)
+            activeOwner = newOwner
+            syncPermitAndPublish(forceAuthOverride: true)
+        }
+    }
+
+    /// 主动换源、切换传输（USB <-> Wi-Fi）、全局 ADB server 重启或重连：
+    /// 递增会话代次与授权序号、清空旧呈现凭据与旧绑定、要求重连后核对新画面，并丢弃全部旧输入。
+    @discardableResult
+    public func invalidateSessionAndBeginReconnect(
+        reason: String,
+        recoverable: Bool,
+        newTransport: TransportKind? = nil,
+        keepVideoFrozen: Bool = true
+    ) -> ReconnectStatus {
+        reconcileAuthFromPermitBox()
+        session = session.nextGeneration()
+        bindingProof = nil
+        activePresentation = nil
+        requiresFreshFrameForControl = true
+        authorizationSequence &+= 1
+        if requiresExplicitAuthorization {
+            isInputAuthorized = false
+        }
+        if let newTransport {
+            record.transport = newTransport
+        }
+
+        if keepVideoFrozen {
+            videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: latestFrame?.receivedAtNanoseconds)
+        } else {
+            videoState = .waiting
+            latestFrame = nil
+            geometryID = 0
+        }
+
+        if !isViewOnly {
+            controlState = recoverable
+                ? .fault(reason: reason, recoverable: true)
+                : .fault(reason: reason, recoverable: false)
+        }
+
+        if recoverable {
+            consecutiveFailureCount += 1
+        } else {
+            consecutiveFailureCount = reconnectPolicy.retryDelaysSeconds.count + 1
+        }
+
+        reconnectStatus = reconnectPolicy.nextStatus(
+            afterFailureCount: consecutiveFailureCount,
+            recoverable: recoverable,
+            reason: reason
+        )
+
+        if case .manualRecoveryRequired = reconnectStatus {
+            isOnline = false
+        }
+
+        syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+        return reconnectStatus
+    }
+
+    /// 传输恢复成功并重新核对身份与画面后调用。
+    /// 注意：若启用 `requiresExplicitAuthorization`，恢复后仍保持未授权，需用户重新选中。
+    public func markRecovered(
+        verifiedIdentity: DeviceIdentityToken? = nil,
+        bindingProof: BindingProof? = nil,
+        controlReady: Bool,
+        capabilities updatedCapabilities: Capabilities? = nil
+    ) {
+        reconcileAuthFromPermitBox()
+        if let verifiedIdentity {
+            record.verifiedIdentity = verifiedIdentity
+        }
+        consecutiveFailureCount = 0
+        reconnectStatus = .idle
+        isOnline = true
+        if let bindingProof {
+            self.bindingProof = bindingProof
+        }
+        if let updatedCapabilities {
+            self.capabilities = isViewOnly ? Capabilities.viewOnly() : updatedCapabilities
+        }
+        if !isViewOnly {
+            if requiresFreshFrameForControl {
+                controlState = .awaitingBinding(reason: "已恢复连接，等待核对新画面")
+            } else if bindingRequired && self.bindingProof == nil {
+                controlState = .awaitingBinding(reason: "已恢复连接，等待同机核对")
+            } else if controlReady {
+                controlState = .ready
+            }
+        }
+        syncPermitAndPublish()
+    }
+
+    /// 手动断开设备。
+    public func disconnect(reason: String = "已手动断开") {
+        reconcileAuthFromPermitBox()
+        session = session.nextGeneration()
+        isOnline = false
+        bindingProof = nil
+        activePresentation = nil
+        authorizationSequence &+= 1
+        if requiresExplicitAuthorization {
+            isInputAuthorized = false
+        }
+        reconnectStatus = .idle
+        videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: latestFrame?.receivedAtNanoseconds)
+        if !isViewOnly {
+            controlState = .disabled(reason: reason)
+        }
+        syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+    }
+
+    /// ADR 0007：仅在设备空闲（无进行中手势且距上次输入超过阈值）时允许降档。
+    public func canSwitchQualityTier(
+        to targetTier: QualityTier,
+        idleThresholdNanoseconds: UInt64 = 3_000_000_000
+    ) -> Bool {
+        if targetTier == qualityTier { return true }
+        let isDowngrade = tierPriority(targetTier) < tierPriority(qualityTier)
+        guard isDowngrade else { return true }
+
+        if inputExecutor.hasActiveGesture {
+            return false
+        }
+        if let lastInput = inputExecutor.lastInputDispatchedAtNanoseconds {
+            let now = clock.nowNanoseconds()
+            if now >= lastInput && (now - lastInput) < idleThresholdNanoseconds {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 请求切换画质档位。若需重建会话（如 scrcpy 不支持热改分辨率），递增代次并清空旧输入。
+    @discardableResult
+    public func requestQualityTier(
+        _ targetTier: QualityTier,
+        requiresSessionRebuild: Bool = false,
+        idleThresholdNanoseconds: UInt64 = 3_000_000_000
+    ) -> Bool {
+        reconcileAuthFromPermitBox()
+        guard canSwitchQualityTier(to: targetTier, idleThresholdNanoseconds: idleThresholdNanoseconds) else {
+            return false
+        }
+        qualityTier = targetTier
+        if requiresSessionRebuild {
+            session = session.nextGeneration()
+            activePresentation = nil
+            requiresFreshFrameForControl = true
+            authorizationSequence &+= 1
+            if requiresExplicitAuthorization {
+                isInputAuthorized = false
+            }
+            syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+        } else {
+            syncPermitAndPublish()
+        }
+        return true
+    }
+
+    private func tierPriority(_ tier: QualityTier) -> Int {
+        switch tier {
+        case .overview: return 0
+        case .preview: return 1
+        case .control: return 2
+        }
+    }
+
+    /// 与 `permitBox` 中可能由同步撤权推进的授权水位线对齐，绝不复活已被同步撤权的授权。
+    private func reconcileAuthFromPermitBox() {
+        let live = permitBox.read()
+        if live.authorizationSequence > authorizationSequence {
+            authorizationSequence = live.authorizationSequence
+            isInputAuthorized = live.isInputAuthorized
+        }
+    }
+
+    private func makePermit(reconciling existing: InputPermit, forceAuthOverride: Bool) -> InputPermit {
+        let effectiveAuthSeq: UInt64
+        let effectiveAuthorized: Bool
+        if !forceAuthOverride && existing.authorizationSequence > authorizationSequence {
+            effectiveAuthSeq = existing.authorizationSequence
+            effectiveAuthorized = existing.isInputAuthorized
+        } else {
+            effectiveAuthSeq = max(authorizationSequence, existing.authorizationSequence)
+            effectiveAuthorized = isInputAuthorized
+        }
+
+        return InputPermit(
+            session: session,
+            platform: record.platform,
+            isViewOnly: isViewOnly,
+            videoReady: videoState.isReady && latestFrame != nil,
+            controlState: controlState,
+            geometryID: geometryID,
+            sourceSize: latestFrame?.sourceSize ?? PixelSize(width: 0, height: 0),
+            orientation: latestFrame?.orientation ?? .unknown,
+            activeCrop: latestFrame?.activeCrop ?? .full,
+            capabilities: capabilities,
+            bindingRequired: bindingRequired,
+            bindingProof: bindingProof,
+            activeOwner: activeOwner,
+            requiresExplicitAuthorization: requiresExplicitAuthorization,
+            isInputAuthorized: effectiveAuthorized,
+            authorizationSequence: effectiveAuthSeq,
+            requiresPresentationEvidence: requiresPresentationEvidence,
+            expectedSurfaceBinding: expectedSurfaceBinding,
+            activePresentation: activePresentation
+        )
+    }
+
+    private func syncPermitAndPublish(forceAuthOverride: Bool = false) {
+        let appliedPermit = permitBox.withCriticalSection { current -> InputPermit in
+            let next = makePermit(reconciling: current, forceAuthOverride: forceAuthOverride)
+            current = next
+            return next
+        }
+        authorizationSequence = appliedPermit.authorizationSequence
+        isInputAuthorized = appliedPermit.isInputAuthorized
+        publishSnapshotOnly()
+    }
+
+    private func syncPermitAndDrain(endActiveGestureIfTrusted: Bool, forceAuthOverride: Bool = false) {
+        let appliedPermit = inputExecutor.revokePermitAndDrain(endActiveGestureIfTrusted: endActiveGestureIfTrusted) { current in
+            let next = makePermit(reconciling: current, forceAuthOverride: forceAuthOverride)
+            current = next
+        }
+        authorizationSequence = appliedPermit.authorizationSequence
+        isInputAuthorized = appliedPermit.isInputAuthorized
+        publishSnapshotOnly()
+    }
+
+    private func publishSnapshotOnly() {
+        let snapshot = buildSnapshot()
+        snapshotLock.withLock { $0 = snapshot }
+        for continuation in continuations.values {
+            continuation.yield(snapshot)
+        }
+    }
+
+    private func buildSnapshot() -> SessionSnapshot {
+        SessionSnapshot(
+            record: record,
+            session: session,
+            isViewOnly: isViewOnly,
+            isPermanentlyViewOnly: isPermanentlyViewOnly,
+            videoState: videoState,
+            controlState: controlState,
+            capabilities: capabilities,
+            latestFrame: latestFrame,
+            bindingProof: bindingProof,
+            bindingRequired: bindingRequired,
+            qualityTier: qualityTier,
+            activeOwner: activeOwner,
+            reconnectStatus: reconnectStatus,
+            isOnline: isOnline,
+            isInputAuthorized: isInputAuthorized,
+            authorizationSequence: authorizationSequence,
+            requiresPresentationEvidence: requiresPresentationEvidence,
+            expectedSurfaceBinding: expectedSurfaceBinding,
+            activePresentation: activePresentation,
+            timingMetrics: timingMetrics
+        )
+    }
+}

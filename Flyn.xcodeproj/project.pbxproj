@@ -1,0 +1,411 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		2158A6E815319143F16215A3 /* WorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38301C3210439068A9C6D525 /* WorkspaceView.swift */; };
+		22C8FB9342796D3F75EC7BAC /* DeviceMetalSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13418D1995F06EC29594380C /* DeviceMetalSurfaceView.swift */; };
+		2B2A174A6BF3E761CB65C470 /* AndroidBridge in Frameworks */ = {isa = PBXBuildFile; productRef = 656DF0A18BAA3F1560562209 /* AndroidBridge */; };
+		2FA697544C15C2F9E9781643 /* AppleBridge in Frameworks */ = {isa = PBXBuildFile; productRef = 2DBC1E3FE1FA6879E7F892DC /* AppleBridge */; };
+		7EA1584D00AA961263352ACF /* WorkspaceViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F329F9B6A1AA015D3695649B /* WorkspaceViewModel.swift */; };
+		9CF5505683A56FE801ED8ACA /* Flyn.icns in Resources */ = {isa = PBXBuildFile; fileRef = 4C4E79AAE6036FBAAE47DA56 /* Flyn.icns */; };
+		A77A9FBD742FE7FD297EA303 /* FlynMark.png in Resources */ = {isa = PBXBuildFile; fileRef = 61F9A28ED6B46522C3AA91BE /* FlynMark.png */; };
+		BA5AB940DFE8E12F1E12D518 /* FlynApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6717F9159DBB6428F2A47173 /* FlynApp.swift */; };
+		C5168AE62736BB93F05B2959 /* Media in Frameworks */ = {isa = PBXBuildFile; productRef = D0F584A192667EF7038D5ECA /* Media */; };
+		CB9F24618C3C16EA8F14FC04 /* AddDeviceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE78F970244154F641E3867E /* AddDeviceSheet.swift */; };
+		FB09E5A1562CD80680DFA7F8 /* DeviceCore in Frameworks */ = {isa = PBXBuildFile; productRef = F715777F3873E5D2D5642974 /* DeviceCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		13418D1995F06EC29594380C /* DeviceMetalSurfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceMetalSurfaceView.swift; sourceTree = "<group>"; };
+		38301C3210439068A9C6D525 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
+		4C4E79AAE6036FBAAE47DA56 /* Flyn.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Flyn.icns; sourceTree = "<group>"; };
+		61F9A28ED6B46522C3AA91BE /* FlynMark.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = FlynMark.png; sourceTree = "<group>"; };
+		6717F9159DBB6428F2A47173 /* FlynApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlynApp.swift; sourceTree = "<group>"; };
+		84814F4D7A071D6FF00FF142 /* FlynKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = FlynKit; path = Packages/FlynKit; sourceTree = SOURCE_ROOT; };
+		B1DA2CB5655207406A18EBBE /* Flyn.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flyn.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BE78F970244154F641E3867E /* AddDeviceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddDeviceSheet.swift; sourceTree = "<group>"; };
+		F329F9B6A1AA015D3695649B /* WorkspaceViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceViewModel.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		58772E8401EBA3136DC4DBEF /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FB09E5A1562CD80680DFA7F8 /* DeviceCore in Frameworks */,
+				C5168AE62736BB93F05B2959 /* Media in Frameworks */,
+				2B2A174A6BF3E761CB65C470 /* AndroidBridge in Frameworks */,
+				2FA697544C15C2F9E9781643 /* AppleBridge in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1DD9E404550F2A2251E3E4CB = {
+			isa = PBXGroup;
+			children = (
+				8932067270EC652D54FE194D /* App */,
+				76EDBF28FCAB504C41BEEEDA /* Packages */,
+				3D220266DBB7D2D25EF9AAF9 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		3D220266DBB7D2D25EF9AAF9 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B1DA2CB5655207406A18EBBE /* Flyn.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		564E23265613CF5870E5977B /* Flyn */ = {
+			isa = PBXGroup;
+			children = (
+				BE78F970244154F641E3867E /* AddDeviceSheet.swift */,
+				13418D1995F06EC29594380C /* DeviceMetalSurfaceView.swift */,
+				6717F9159DBB6428F2A47173 /* FlynApp.swift */,
+				38301C3210439068A9C6D525 /* WorkspaceView.swift */,
+				F329F9B6A1AA015D3695649B /* WorkspaceViewModel.swift */,
+				74DE896AEC1C9BBA26F89293 /* Resources */,
+			);
+			path = Flyn;
+			sourceTree = "<group>";
+		};
+		74DE896AEC1C9BBA26F89293 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				4C4E79AAE6036FBAAE47DA56 /* Flyn.icns */,
+				61F9A28ED6B46522C3AA91BE /* FlynMark.png */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		76EDBF28FCAB504C41BEEEDA /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				84814F4D7A071D6FF00FF142 /* FlynKit */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		8932067270EC652D54FE194D /* App */ = {
+			isa = PBXGroup;
+			children = (
+				564E23265613CF5870E5977B /* Flyn */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A7B49EA0FE6BBAAA5D40FB98 /* Flyn */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 42AD6C3186EB084D06114F57 /* Build configuration list for PBXNativeTarget "Flyn" */;
+			buildPhases = (
+				090304C31F70FAD43A65F105 /* Sources */,
+				1CC215E7DD1DB78A79B5E160 /* Resources */,
+				58772E8401EBA3136DC4DBEF /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Flyn;
+			packageProductDependencies = (
+				F715777F3873E5D2D5642974 /* DeviceCore */,
+				D0F584A192667EF7038D5ECA /* Media */,
+				656DF0A18BAA3F1560562209 /* AndroidBridge */,
+				2DBC1E3FE1FA6879E7F892DC /* AppleBridge */,
+			);
+			productName = Flyn;
+			productReference = B1DA2CB5655207406A18EBBE /* Flyn.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		6A1002B4D9C83987C4591E9B /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A7B49EA0FE6BBAAA5D40FB98 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 2C87450FD8BA66E8C8316183 /* Build configuration list for PBXProject "Flyn" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 1DD9E404550F2A2251E3E4CB;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				0D56D45F5F6AA34F2172E19F /* XCLocalSwiftPackageReference "Packages/FlynKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 3D220266DBB7D2D25EF9AAF9 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A7B49EA0FE6BBAAA5D40FB98 /* Flyn */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		1CC215E7DD1DB78A79B5E160 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9CF5505683A56FE801ED8ACA /* Flyn.icns in Resources */,
+				A77A9FBD742FE7FD297EA303 /* FlynMark.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		090304C31F70FAD43A65F105 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CB9F24618C3C16EA8F14FC04 /* AddDeviceSheet.swift in Sources */,
+				22C8FB9342796D3F75EC7BAC /* DeviceMetalSurfaceView.swift in Sources */,
+				BA5AB940DFE8E12F1E12D518 /* FlynApp.swift in Sources */,
+				2158A6E815319143F16215A3 /* WorkspaceView.swift in Sources */,
+				7EA1584D00AA961263352ACF /* WorkspaceViewModel.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		3627E989FF024A7A505A3E92 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		7D719B27E2707DC77F29C4E6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Flyn/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.flyn.desktop;
+				PRODUCT_NAME = Flyn;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		84C5F05F13284443530A13C8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		C5FE34F236A8696FC54D4840 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Flyn/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.flyn.desktop;
+				PRODUCT_NAME = Flyn;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2C87450FD8BA66E8C8316183 /* Build configuration list for PBXProject "Flyn" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3627E989FF024A7A505A3E92 /* Debug */,
+				84C5F05F13284443530A13C8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		42AD6C3186EB084D06114F57 /* Build configuration list for PBXNativeTarget "Flyn" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7D719B27E2707DC77F29C4E6 /* Debug */,
+				C5FE34F236A8696FC54D4840 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		0D56D45F5F6AA34F2172E19F /* XCLocalSwiftPackageReference "Packages/FlynKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/FlynKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		2DBC1E3FE1FA6879E7F892DC /* AppleBridge */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AppleBridge;
+		};
+		656DF0A18BAA3F1560562209 /* AndroidBridge */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AndroidBridge;
+		};
+		D0F584A192667EF7038D5ECA /* Media */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Media;
+		};
+		F715777F3873E5D2D5642974 /* DeviceCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DeviceCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 6A1002B4D9C83987C4591E9B /* Project object */;
+}
