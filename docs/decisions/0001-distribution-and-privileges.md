@@ -23,7 +23,7 @@
 | [进程内用户态隧道](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/pymobiledevice3/remote/userspace_tunnel.py)（`--userspace`） | 本机 `usbmuxd` 返回空设备列表，收到 `DeviceNotFoundError`。尚未进入建隧道阶段，无法据此判断权限。保留为独立验证项。 |
 | [自行创建系统隧道](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/pymobiledevice3/cli/lockdown.py#L341-L355)（`lockdown start-tunnel`） | 此命令有 `sudo_required` 检查。本机同样先在设备发现阶段失败，未实测到权限拒绝，也未以 root 运行。 |
 
-`devicectl` 在禁用自动挂载的查询中报告 DDI 可用且兼容。原生隧道发现 85 项服务。另一次约 32 秒的会话中，每隔约 5 秒读取一次设备信息并连接 Indigo HID 服务，7 次均成功。全程未发送输入，未验证触控、AirPlay 共存或多机并发。
+`devicectl` 在禁用自动挂载的查询中报告 DDI 可用且兼容。原生隧道发现 85 项服务。另一次约 32 秒的会话中，每隔约 5 秒读取一次设备信息并连接 Indigo HID 服务，7 次均成功。这次权限探测未发送输入。后续[独立 P0 实验](../validation/2026-12-14-iphone-p0.md)已在同一开发机上验证免提权触控。AirPlay 共存和多机并发仍待验证。
 
 复查服务列表时，先从已授权的 USB 设备中选定唯一目标，将其 UDID 放入本地变量 `udid`。下列命令仅输出服务是否列出，不验证连接或触控效果。
 
