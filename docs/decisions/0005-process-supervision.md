@@ -14,8 +14,7 @@
 | adb server 与 adb 客户端调用 | 共享 1 个 server，客户端按需启动 | Android 主线 |
 | scrcpy-server | 每台 Android 1 个（运行在手机上，经 adb shell 启动） | Android 主线 |
 | AirPlay 接收端（UxPlay，含 GStreamer） | 每个接收端 1 个 | iPhone 路线 A |
-| iPhone 桥接（Python） | 每台 iPhone 1 个 | iPhone 控制 |
-| 开发者隧道守护进程 | 可能 1 个，可能需要 root | 见 [0001](0001-distribution-and-privileges.md) |
+| iPhone 桥接（Python） | 每台 iPhone 1 个，按登录用户权限运行 | iPhone 控制，持有[系统隧道会话](0001-distribution-and-privileges.md) |
 
 macOS 没有 Linux 的 `PR_SET_PDEATHSIG`，父进程退出时子进程不会自动结束。Flyn 崩溃或被强制退出后，会留下孤儿进程、端口占用和 adb 转发规则。「只回收本会话创建的资源」这一要求在崩溃后也无法执行，因为相关记录只保存在内存里。
 
@@ -41,7 +40,7 @@ macOS 没有 Linux 的 `PR_SET_PDEATHSIG`，父进程退出时子进程不会自
 
 - 架构说明的模块表新增 `ProcessSupervisor`，并在架构图中标出外部进程和信任边界。
 - 「窗口不直接启动外部进程」的约束扩展为「只有 ProcessSupervisor 能启动外部进程」。
-- 如果引入特权辅助程序，它的启动和回收由 launchd 负责，但 Flyn 创建的隧道仍要登记到账本中。
+- 桥接进程退出前关闭服务连接并释放本会话的隧道请求。崩溃恢复只清理属于 Flyn 的残留子进程，不终止系统的 `remoted` 或 `remotepairingd`，不按接口名删除 `utun`。
 
 ## 验证与重新评审条件
 

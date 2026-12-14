@@ -30,7 +30,9 @@
 
 [AirPlay](https://support.apple.com/zh-cn/102661) 负责画面。原型中的独立接收端名称是多机交互设想。首轮实验用 UxPlay 的 RTP 输出接入公共视频管线。若无法可靠核对同机或稳定共存，提前评估同一 CoreDevice 会话中的开发者视频流。实际接收实现、并发能力、网络权限与分发许可均待验证。
 
-触控单独评估 CoreDevice HID。首轮建议使用 USB 信任配对，在手机开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并重启确认后，检查[开发者隧道、磁盘映像与服务](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L594-L604)，再开启投屏。[上游测试记录](https://github.com/doronz88/pymobiledevice3/pull/2241)涉及单机独立触控。AirPlay 同时运行、跨版本支持、多机并发与中文输入仍待验证。
+触控单独评估 CoreDevice HID。首轮建议使用 USB 信任配对，在手机开启[开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)并重启确认后，检查[开发者隧道、磁盘映像与服务](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/docs/guides/cli-recipes.md#L594-L604)，再开启投屏。
+
+[单机探测记录与权限假设](decisions/0001-distribution-and-privileges.md)显示，开发机上的非 root 进程可通过 macOS 系统隧道读取一台 iPhone 15 的设备信息并连接 Indigo HID。探测未发送输入。[独立触控记录](https://github.com/doronz88/pymobiledevice3/pull/2241)来自上游。Flyn 的实际触控、AirPlay 共存、跨版本支持、多机并发与中文输入仍待验证。
 
 ## 会话与输入安全
 
