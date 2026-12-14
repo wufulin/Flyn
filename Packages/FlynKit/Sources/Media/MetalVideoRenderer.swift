@@ -60,6 +60,12 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
     private let textureCache: CVMetalTextureCache
     private let clock: any MonotonicClock
 
+    private struct UniqueFrameKey: Equatable {
+        var sessionGeneration: UInt64
+        var binding: SurfaceBindingKey
+        var frameID: UInt64
+    }
+
     private struct RendererState {
         var frameSlot: LatestFrameSlot
         var bindingKey: SurfaceBindingKey?
@@ -67,6 +73,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         var zoomScale: Double = 1.0
         var panOffset: CGPoint = .zero
         var lastPresentedFrameID: UInt64 = 0
+        var lastSubmittedUniqueKey: UniqueFrameKey?
         var renderedDrawCount: UInt64 = 0
     }
 
@@ -148,6 +155,66 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
             state.bindingKey = bindingKey
             state.onPresented = onPresented
             state.lastPresentedFrameID = 0
+            state.lastSubmittedUniqueKey = nil
+        }
+    }
+
+    /// 将 `MTLDrawable.presentedTime`（Mach 单调时钟秒值，与 `CACurrentMediaTime()` / `DispatchTime.now().uptimeNanoseconds` 同源）
+    /// 换算为纳秒。若 `presentedTime <= 0` 或不可用，严格返回 `nil`，绝不用回调到达时间伪造上屏时间。
+    public static func convertDrawablePresentedTimeToNanoseconds(_ presentedTime: CFTimeInterval) -> UInt64? {
+        guard presentedTime.isFinite, presentedTime > 0 else {
+            return nil
+        }
+        let scaled = (presentedTime * 1_000_000_000.0).rounded()
+        guard scaled.isFinite, scaled > 0, scaled < Double(UInt64.max) else {
+            return nil
+        }
+        return UInt64(scaled)
+    }
+
+    /// 构造三时间戳分离的 `PresentationReceipt`：
+    /// - `producedAtNanoseconds`: 帧生产时间
+    /// - `submittedAtNanoseconds`: `commandBuffer.present(drawable)` 提交前时间
+    /// - `presentedAtNanoseconds`: 严格源自 `MTLDrawable.presentedTime`；不可用时为 `nil`
+    /// - `callbackObservedAtNanoseconds`: 仅作诊断字段记录回调到达时间，不冒充显示时间
+    public static func makePresentationReceipt(
+        binding: SurfaceBindingKey,
+        snapshot: FrameSnapshot,
+        submittedAtNanoseconds: UInt64,
+        drawablePresentedTime: CFTimeInterval,
+        callbackObservedAtNanoseconds: UInt64
+    ) -> PresentationReceipt {
+        PresentationReceipt(
+            binding: binding,
+            session: snapshot.session,
+            frameID: snapshot.frameID,
+            geometryID: snapshot.geometryID,
+            producedAtNanoseconds: snapshot.producedAtNanoseconds,
+            submittedAtNanoseconds: max(submittedAtNanoseconds, snapshot.producedAtNanoseconds),
+            presentedAtNanoseconds: convertDrawablePresentedTimeToNanoseconds(drawablePresentedTime),
+            callbackObservedAtNanoseconds: callbackObservedAtNanoseconds
+        )
+    }
+
+    /// 判断本次绘制的 `(session.generation, binding, frameID)` 是否应提交新的呈现回执（唯一帧去重 + 冻结期零上报）。
+    public func claimUniqueSubmissionIfNeeded(
+        snapshot: FrameSnapshot,
+        bindingKey: SurfaceBindingKey,
+        isFrozenForDisconnect: Bool
+    ) -> Bool {
+        guard !isFrozenForDisconnect else { return false }
+        let uniqueKey = UniqueFrameKey(
+            sessionGeneration: snapshot.session.generation,
+            binding: bindingKey,
+            frameID: snapshot.frameID
+        )
+        return stateLock.withLock { state in
+            guard state.bindingKey == bindingKey else { return false }
+            if state.lastSubmittedUniqueKey == uniqueKey {
+                return false
+            }
+            state.lastSubmittedUniqueKey = uniqueKey
+            return true
         }
     }
 
@@ -246,20 +313,34 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
 
         encoder.endEncoding()
 
-        // 仅在真正上屏的 MTLDrawable 呈现回调中写入 presentedAt 并回传 PresentationReceipt。
-        if let drawnSnapshot, let bindingKey = current.bindingKey {
+        // 仅在非冻结态且为唯一新帧 `(session.generation, binding, frameID)` 时提交并监听真实上屏回调：
+        // - `submittedAt` 在 `commandBuffer.present(drawable)` 前写入；
+        // - `presentedAt` 严格取自 `presentedDrawable.presentedTime`（不可用时保持 `nil`，绝不用回调到达时间冒充）；
+        // - 30fps 重绘同一 15fps 帧不重复上报回执，模拟掉线冻结期不上报旧代次回执。
+        if let drawnSnapshot,
+           let bindingKey = current.bindingKey,
+           claimUniqueSubmissionIfNeeded(
+               snapshot: drawnSnapshot,
+               bindingKey: bindingKey,
+               isFrozenForDisconnect: current.slot.isFrozenForDisconnect
+           ) {
             let slot = current.slot
             let clock = self.clock
             let callback = current.onPresented
-            drawable.addPresentedHandler { _ in
-                let presentedAt = max(clock.nowNanoseconds(), drawnSnapshot.receivedAtNanoseconds)
-                let receipt = PresentationReceipt(
+            let submittedAt = max(clock.nowNanoseconds(), drawnSnapshot.producedAtNanoseconds)
+            slot.recordSubmitted(
+                frameID: drawnSnapshot.frameID,
+                producedAtNanoseconds: drawnSnapshot.producedAtNanoseconds,
+                submittedAtNanoseconds: submittedAt
+            )
+            drawable.addPresentedHandler { presentedDrawable in
+                let callbackObservedAt = clock.nowNanoseconds()
+                let receipt = Self.makePresentationReceipt(
                     binding: bindingKey,
-                    session: drawnSnapshot.session,
-                    frameID: drawnSnapshot.frameID,
-                    geometryID: drawnSnapshot.geometryID,
-                    generatedAtNanoseconds: drawnSnapshot.receivedAtNanoseconds,
-                    presentedAtNanoseconds: presentedAt
+                    snapshot: drawnSnapshot,
+                    submittedAtNanoseconds: submittedAt,
+                    drawablePresentedTime: presentedDrawable.presentedTime,
+                    callbackObservedAtNanoseconds: callbackObservedAt
                 )
                 slot.recordPresented(receipt)
                 callback?(receipt)

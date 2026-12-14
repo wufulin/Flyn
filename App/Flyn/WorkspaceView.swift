@@ -125,6 +125,17 @@ struct DeviceTileView: View {
         return Color.white.opacity(isWindowBrowsed ? 0.44 : 0.22)
     }
 
+    private var accessibilityStatusSummary: String {
+        if entry.isPermanentlyViewOnly || entry.snapshot.isViewOnly {
+            return "仅投屏只读 · 水印 \(entry.watermarkID) · 禁止控制"
+        }
+        if entry.isSimulatedDisconnected {
+            return "已掉线冻结 · 水印 \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation)"
+        }
+        let targetState = isGlobalInputTarget ? "当前唯一输入目标" : "未选中"
+        return "\(targetState) · 水印 \(entry.watermarkID) · 代次 #\(entry.snapshot.session.generation) · 计数 \(entry.receivedTapCount)"
+    }
+
     var body: some View {
         VStack(spacing: WorkspaceLayoutMetrics.captionSpacing) {
             DeviceMetalSurfaceView(
@@ -132,8 +143,8 @@ struct DeviceTileView: View {
                 deviceID: entry.id,
                 frameSlot: entry.frameSlot,
                 zoomScale: zoomScale,
-                onSurfaceBound: { binding in
-                    viewModel.handleSurfaceBound(binding, windowID: windowID)
+                onBindSurface: { binding, activateRenderer in
+                    viewModel.handleSurfaceBind(binding, windowID: windowID, onRendererRebind: activateRenderer)
                 },
                 onFramePresented: { [viewModel] receipt in
                     viewModel.handleFramePresented(receipt)
@@ -174,7 +185,7 @@ struct DeviceTileView: View {
                     }
                 },
                 onPointerMoved: { point, viewport in
-                    viewModel.updatePrecisionHover(on: entry.id, viewPoint: point, viewport: viewport)
+                    viewModel.updatePrecisionHover(in: windowID, on: entry.id, viewPoint: point, viewport: viewport)
                 }
             )
             .aspectRatio(aspectRatio, contentMode: .fit)
@@ -232,7 +243,7 @@ struct DeviceTileView: View {
                     }
                 }
                 Button("内存截图") {
-                    viewModel.captureScreenshot(of: entry.id)
+                    viewModel.captureScreenshot(of: entry.id, in: windowID)
                 }
                 // 仅投屏设备（C）严禁提供任何“切换为可控模式”入口。
             }
@@ -278,6 +289,10 @@ struct DeviceTileView: View {
             }
             .frame(height: WorkspaceLayoutMetrics.captionSlotHeight)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(entry.snapshot.record.effectiveName)
+        .accessibilityValue(accessibilityStatusSummary)
+        .accessibilityIdentifier("flyn.tile.\(entry.watermarkID)")
         .onChange(of: isHovered || revealLabels, initial: true) { _, shouldShow in
             hideCaptionTask?.cancel()
             if shouldShow {
@@ -371,6 +386,8 @@ struct ConsolePanelView: View {
                 }
                 .buttonStyle(.plain)
                 .help("展开控制台 (C)")
+                .accessibilityLabel("展开控制台")
+                .accessibilityIdentifier("flyn.console.expand")
             }
             .shadow(color: Color.black.opacity(0.24), radius: 14, y: 6)
         } else {
@@ -400,6 +417,8 @@ struct ConsolePanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("收起控制台 (C)")
+                    .accessibilityLabel("收起控制台")
+                    .accessibilityIdentifier("flyn.console.collapse")
 
                     Spacer()
 
@@ -412,9 +431,11 @@ struct ConsolePanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("打开或恢复副窗口（演示 C）")
+                    .accessibilityLabel("打开或恢复副窗口")
+                    .accessibilityIdentifier("flyn.console.openSecondary")
 
                     Button {
-                        viewModel.requestBlockedRealDeviceInfo()
+                        viewModel.requestBlockedRealDeviceInfo(in: .main)
                     } label: {
                         Image(systemName: "shield.lefthalf.filled")
                             .font(.system(size: 14, weight: .medium))
@@ -422,6 +443,8 @@ struct ConsolePanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("查看离线隔离边界状态")
+                    .accessibilityLabel("查看离线隔离边界状态")
+                    .accessibilityIdentifier("flyn.console.offlineBoundary")
                 }
                 .padding(.top, 2)
 
@@ -579,32 +602,33 @@ struct ConsolePanelView: View {
                 // 底部快捷工具栏（无真机驱动或 C 解锁按钮）。
                 HStack(spacing: 4) {
                     let selected = viewModel.selectedDevice
-                    toolbarButton(systemName: "rotate.right", tip: "旋转当前目标 90°") {
+                    toolbarButton(systemName: "rotate.right", tip: "旋转当前目标 90°", identifier: "flyn.toolbar.rotate") {
                         if let id = selected?.id { viewModel.rotateDevice(id) }
                     }
                     .disabled(selected == nil)
 
-                    toolbarButton(systemName: "camera.viewfinder", tip: "内存截图") {
-                        if let id = selected?.id { viewModel.captureScreenshot(of: id) }
+                    toolbarButton(systemName: "camera.viewfinder", tip: "内存截图", identifier: "flyn.toolbar.screenshot") {
+                        if let id = selected?.id { viewModel.captureScreenshot(of: id, in: .main) }
                     }
                     .disabled(selected?.snapshot.canCaptureScreenshot != true)
 
                     toolbarButton(
                         systemName: viewModel.isPrecisionActive ? "scope" : "viewfinder",
-                        tip: "视频像素坐标 (Option / M)"
+                        tip: "视频像素坐标 (Option / M)",
+                        identifier: "flyn.toolbar.precision"
                     ) {
-                        _ = viewModel.handleShortcut(.togglePrecision, focus: .canvas)
+                        _ = viewModel.handleShortcut(.togglePrecision, focus: .canvas, in: .main)
                     }
 
-                    toolbarButton(systemName: "minus.magnifyingglass", tip: "缩小 (-)") {
+                    toolbarButton(systemName: "minus.magnifyingglass", tip: "缩小 (-)", identifier: "flyn.toolbar.zoomOut") {
                         viewModel.adjustZoom(delta: -0.25, in: .main)
                     }
 
-                    toolbarButton(systemName: "plus.magnifyingglass", tip: "放大 (=)") {
+                    toolbarButton(systemName: "plus.magnifyingglass", tip: "放大 (=)", identifier: "flyn.toolbar.zoomIn") {
                         viewModel.adjustZoom(delta: 0.25, in: .main)
                     }
 
-                    toolbarButton(systemName: "arrow.uturn.backward", tip: "还原视图 (Esc)") {
+                    toolbarButton(systemName: "arrow.uturn.backward", tip: "还原视图 (Esc)", identifier: "flyn.toolbar.escape") {
                         viewModel.escapeRestore(in: .main)
                     }
                 }
@@ -620,7 +644,7 @@ struct ConsolePanelView: View {
         }
     }
 
-    private func toolbarButton(systemName: String, tip: String, action: @escaping () -> Void) -> some View {
+    private func toolbarButton(systemName: String, tip: String, identifier: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 13.5, weight: .medium))
@@ -629,10 +653,13 @@ struct ConsolePanelView: View {
         }
         .buttonStyle(.plain)
         .help(tip)
+        .accessibilityLabel(tip)
+        .accessibilityIdentifier(identifier)
     }
 }
 
-/// 主/副工作区视图：两个窗口拥有各自独立的布局、单机放大与缩放状态，全局只允许一个输入目标。
+/// 主/副工作区视图：接入 `WorkspaceLayoutMetrics` 生产布局几何模型，
+/// 两个窗口拥有各自独立的布局、单机放大、缩放状态与归属弹层，全局只允许一个输入目标。
 struct WorkspaceView: View {
     @Bindable var viewModel: WorkspaceViewModel
     let windowID: WorkspaceWindowID
@@ -647,21 +674,81 @@ struct WorkspaceView: View {
         viewModel.devices(in: windowID)
     }
 
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.11, green: 0.19, blue: 0.34),
-                    Color(red: 0.07, green: 0.13, blue: 0.23)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+    private var activeWindowPrecisionOverlay: ActivePrecisionOverlay? {
+        guard viewModel.isPrecisionActive else { return nil }
+        if let overlay = viewModel.activePrecisionOverlay, overlay.windowID == windowID {
+            return overlay
+        }
+        return nil
+    }
 
-            VStack(spacing: 10) {
-                if !showsConsole {
-                    // 副窗口独立顶部栏：标示仅投屏与独立缩放/放大入口。
+    private var shouldShowPrecisionHUD: Bool {
+        guard viewModel.isPrecisionActive else { return false }
+        return activeWindowPrecisionOverlay != nil || viewModel.activeWindowID == windowID
+    }
+
+    private var ownedScreenshotBinding: Binding<CapturedScreenshotItem?> {
+        Binding(
+            get: {
+                guard let item = viewModel.capturedScreenshot, item.ownerWindow == windowID else { return nil }
+                return item
+            },
+            set: { newValue in
+                if newValue == nil {
+                    viewModel.dismissScreenshot()
+                }
+            }
+        )
+    }
+
+    private var ownedOfflineBoundaryBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.offlineBoundaryOwnerWindow == windowID },
+            set: { presented in
+                if !presented {
+                    viewModel.dismissOfflineBoundaryInfo()
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let layoutDevices: [(id: UUID, displayAspectRatio: Double)] = {
+                if let soloID = windowState.soloDeviceID,
+                   let solo = visibleDevices.first(where: { $0.id == soloID }) {
+                    let size = solo.snapshot.latestFrame?.displayContentPixelSize ?? solo.nativeSize
+                    return [(solo.id, size.aspectRatio)]
+                }
+                return visibleDevices.map { entry in
+                    let size = entry.snapshot.latestFrame?.displayContentPixelSize ?? entry.nativeSize
+                    return (entry.id, size.aspectRatio)
+                }
+            }()
+            let layout = WorkspaceLayoutMetrics.computeLayout(
+                windowSize: proxy.size,
+                showsConsole: showsConsole,
+                isConsoleCollapsed: viewModel.isConsoleCollapsed,
+                devices: layoutDevices,
+                captionsVisible: viewModel.isShiftPressed || viewModel.hoveredDeviceID != nil,
+                showsSecondaryHeader: !showsConsole,
+                isSoloMode: windowState.isSoloMode,
+                showsPrecisionOverlay: shouldShowPrecisionHUD
+            )
+
+            ZStack(alignment: .topLeading) {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.11, green: 0.19, blue: 0.34),
+                        Color(red: 0.07, green: 0.13, blue: 0.23)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+
+                if let headerRect = layout.secondaryHeaderRect {
+                    // 副窗口独立顶部栏（由 WorkspaceLayoutMetrics 预留独立矩形，绝不压挡设备画面）。
                     HStack(spacing: 10) {
                         Label("副窗口 · 仅投屏只读", systemImage: "lock.fill")
                             .font(.system(size: 12, weight: .semibold))
@@ -682,78 +769,87 @@ struct WorkspaceView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .accessibilityLabel(windowState.isSoloMode ? "还原副窗口视图" : "放大副窗口设备")
 
                         Button("100%") {
                             viewModel.resetZoom(in: windowID)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .accessibilityLabel("重置副窗口缩放至 100%")
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 14)
+                    .frame(width: headerRect.width, height: headerRect.height)
+                    .offset(x: headerRect.minX, y: headerRect.minY)
                 }
 
-                HStack(spacing: WorkspaceLayoutMetrics.stageConsoleGap) {
-                    stageView
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                stageView(layout: layout)
+                    .frame(width: layout.stageRect.width, height: layout.stageRect.height)
+                    .offset(x: layout.stageRect.minX, y: layout.stageRect.minY)
 
-                    if showsConsole && !viewModel.isConsoleCollapsed {
+                if let consoleRect = layout.consoleRect {
+                    ConsolePanelView(
+                        viewModel: viewModel,
+                        onOpenSecondaryWindow: onOpenSecondaryWindow
+                    )
+                    .frame(width: consoleRect.width, height: consoleRect.height, alignment: .top)
+                    .offset(x: consoleRect.minX, y: consoleRect.minY)
+                }
+
+                if let pillRect = layout.collapsedConsolePillRect {
+                    HStack {
+                        Spacer(minLength: 0)
                         ConsolePanelView(
                             viewModel: viewModel,
                             onOpenSecondaryWindow: onOpenSecondaryWindow
                         )
                     }
+                    .frame(width: pillRect.width, height: max(pillRect.height, 42))
+                    .offset(x: pillRect.minX, y: pillRect.minY)
                 }
-                .padding(.horizontal, WorkspaceLayoutMetrics.stagePaddingHorizontal)
-                .padding(.vertical, WorkspaceLayoutMetrics.stagePaddingVertical)
-            }
 
-            if showsConsole && viewModel.isConsoleCollapsed {
-                VStack {
-                    HStack {
+                if let soloRect = layout.soloRestorePillRect, showsConsole {
+                    Button {
+                        viewModel.escapeRestore(in: windowID)
+                    } label: {
+                        Label("还原视图 (Esc)", systemImage: "chevron.left")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("还原单机视图")
+                    .accessibilityIdentifier("flyn.solo.restore")
+                    .frame(width: soloRect.width, height: soloRect.height, alignment: .leading)
+                    .offset(x: soloRect.minX, y: soloRect.minY)
+                }
+
+                // Muse ④：Option 就地坐标浮层（在当前活动窗口显示设备名、水印与视频像素坐标，收起控制台与副窗 C 悬停均可用）。
+                if let precisionRect = layout.precisionOverlayRect, shouldShowPrecisionHUD {
+                    inPlacePrecisionHUD
+                        .frame(width: precisionRect.width, height: precisionRect.height, alignment: .leading)
+                        .offset(x: precisionRect.minX, y: precisionRect.minY)
+                        .allowsHitTesting(false)
+                }
+
+                if let banner = viewModel.statusBanner, showsConsole {
+                    VStack {
                         Spacer()
-                        ConsolePanelView(
-                            viewModel: viewModel,
-                            onOpenSecondaryWindow: onOpenSecondaryWindow
-                        )
-                    }
-                    Spacer()
-                }
-                .padding(14)
-            }
-
-            if windowState.isSoloMode && showsConsole {
-                VStack {
-                    HStack {
-                        Button {
-                            viewModel.escapeRestore(in: windowID)
-                        } label: {
-                            Label("还原视图 (Esc)", systemImage: "chevron.left")
-                                .font(.system(size: 12, weight: .medium))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial, in: Capsule())
+                        HStack {
+                            Spacer()
+                            Text(banner)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.76), in: Capsule())
+                            Spacer()
                         }
-                        .buttonStyle(.plain)
-                        Spacer()
-                    }
-                    Spacer()
-                }
-                .padding(16)
-            }
-
-            if let banner = viewModel.statusBanner, showsConsole {
-                VStack {
-                    Spacer()
-                    Text(banner)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.76), in: Capsule())
                         .padding(.bottom, 18)
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .allowsHitTesting(false)
                 }
-                .allowsHitTesting(false)
             }
         }
         .background(
@@ -774,7 +870,9 @@ struct WorkspaceView: View {
                 viewModel.handleSecondaryWindowOpened()
             }
         }
-        .sheet(item: $viewModel.capturedScreenshot) { item in
+        .sheet(item: ownedScreenshotBinding, onDismiss: {
+            viewModel.dismissScreenshot()
+        }) { item in
             VStack(spacing: 14) {
                 Text("\(item.deviceName) · 内存截图（帧 #\(item.snapshot.frameID)）")
                     .font(.headline)
@@ -787,22 +885,61 @@ struct WorkspaceView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Button("关闭") {
-                    viewModel.capturedScreenshot = nil
+                    viewModel.dismissScreenshot()
                 }
                 .keyboardShortcut(.cancelAction)
             }
             .padding(20)
             .frame(minWidth: 340)
         }
-        .sheet(isPresented: $viewModel.isShowingOfflineBoundaryInfo) {
+        .sheet(isPresented: ownedOfflineBoundaryBinding, onDismiss: {
+            viewModel.dismissOfflineBoundaryInfo()
+        }) {
             AddDeviceSheet(viewModel: viewModel)
         }
     }
 
     @ViewBuilder
-    private var stageView: some View {
+    private var inPlacePrecisionHUD: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "scope")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color(red: 0.36, green: 0.82, blue: 1.0))
+            if let overlay = activeWindowPrecisionOverlay {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(overlay.deviceName) · \(overlay.watermarkID)\(overlay.isViewOnly ? " · 仅投屏" : "")")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text("视频像素 X \(overlay.inspection.mapped.videoPixel.x)  Y \(overlay.inspection.mapped.videoPixel.y)")
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Color(red: 0.65, green: 0.90, blue: 1.0))
+                }
+            } else {
+                Text("Option 坐标 · 移动指针至当前窗口设备画面")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(red: 0.05, green: 0.11, blue: 0.20).opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.8)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("视频像素坐标浮层")
+        .accessibilityIdentifier("flyn.precision.hud.\(windowID.rawValue)")
+    }
+
+    @ViewBuilder
+    private func stageView(layout: WindowLayoutGeometry) -> some View {
         if let soloID = windowState.soloDeviceID,
            let soloDevice = visibleDevices.first(where: { $0.id == soloID }) {
+            let tileFrame = layout.tiles.first(where: { $0.deviceID == soloDevice.id })
             DeviceTileView(
                 windowID: windowID,
                 entry: soloDevice,
@@ -814,7 +951,10 @@ struct WorkspaceView: View {
                 isSolo: true,
                 viewModel: viewModel
             )
-            .padding(8)
+            .frame(
+                width: tileFrame?.tileRect.width,
+                height: tileFrame?.tileRect.height
+            )
         } else if visibleDevices.isEmpty {
             VStack(spacing: 10) {
                 Text("当前工作区暂无设备")
@@ -829,8 +969,10 @@ struct WorkspaceView: View {
         } else {
             switch windowState.layoutMode {
             case .tile:
-                HStack(spacing: WorkspaceLayoutMetrics.tileSpacing) {
+                let gap = visibleDevices.count >= 3 ? min(WorkspaceLayoutMetrics.tileSpacing, 14) : WorkspaceLayoutMetrics.tileSpacing
+                HStack(spacing: gap) {
                     ForEach(visibleDevices) { entry in
+                        let tileFrame = layout.tiles.first(where: { $0.deviceID == entry.id })
                         DeviceTileView(
                             windowID: windowID,
                             entry: entry,
@@ -841,6 +983,10 @@ struct WorkspaceView: View {
                             zoomScale: windowState.zoomScale,
                             isSolo: false,
                             viewModel: viewModel
+                        )
+                        .frame(
+                            width: tileFrame?.tileRect.width,
+                            height: tileFrame?.tileRect.height
                         )
                     }
                 }

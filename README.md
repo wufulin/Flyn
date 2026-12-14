@@ -22,11 +22,13 @@
 
 原生工程位于 [App/Flyn](App/Flyn/) 与本地 Swift Package [Packages/FlynKit](Packages/FlynKit/)，工程配置由 [project.yml](project.yml) 生成 [Flyn.xcodeproj](Flyn.xcodeproj)。当前基线为 Apple Silicon (`arm64`)、macOS 15.0（开发暂定）、Swift 6.0 严格并发模式，默认无 Team ID、不写入未定 entitlement、0 个内嵌第三方二进制。
 
-在仓库根目录运行以下离线验证与无签名构建命令（不连接真机、不打开桌面窗口、不触碰真实会话账本）：
+在仓库根目录运行以下离线验证与无签名构建命令（不连接真机、不打开桌面窗口、不触碰真实会话账本；仅证明纯逻辑/无头回归，不替代真实桌面实窗验收或真机联调，分栏边界见[原生离线演示说明](docs/native-offline-demo.md#4-验证范围严格区分)）：
 
 ```sh
-# 运行 FlynKit 全部 Swift 6 离线单元测试（含双窗口交互、临界区串行撤权、呈现回执与映射精度回归）
-swift test --package-path Packages/FlynKit
+# 运行 FlynKit 全部 Swift 6 离线单元测试（显式禁用 env 门控真机烟雾入口）
+env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  swift test --package-path Packages/FlynKit
 
 # 无签名编译 macOS 原生 App
 xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \

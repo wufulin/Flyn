@@ -18,7 +18,10 @@ struct AddDeviceSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("关闭") { dismiss() }
+                Button("关闭") {
+                    viewModel.dismissOfflineBoundaryInfo()
+                    dismiss()
+                }
                     .keyboardShortcut(.cancelAction)
             }
 

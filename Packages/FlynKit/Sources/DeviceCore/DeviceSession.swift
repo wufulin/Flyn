@@ -228,20 +228,98 @@ public actor DeviceSession {
 
     // MARK: - FLYN-005：画布绑定、真实呈现回执与单调输入授权
 
+    /// 同步原子绑定或重绑画布（P0-3）：在 `MetalVideoRenderer.rebind` 切换渲染器之前同步调用，
+    /// 立即在 `permitBox` 临界区锁内写入新 `expectedSurfaceBinding`、清空旧 `activePresentation`、
+    /// 撤销旧授权并清空旧手势/队列，消除重绑异步空窗。
+    public nonisolated func bindSurfaceSynchronously(_ binding: SurfaceBindingKey) {
+        guard binding.deviceID == deviceID else { return }
+        let updatedPermit = inputExecutor.revokePermitAndDrain(endActiveGestureIfTrusted: true) { permit in
+            let nextSeq = permit.authorizationSequence &+ 1
+            permit = InputPermit(
+                session: permit.session,
+                platform: permit.platform,
+                isViewOnly: permit.isViewOnly,
+                videoReady: permit.videoReady,
+                controlState: permit.controlState,
+                geometryID: permit.geometryID,
+                sourceSize: permit.sourceSize,
+                orientation: permit.orientation,
+                activeCrop: permit.activeCrop,
+                capabilities: permit.capabilities,
+                bindingRequired: permit.bindingRequired,
+                bindingProof: permit.bindingProof,
+                activeOwner: permit.activeOwner,
+                requiresExplicitAuthorization: permit.requiresExplicitAuthorization,
+                isInputAuthorized: false,
+                authorizationSequence: nextSeq,
+                requiresPresentationEvidence: permit.requiresPresentationEvidence,
+                expectedSurfaceBinding: binding,
+                activePresentation: nil
+            )
+        }
+        mirrorPermitToSnapshotLock(updatedPermit)
+    }
+
+    /// 同步原子清空呈现凭据并撤销授权（用于单机切目标、缩放/映射变化、窗口迁移前立即可见失效）。
+    public nonisolated func clearPresentationCredentialSynchronously(
+        clearExpectedBinding: Bool = false,
+        cancelGesture: Bool = true
+    ) {
+        let updatedPermit = inputExecutor.revokePermitAndDrain(endActiveGestureIfTrusted: cancelGesture) { permit in
+            let nextSeq = permit.authorizationSequence &+ 1
+            permit = InputPermit(
+                session: permit.session,
+                platform: permit.platform,
+                isViewOnly: permit.isViewOnly,
+                videoReady: permit.videoReady,
+                controlState: permit.controlState,
+                geometryID: permit.geometryID,
+                sourceSize: permit.sourceSize,
+                orientation: permit.orientation,
+                activeCrop: permit.activeCrop,
+                capabilities: permit.capabilities,
+                bindingRequired: permit.bindingRequired,
+                bindingProof: permit.bindingProof,
+                activeOwner: permit.activeOwner,
+                requiresExplicitAuthorization: permit.requiresExplicitAuthorization,
+                isInputAuthorized: false,
+                authorizationSequence: nextSeq,
+                requiresPresentationEvidence: permit.requiresPresentationEvidence,
+                expectedSurfaceBinding: clearExpectedBinding ? nil : permit.expectedSurfaceBinding,
+                activePresentation: nil
+            )
+        }
+        mirrorPermitToSnapshotLock(updatedPermit)
+    }
+
     /// 绑定或重绑画布。重绑必须清空旧呈现凭据并取消旧手势，等待本窗本画布本次绑定实际呈现新帧。
     public func bindSurface(_ binding: SurfaceBindingKey) {
         guard binding.deviceID == deviceID else { return }
-        if expectedSurfaceBinding == binding {
+        reconcileStateFromPermitBox()
+        if expectedSurfaceBinding == binding && activePresentation == nil {
+            publishSnapshotOnly()
             return
         }
         expectedSurfaceBinding = binding
         activePresentation = nil
+        if requiresExplicitAuthorization {
+            authorizationSequence &+= 1
+            isInputAuthorized = false
+        }
         syncPermitAndDrain(endActiveGestureIfTrusted: true)
     }
 
     /// 清空当前呈现凭据（例如映射/视口或窗口迁移变化，重新等待真实呈现）。
-    public func clearPresentationCredential(cancelGesture: Bool = true) {
+    public func clearPresentationCredential(clearExpectedBinding: Bool = false, cancelGesture: Bool = true) {
+        reconcileStateFromPermitBox()
         activePresentation = nil
+        if clearExpectedBinding {
+            expectedSurfaceBinding = nil
+        }
+        if requiresExplicitAuthorization {
+            authorizationSequence &+= 1
+            isInputAuthorized = false
+        }
         if cancelGesture {
             syncPermitAndDrain(endActiveGestureIfTrusted: true)
         } else {
@@ -249,10 +327,14 @@ public actor DeviceSession {
         }
     }
 
-    /// 记录来自真实绘制/上屏路径的呈现回执。
-    /// 严格限定本窗、本画布、本次绑定、当前会话代次、当前几何版本，拒绝倒退、异窗、旧代次和迟到回执。
+    /// 记录来自真实绘制/上屏路径的呈现回执（P1-1）。
+    /// - 严格要求 `presentedAtNanoseconds` 非 nil 且有效（严格源自 `MTLDrawable.presentedTime > 0`），绝不接受伪造或缺失上屏时间的回执；
+    /// - 按 `(session.generation, binding, frameID)` 唯一帧去重：重复重绘不虚增 `presentedFrameCount` 且不刷屏快照；
+    /// - 拒绝异窗、旧绑定、旧代次、倒退帧号与倒退时间回执。
     @discardableResult
     public func recordPresentation(_ receipt: PresentationReceipt) -> Bool {
+        reconcileStateFromPermitBox()
+
         guard let expectedBinding = expectedSurfaceBinding,
               receipt.binding == expectedBinding,
               receipt.binding.deviceID == deviceID,
@@ -260,27 +342,48 @@ public actor DeviceSession {
               videoState.isReady,
               let frame = latestFrame,
               frame.geometryID != 0,
-              receipt.geometryID == frame.geometryID,
-              receipt.presentedAtNanoseconds > 0,
-              receipt.presentedAtNanoseconds >= receipt.generatedAtNanoseconds else {
+              receipt.geometryID == frame.geometryID else {
             timingMetrics.rejectedPresentationReceiptCount &+= 1
             publishSnapshotOnly()
             return false
         }
 
-        // 拒绝倒退或迟到回执（frameID 不得小于同绑定同会话已接受的呈现帧号）。
-        if let existing = activePresentation,
-           existing.binding == receipt.binding,
-           existing.session == receipt.session,
-           receipt.frameID < existing.frameID {
+        // 真实显示呈现时间缺失（例如 drawable.presentedTime <= 0）：严禁用回调时间冒充，门禁拒绝。
+        guard let presentedAt = receipt.presentedAtNanoseconds,
+              presentedAt > 0,
+              presentedAt >= receipt.producedAtNanoseconds else {
+            timingMetrics.missingDisplayTimestampReceiptCount &+= 1
             timingMetrics.rejectedPresentationReceiptCount &+= 1
             publishSnapshotOnly()
             return false
+        }
+
+        if let submittedAt = receipt.submittedAtNanoseconds {
+            guard submittedAt >= receipt.producedAtNanoseconds, presentedAt >= submittedAt else {
+                timingMetrics.rejectedPresentationReceiptCount &+= 1
+                publishSnapshotOnly()
+                return false
+            }
+        }
+
+        // 唯一帧去重与倒退帧拒绝。
+        if let existing = activePresentation,
+           existing.binding == receipt.binding,
+           existing.session == receipt.session {
+            if receipt.frameID == existing.frameID {
+                timingMetrics.duplicatePresentationReceiptCount &+= 1
+                return false
+            }
+            if receipt.frameID < existing.frameID {
+                timingMetrics.rejectedPresentationReceiptCount &+= 1
+                publishSnapshotOnly()
+                return false
+            }
         }
 
         // 拒绝回执时间倒退。
         if let lastPresented = timingMetrics.lastPresentedAtNanoseconds,
-           receipt.presentedAtNanoseconds < lastPresented {
+           presentedAt < lastPresented {
             timingMetrics.rejectedPresentationReceiptCount &+= 1
             publishSnapshotOnly()
             return false
@@ -288,37 +391,90 @@ public actor DeviceSession {
 
         activePresentation = receipt
         if frame.frameID == receipt.frameID {
-            latestFrame = frame.withPresentedAt(receipt.presentedAtNanoseconds)
+            latestFrame = frame.withPresentationTimestamps(
+                submittedAtNanoseconds: receipt.submittedAtNanoseconds,
+                presentedAtNanoseconds: presentedAt
+            )
+        }
+        if let submittedAt = receipt.submittedAtNanoseconds {
+            timingMetrics.submittedFrameCount &+= 1
+            timingMetrics.lastSubmittedAtNanoseconds = submittedAt
+            timingMetrics.lastSubmitLatencyNanoseconds = receipt.submitLatencyNanoseconds
         }
         timingMetrics.presentedFrameCount &+= 1
-        timingMetrics.lastPresentedAtNanoseconds = receipt.presentedAtNanoseconds
+        timingMetrics.lastPresentedAtNanoseconds = presentedAt
         timingMetrics.lastPresentLatencyNanoseconds = receipt.presentationLatencyNanoseconds
         syncPermitAndPublish()
         return true
     }
 
-    /// 授予新的单调递增输入授权序号（切目标选中时调用）。若设备为仅投屏或未满足前提，返回 nil。
+    /// 原子授予新的单调递增输入授权序号（P1-2）。
+    /// 全部前提核验与序号递增都在 `permitBox` 临界区锁内原子完成，
+    /// 绝不复用刚被并发撤权的序号，也绝不复活已撤权或过期许可。
     @discardableResult
-    public func grantInputAuthorization(owner: InputOwner = .localUser) -> UInt64? {
-        reconcileAuthFromPermitBox()
+    public func grantInputAuthorization(
+        owner: InputOwner = .localUser,
+        expectedPermitSequence: UInt64? = nil
+    ) -> UInt64? {
+        reconcileStateFromPermitBox()
         guard !isViewOnly && !isPermanentlyViewOnly && videoState.isReady && controlState.isReady else {
             return nil
         }
-        if requiresPresentationEvidence {
-            guard let expectedBinding = expectedSurfaceBinding,
-                  let presentation = activePresentation,
-                  presentation.binding == expectedBinding,
-                  presentation.session == session,
-                  presentation.geometryID == geometryID,
-                  geometryID != 0 else {
+
+        let actorAuthSeq = authorizationSequence
+        let grantedPermit: InputPermit? = permitBox.withCriticalSection { current -> InputPermit? in
+            if let expectedPermitSequence, current.authorizationSequence != expectedPermitSequence {
+                // 在请求授权的并发窗口内发生过撤权或重绑，拒绝复活授权。
                 return nil
             }
+            guard !current.isViewOnly && current.videoReady && current.controlState.isReady else {
+                return nil
+            }
+            if current.requiresPresentationEvidence {
+                guard let expectedBinding = current.expectedSurfaceBinding,
+                      let presentation = current.activePresentation,
+                      presentation.binding == expectedBinding,
+                      presentation.session == current.session,
+                      presentation.geometryID == current.geometryID,
+                      presentation.hasValidDisplayPresentationTimestamp,
+                      current.geometryID != 0 else {
+                    return nil
+                }
+            }
+            let nextSeq = max(actorAuthSeq, current.authorizationSequence) &+ 1
+            let next = InputPermit(
+                session: current.session,
+                platform: current.platform,
+                isViewOnly: current.isViewOnly,
+                videoReady: current.videoReady,
+                controlState: current.controlState,
+                geometryID: current.geometryID,
+                sourceSize: current.sourceSize,
+                orientation: current.orientation,
+                activeCrop: current.activeCrop,
+                capabilities: current.capabilities,
+                bindingRequired: current.bindingRequired,
+                bindingProof: current.bindingProof,
+                activeOwner: owner,
+                requiresExplicitAuthorization: current.requiresExplicitAuthorization,
+                isInputAuthorized: true,
+                authorizationSequence: nextSeq,
+                requiresPresentationEvidence: current.requiresPresentationEvidence,
+                expectedSurfaceBinding: current.expectedSurfaceBinding,
+                activePresentation: current.activePresentation
+            )
+            current = next
+            return next
         }
+
+        guard let grantedPermit else { return nil }
         activeOwner = owner
-        authorizationSequence &+= 1
+        authorizationSequence = grantedPermit.authorizationSequence
         isInputAuthorized = true
-        syncPermitAndPublish(forceAuthOverride: true)
-        return authorizationSequence
+        expectedSurfaceBinding = grantedPermit.expectedSurfaceBinding
+        activePresentation = grantedPermit.activePresentation
+        publishSnapshotOnly()
+        return grantedPermit.authorizationSequence
     }
 
     /// 撤销当前设备的输入授权，递增单调授权序号（旧序号永不复用）并原子清空队列/结束手势。
@@ -760,24 +916,69 @@ public actor DeviceSession {
         }
     }
 
-    /// 与 `permitBox` 中可能由同步撤权推进的授权水位线对齐，绝不复活已被同步撤权的授权。
+    /// 与 `permitBox` 中可能由同步撤权或同步重绑推进的状态对齐，绝不复活已被同步撤权的授权或旧呈现凭据。
     private func reconcileAuthFromPermitBox() {
+        reconcileStateFromPermitBox()
+    }
+
+    private func reconcileStateFromPermitBox() {
         let live = permitBox.read()
         if live.authorizationSequence > authorizationSequence {
             authorizationSequence = live.authorizationSequence
             isInputAuthorized = live.isInputAuthorized
+            if live.expectedSurfaceBinding != expectedSurfaceBinding {
+                expectedSurfaceBinding = live.expectedSurfaceBinding
+            }
+            if live.activePresentation == nil && activePresentation != nil {
+                activePresentation = nil
+            }
+        }
+    }
+
+    private nonisolated func mirrorPermitToSnapshotLock(_ permit: InputPermit) {
+        snapshotLock.withLock { snap in
+            snap = SessionSnapshot(
+                record: snap.record,
+                session: permit.session,
+                isViewOnly: permit.isViewOnly,
+                isPermanentlyViewOnly: snap.isPermanentlyViewOnly,
+                videoState: snap.videoState,
+                controlState: permit.controlState,
+                capabilities: permit.capabilities,
+                latestFrame: snap.latestFrame,
+                bindingProof: permit.bindingProof,
+                bindingRequired: permit.bindingRequired,
+                qualityTier: snap.qualityTier,
+                activeOwner: permit.activeOwner,
+                reconnectStatus: snap.reconnectStatus,
+                isOnline: snap.isOnline,
+                isInputAuthorized: permit.isInputAuthorized,
+                authorizationSequence: permit.authorizationSequence,
+                requiresPresentationEvidence: permit.requiresPresentationEvidence,
+                expectedSurfaceBinding: permit.expectedSurfaceBinding,
+                activePresentation: permit.activePresentation,
+                timingMetrics: snap.timingMetrics
+            )
         }
     }
 
     private func makePermit(reconciling existing: InputPermit, forceAuthOverride: Bool) -> InputPermit {
         let effectiveAuthSeq: UInt64
         let effectiveAuthorized: Bool
-        if !forceAuthOverride && existing.authorizationSequence > authorizationSequence {
+        let effectiveExpectedBinding: SurfaceBindingKey?
+        let effectiveActivePresentation: PresentationReceipt?
+
+        if existing.authorizationSequence > authorizationSequence {
+            // 严禁任何异步 actor 更新覆盖更新的同步撤权或同步重绑！
             effectiveAuthSeq = existing.authorizationSequence
-            effectiveAuthorized = existing.isInputAuthorized
+            effectiveAuthorized = forceAuthOverride ? (isInputAuthorized && existing.isInputAuthorized) : existing.isInputAuthorized
+            effectiveExpectedBinding = existing.expectedSurfaceBinding
+            effectiveActivePresentation = existing.activePresentation == nil ? nil : activePresentation
         } else {
-            effectiveAuthSeq = max(authorizationSequence, existing.authorizationSequence)
+            effectiveAuthSeq = authorizationSequence
             effectiveAuthorized = isInputAuthorized
+            effectiveExpectedBinding = expectedSurfaceBinding
+            effectiveActivePresentation = activePresentation
         }
 
         return InputPermit(
@@ -798,8 +999,8 @@ public actor DeviceSession {
             isInputAuthorized: effectiveAuthorized,
             authorizationSequence: effectiveAuthSeq,
             requiresPresentationEvidence: requiresPresentationEvidence,
-            expectedSurfaceBinding: expectedSurfaceBinding,
-            activePresentation: activePresentation
+            expectedSurfaceBinding: effectiveExpectedBinding,
+            activePresentation: effectiveActivePresentation
         )
     }
 
