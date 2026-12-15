@@ -16,5 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Verify standalone build and documentation
-        run: node scripts/check-prototype.cjs
+      - name: Verify standalone prototype build
+        run: make check-prototype
+      - name: Verify local document links
+        run: make check-docs

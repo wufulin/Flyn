@@ -18,6 +18,22 @@
 
 ## 开发
 
+### 统一检查入口（对齐 CI）
+
+在仓库根目录通过 [Makefile](Makefile) 运行统一离线检查，与 [prototype.yml](.github/workflows/prototype.yml) 及 [native.yml](.github/workflows/native.yml) 共用同一组命令（不连接真机、不唤起桌面窗口、不触碰真实会话账本）：
+
+```sh
+# 一次运行全部离线检查（原型校验 + 本地文档链接 + FlynKit 离线单测 + 原生无签名构建）
+make check
+
+# 按需运行分项
+make check-prototype          # 校验离线原型单文件一致性（支持 FLYN_HEADLESS_SHELL）
+make check-docs               # 校验根目录与 docs/ 下全部本地 Markdown 链接
+make test-flynkit             # 运行 FlynKit 全部 Swift 6 离线单测（支持 FILTER=<测试名>）
+make build-native             # 无签名构建 macOS 原生 App（Debug / arm64）
+make check-native             # 运行原生 CI 全部步骤（test-flynkit + build-native）
+```
+
 ### 原生 macOS 客户端（离线独立多窗口三路演示）
 
 原生工程位于 [App/Flyn](App/Flyn/) 与本地 Swift Package [Packages/FlynKit](Packages/FlynKit/)，工程配置由 [project.yml](project.yml) 生成 [Flyn.xcodeproj](Flyn.xcodeproj)。当前基线为 Apple Silicon (`arm64`)、macOS 15.0（开发暂定）、Swift 6.0 严格并发模式，默认无 Team ID、不写入未定 entitlement、0 个内嵌第三方二进制。

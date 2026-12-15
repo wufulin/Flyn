@@ -1,0 +1,46 @@
+SHELL := /bin/sh
+.DEFAULT_GOAL := help
+
+NODE ?= node
+SWIFT ?= swift
+XCODEBUILD ?= xcodebuild
+FILTER ?=
+
+.PHONY: help check check-prototype check-docs test-flynkit build-native check-native
+
+help:
+	@printf '%s\n' \
+		'Flyn 统一本地与 CI 检查入口（全程离线，不连接真机、不唤起桌面窗口）' \
+		'' \
+		'用法:' \
+		'  make check             运行全部离线检查（原型校验 + 文档链接 + FlynKit 单测 + 原生无签名构建，对齐 CI）' \
+		'  make check-prototype   校验离线原型单文件构建一致性（支持传入 FLYN_HEADLESS_SHELL 运行离屏 QA）' \
+		'  make check-docs        校验根目录与 docs/ 下全部本地 Markdown 相对链接' \
+		'  make test-flynkit      运行 FlynKit 全部 Swift 6 离线单元测试（支持 FILTER=<测试名> 过滤）' \
+		'  make build-native      无签名构建 macOS 原生 App（Debug / arm64）' \
+		'  make check-native      运行原生 CI 全部步骤（test-flynkit + build-native）'
+
+check: check-prototype check-docs test-flynkit build-native
+
+check-prototype:
+	$(NODE) scripts/check-prototype.cjs --prototype-only
+
+check-docs:
+	$(NODE) scripts/check-docs.cjs
+
+test-flynkit:
+	env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+		FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+		$(SWIFT) test --package-path Packages/FlynKit $(if $(FILTER),--filter "$(FILTER)",)
+
+build-native:
+	$(XCODEBUILD) \
+		-project Flyn.xcodeproj \
+		-scheme Flyn \
+		-configuration Debug \
+		-destination 'platform=macOS,arch=arm64' \
+		CODE_SIGNING_ALLOWED=NO \
+		CODE_SIGNING_REQUIRED=NO \
+		build
+
+check-native: test-flynkit build-native
