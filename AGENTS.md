@@ -5,7 +5,7 @@
 - 先读 [README](README.md)、[架构说明](docs/architecture.md)和[术语表](docs/glossary.md)。区分原型行为、原生方案与已验证的真机能力。
 - 文档和面向用户的默认文案使用中文，术语统一按[术语表](docs/glossary.md)执行。代码标识符、命令与平台 API 保留原名。
 - **文档与代码或最新实测对不上时**，以代码、协议定义和最新脱敏实测为准，先指出差异并与人确认，不要默默照着旧文档改代码。
-- 按任务范围修改。原生工程尚未创建。开始原生任务后再选定 Xcode 版本、最低 macOS、签名和依赖，并把可复现的构建与测试命令写回 README。
+- 按任务范围修改。原生工程骨架与离线演示已建立（`App/Flyn/`、`Packages/FlynKit/`、`project.yml`、`Flyn.xcodeproj`），当前开发基线、无签名构建与离线测试命令见 [README](README.md)；正式发行的 Xcode 版本、最低 macOS、签名、权限与第三方依赖变更仍在「需要先问人」边界内，改动构建或检查入口时同步回写 README。
 
 ## 每件事写在哪
 
@@ -13,8 +13,8 @@
 
 | 内容 | 唯一来源 | 另外要同步 |
 | --- | --- | --- |
-| 项目定位、原型入口、运行与检查命令 | [README.md](README.md) | 无 |
-| 长期架构边界、模块职责、会话与输入安全不变量 | [docs/architecture.md](docs/architecture.md) | 原生工程建立后为关键不变量配对应测试 |
+| 项目定位、原型与原生入口、运行与检查命令 | [README.md](README.md) | 无 |
+| 长期架构边界、模块职责、会话与输入安全不变量 | [docs/architecture.md](docs/architecture.md) | 为关键不变量维护对应的离线回归测试 |
 | 影响骨架、交付形态或安全边界的决定 | [docs/decisions/](docs/decisions/README.md) | 决策转为「已接受」后再写入架构说明和默认配置 |
 | 阶段目标、排期、实验计划、验收口径与历次实测索引 | [docs/macos-development-plan.md](docs/macos-development-plan.md) | 无 |
 | 正在推进的跨 PR 阶段任务、验收命令与中途记录 | [docs/exec-plans/active/](docs/exec-plans/README.md) | 阶段完成后移入 `completed/`；涉及架构或硬边界变化时回写架构说明或 ADR |

@@ -8,7 +8,7 @@
 
 [交付范围](#1-交付范围) · [客户端设计](#2-客户端设计) · [平台接入](#3-平台接入) · [交互与精度](#4-交互与精度) · [真机验证](#5-真机验证) · [12 周排期](#6-开发排期) · [验收与发布](#7-验收与发布)
 
-> **当前起点**　仓库已有 [Flyn 离线原型](prototype/Flyn.html)、[交互规格](prototype/使用说明.md)和[架构草案](architecture.md)。尚无 Xcode 工程或原生驱动。独立工具已在一台 iPhone 15 上验证免提权建连、P0 触控、P4 视频取流和有线、无线同会话触控回显，详见[真机验证进度](#5-真机验证)。本方案中的周次、性能阈值和并发规模均为计划值。上游能力与证据只适用于所引版本。
+> **当前起点**　仓库已有 [Flyn 离线原型](prototype/Flyn.html)、[交互规格](prototype/使用说明.md)、[架构草案](architecture.md)，以及由 [project.yml](../project.yml) 生成的原生工程 [Flyn.xcodeproj](../Flyn.xcodeproj)（含 [App/Flyn](../App/Flyn/) 与 Swift 6 本地包 [Packages/FlynKit](../Packages/FlynKit/)，默认以离线独立多窗口三路演示模式运行，详见[原生离线演示说明](native-offline-demo.md)）。桌面实窗验收以及 Android、iPhone 真机客户端集成尚未完成。独立工具已在一台 iPhone 15 上验证免提权建连、P0 触控、P4 视频取流、有线/无线同会话触控回显、息屏锁屏专项（S1–S7）与相机/麦克风冲突，详见[真机验证进度](#5-真机验证)。本方案中的周次、性能阈值和并发规模均为计划值。上游能力与证据只适用于所引版本。
 
 ![Flyn 原型中四台手机无框平铺，右侧显示紧凑控制台](prototype/Previews/01-Tile.png)
 
@@ -65,7 +65,7 @@ flowchart TB
 
 图中三条视频来源按设备择一。每路视频使用自己的解析器、解码上下文和最新帧，跨设备只共享实现、GPU 资源和预算管理。iPhone 画面可先进入未绑定的只读会话。
 
-| 建议目录 | 核心职责 | 第一个可独立验证的结果 |
+| 原生目录 | 核心职责 | 第一个可独立验证的结果 |
 | --- | --- | --- |
 | `App/Flyn/` | 主线程上的窗口、菜单、设置、快捷键及状态展示 | 两个回放画面可跨屏移动，控制台收起后仍可恢复 |
 | `Packages/FlynKit/Sources/DeviceCore/` | 设备登记、生命周期、能力、输入路由和事件时间线 | 乱序回调、重复连接、切换目标与超时测试 |
@@ -74,7 +74,7 @@ flowchart TB
 | `…/AppleBridge/` | 接收端生命周期、开发者连接、身份核对和输入能力探测 | 模拟交换两条视频源时，触控发送数为零 |
 | `Packages/FlynKit/Tests/` | 固定回放数据、假时钟、布局、协议与路由回归 | 持续集成可离线验证，无需接入个人设备 |
 
-上述目录均为拟建。平台适配器依赖 DeviceCore 定义的协议。设备状态以事件驱动，视频帧不经过 SwiftUI 的全局状态刷新。开发期的 iPhone 桥接程序可用 Python 调用固定版本的 pymobiledevice3，每台设备维持一个长连接进程。Swift 用匿名管道交换带版本号、请求 ID 和会话代次的消息，设置调用截止时间。进程退出只使对应设备失效。不要为每次点按重新启动命令行程序。
+上述目录及初始骨架已在仓库落地（当前默认运行于离线演示与离线单元测试模式；桌面实窗交互与真机驱动联调仍待后续阶段验证）。平台适配器依赖 DeviceCore 定义的协议。设备状态以事件驱动，视频帧不经过 SwiftUI 的全局状态刷新。开发期的 iPhone 桥接程序可用 Python 调用固定版本的 pymobiledevice3，每台设备维持一个长连接进程。Swift 用匿名管道交换带版本号、请求 ID 和会话代次的消息，设置调用截止时间。进程退出只使对应设备失效。不要为每次点按重新启动命令行程序。
 
 ### 身份、会话与输入契约
 
@@ -292,7 +292,7 @@ iPhone   → 将变换后的归一化坐标 (u′, v′) 发送给 Indigo
 
 ### 构建、隐私与回退
 
-1. 保留原型现有的 `node scripts/check-prototype.cjs`。原生工程创建后增加 macOS 构建与 Swift 单元测试，覆盖协议回放、会话状态、过期输入、几何变换和资源回收。持续集成不连接私人手机。真机验收按候选提交单独留证。
+1. 保留原型现有的 `node scripts/check-prototype.cjs`，并已接入原生离线检查（`.github/workflows/native.yml` 执行无签名 macOS 构建与 `Packages/FlynKit` Swift 6 离线单元测试，覆盖协议回放、会话状态、过期输入、几何变换和资源回收；本地命令见 [README](../README.md)）。持续集成不连接私人手机。真机验收按候选提交单独留证。
 2. 默认本地处理。配对材料优先交给系统或对应工具保管，私有凭据进钥匙串。日志不写真实设备标识、调试密钥、配对码、输入内容和屏幕像素。录像仅采集获准的测试页，单独受控保存，公开仓库只放脱敏结论。
 3. 依赖清单记录版本、原始来源、哈希、许可与分发方式。[Porthole](https://github.com/wangzan101/Porthole/blob/ebdeaa272b8c7593c33120c7597b8ab5c8751038/LICENSE)和 [scrcpy](https://github.com/Genymobile/scrcpy/blob/v5.0.1/LICENSE)标注 Apache-2.0，[pymobiledevice3](https://github.com/doronz88/pymobiledevice3/blob/v11.69.0/LICENSE)和 [UxPlay](https://github.com/FDH2/UxPlay/blob/v1.73.7/README.md#L49)涉及 GPLv3。开发验证先使用单独安装的工具。嵌入、修改、调用与再分发需分别核对，进程隔离不能自动解决许可问题。ADB、GStreamer 插件和品牌素材另查。
 4. W2 验证本地网络发现、辅助进程权限、沙盒适配及签名路线。W11 在未安装 Xcode 的干净 Mac 上以非管理员账户复核签名构建的配对、隧道和退出清理。外部分发前按 [Apple 公证说明](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)完成适用的签名与公证验证。未通过时仅提供获准环境中的源码构建，不承诺 App Store 或公开安装包。

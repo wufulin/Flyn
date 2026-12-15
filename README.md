@@ -72,7 +72,7 @@ node scripts/check-prototype.cjs
 FLYN_HEADLESS_SHELL=/absolute/path/to/chrome-headless-shell node scripts/check-prototype.cjs
 ```
 
-[Source](docs/prototype/Source/) 是原型的修改入口。[QA](docs/prototype/QA/) 保存检查脚本和原型阶段的历史记录。原生端建议先做可回放的单设备会话，逐步接入 Android 与 iPhone，具体边界见[开发约定](AGENTS.md)。
+[Source](docs/prototype/Source/) 是原型的修改入口。[QA](docs/prototype/QA/) 保存检查脚本和原型阶段的历史记录。原生端当前已完成离线三路回放骨架（见上文构建与测试命令及[原生离线演示说明](docs/native-offline-demo.md)），后续按[开发方案](docs/macos-development-plan.md)推进桌面实窗验收以及 Android、iPhone 真机接入，具体边界见[开发约定](AGENTS.md)。
 
 ## 分发
 
