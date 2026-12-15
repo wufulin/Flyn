@@ -1,9 +1,11 @@
+import AppKit
 import CoreMedia
 import CoreVideo
 import DeviceCore
 import Foundation
 import Media
 import Metal
+import MetalKit
 import Testing
 import VideoToolbox
 import os
@@ -479,6 +481,9 @@ struct MediaPipelineTests {
             let binding2 = SurfaceBindingKey(windowID: "window.main", surfaceID: binding.surfaceID, bindingGeneration: 2, deviceID: deviceID)
             renderer.rebind(frameSlot: slot, bindingKey: binding2, onPresented: nil)
             #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: snapshot, bindingKey: binding2, isFrozenForDisconnect: false) == true)
+            // 若该次提交未获有效显示时间戳（presentedTime <= 0），释放占位后允许后续可见帧重试获取真实上屏时间。
+            renderer.releaseUnpresentedSubmissionClaim(snapshot: snapshot, bindingKey: binding2)
+            #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: snapshot, bindingKey: binding2, isFrozenForDisconnect: false) == true)
         }
     }
 
@@ -566,5 +571,184 @@ struct MediaPipelineTests {
         )
         #expect(SyntheticFrameGenerator.makeBGRAPixelBuffer(state: stateB) != nil)
         #expect(SyntheticFrameGenerator.makeBGRAPixelBuffer(state: stateC) != nil)
+    }
+
+    @Test(
+        "桌面实窗 Metal 上屏时序验收（需显式设置 FLYN_LIVE_DESKTOP_METAL_VALIDATION=1，不抢占焦点、不注入键鼠）",
+        .enabled(if: ProcessInfo.processInfo.environment["FLYN_LIVE_DESKTOP_METAL_VALIDATION"] == "1")
+    )
+    @MainActor
+    func desktopRealWindowMetalPresentationTiming() throws {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        if !app.isRunning {
+            app.finishLaunching()
+        }
+
+        let mtlDevice = try #require(MTLCreateSystemDefaultDevice(), "系统无可用 Metal 设备")
+        let deviceID = UUID()
+        let sessionKey = SessionKey(deviceID: deviceID, generation: 1)
+        let slot = LatestFrameSlot(deviceID: deviceID)
+        let clock = SystemMonotonicClock()
+        let surfaceID = UUID()
+        let binding = SurfaceBindingKey(
+            windowID: "desktop.validation",
+            surfaceID: surfaceID,
+            bindingGeneration: 1,
+            deviceID: deviceID
+        )
+
+        let receiptsLock = OSAllocatedUnfairLock<[PresentationReceipt]>(initialState: [])
+        let renderer = try MetalVideoRenderer(
+            device: mtlDevice,
+            frameSlot: slot,
+            bindingKey: binding,
+            clock: clock
+        ) { receipt in
+            receiptsLock.withLock { $0.append(receipt) }
+        }
+
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 100, y: 100, width: 1200, height: 800)
+        let winSize = NSSize(width: 248, height: 540)
+        let winOrigin = NSPoint(
+            x: screenFrame.maxX - winSize.width - 40,
+            y: screenFrame.minY + 40
+        )
+        let window = NSWindow(
+            contentRect: NSRect(origin: winOrigin, size: winSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .transient]
+        window.ignoresMouseEvents = true
+        window.isReleasedWhenClosed = false
+
+        let mtkView = MTKView(frame: NSRect(origin: .zero, size: winSize), device: mtlDevice)
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.preferredFramesPerSecond = 60
+        mtkView.enableSetNeedsDisplay = false
+        mtkView.delegate = renderer
+        mtkView.isPaused = false
+        window.contentView = mtkView
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        CATransaction.flush()
+
+        func drainAppEvents(milliseconds: Double) {
+            let until = Date(timeIntervalSinceNow: milliseconds / 1000.0)
+            while let event = app.nextEvent(matching: .any, until: until, inMode: .default, dequeue: true) {
+                app.sendEvent(event)
+                if Date() >= until { break }
+            }
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
+        }
+
+        defer {
+            mtkView.isPaused = true
+            mtkView.delegate = nil
+            window.orderOut(nil)
+            window.close()
+            drainAppEvents(milliseconds: 50)
+        }
+
+        // 等待窗口首次 CoreAnimation 合成上屏就绪，避免首帧被 WindowServer 判为预提交态。
+        for _ in 0..<3 {
+            mtkView.draw()
+            drainAppEvents(milliseconds: 20)
+        }
+
+        // 通过真实 VideoToolbox H.264 硬件解码产出 NV12 帧并送入真实桌面 Metal 窗口上屏。
+        let decoder = VideoToolboxDecoder(
+            deviceID: deviceID,
+            initialSession: sessionKey,
+            frameSlot: slot,
+            clock: clock
+        )
+        let encodedFrames = try LocalH264FixtureEncoder.encodeAnnexBFrames(
+            size: PixelSize(width: 496, height: 1080),
+            frameCount: 15
+        )
+        #expect(encodedFrames.count == 15)
+
+        for (index, unit) in encodedFrames.enumerated() {
+            decoder.decodeSynchronously(unit, for: sessionKey)
+            let deadline = Date(timeIntervalSinceNow: 0.30)
+            while Date() < deadline {
+                mtkView.draw()
+                drainAppEvents(milliseconds: 16)
+                let validCount = receiptsLock.withLock { list in
+                    list.filter { $0.presentedAtNanoseconds != nil }.count
+                }
+                if validCount > index {
+                    break
+                }
+            }
+        }
+
+        // 额外以 60fps 重绘同一最新帧 200ms，检验不会虚增 presentedFrameCount（唯一帧去重）。
+        let settleDeadline = Date(timeIntervalSinceNow: 0.20)
+        while Date() < settleDeadline {
+            mtkView.draw()
+            drainAppEvents(milliseconds: 16)
+        }
+
+        let drawCountBeforeFreeze = renderer.renderedDrawCount
+        let presentedBeforeFreeze = slot.timingMetrics.presentedFrameCount
+
+        // 冻结态（模拟掉线）：允许继续重绘末帧，但必须 0 上报新呈现回执。
+        slot.setFrozenForDisconnect(true)
+        let freezeDeadline = Date(timeIntervalSinceNow: 0.15)
+        while Date() < freezeDeadline {
+            mtkView.draw()
+            drainAppEvents(milliseconds: 16)
+        }
+        let presentedAfterFreeze = slot.timingMetrics.presentedFrameCount
+        let receipts = receiptsLock.withLock { $0 }
+        let metrics = slot.timingMetrics
+
+        let validReceipts = receipts.filter { $0.presentedAtNanoseconds != nil }
+        let submitLatenciesMs = validReceipts.compactMap { $0.submitLatencyNanoseconds }.map { Double($0) / 1_000_000.0 }.sorted()
+        let presentLatenciesMs = validReceipts.compactMap { $0.presentationLatencyNanoseconds }.map { Double($0) / 1_000_000.0 }.sorted()
+        let gpuToDisplayMs = validReceipts.compactMap { r -> Double? in
+            guard let sub = r.submittedAtNanoseconds, let pres = r.presentedAtNanoseconds, pres >= sub else { return nil }
+            return Double(pres - sub) / 1_000_000.0
+        }.sorted()
+
+        func pct(_ values: [Double], _ p: Double) -> Double {
+            guard !values.isEmpty else { return -1 }
+            let idx = min(values.count - 1, max(0, Int(ceil(Double(values.count) * p)) - 1))
+            return values[idx]
+        }
+
+        print(
+            """
+            [DESKTOP_METAL_VALIDATION] gpu=\(mtlDevice.name) framesEncoded=\(encodedFrames.count) \
+            drawCount=\(drawCountBeforeFreeze) receipts=\(receipts.count) validPresented=\(validReceipts.count) \
+            slotPresented=\(metrics.presentedFrameCount) missingDisplayTs=\(metrics.missingDisplayTimestampReceiptCount) \
+            rejected=\(metrics.rejectedPresentationReceiptCount) duplicate=\(metrics.duplicatePresentationReceiptCount) \
+            submitP50Ms=\(String(format: "%.2f", pct(submitLatenciesMs, 0.50))) submitP95Ms=\(String(format: "%.2f", pct(submitLatenciesMs, 0.95))) \
+            gpuToDisplayP50Ms=\(String(format: "%.2f", pct(gpuToDisplayMs, 0.50))) gpuToDisplayP95Ms=\(String(format: "%.2f", pct(gpuToDisplayMs, 0.95))) \
+            presentP50Ms=\(String(format: "%.2f", pct(presentLatenciesMs, 0.50))) presentP95Ms=\(String(format: "%.2f", pct(presentLatenciesMs, 0.95))) \
+            frozenDelta=\(presentedAfterFreeze - presentedBeforeFreeze)
+            """
+        )
+
+        #expect(drawCountBeforeFreeze >= 1)
+        #expect(validReceipts.count >= 5, "真实桌面窗口应收到多帧有效的 MTLDrawable.presentedTime 回执")
+        #expect(metrics.missingDisplayTimestampReceiptCount == 0)
+        #expect(metrics.rejectedPresentationReceiptCount == 0)
+        #expect(metrics.presentedFrameCount == UInt64(validReceipts.count))
+        #expect(presentedAfterFreeze == presentedBeforeFreeze, "冻结期严禁上报新呈现回执")
+        for r in validReceipts {
+            let presentedAt = try #require(r.presentedAtNanoseconds)
+            let submittedAt = try #require(r.submittedAtNanoseconds)
+            #expect(submittedAt >= r.producedAtNanoseconds)
+            #expect(presentedAt >= submittedAt)
+        }
     }
 }

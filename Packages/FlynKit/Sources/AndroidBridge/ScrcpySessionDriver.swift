@@ -19,6 +19,7 @@ public struct ScrcpySessionConfiguration: Sendable, Equatable {
     public let scrcpyServerPath: String
     public let serverVersion: String
     public let remoteServerPath: String
+    public let usePerSessionRemotePath: Bool
     public let videoCodec: VideoCodecKind
     public let maxSize: Int
     public let maxFPS: Int
@@ -30,6 +31,7 @@ public struct ScrcpySessionConfiguration: Sendable, Equatable {
         scrcpyServerPath: String,
         serverVersion: String = ScrcpyProtocol.supportedServerVersion,
         remoteServerPath: String = "/data/local/tmp/flyn-scrcpy-server.jar",
+        usePerSessionRemotePath: Bool = true,
         videoCodec: VideoCodecKind = .h264,
         maxSize: Int = 1920,
         maxFPS: Int = 60,
@@ -40,11 +42,49 @@ public struct ScrcpySessionConfiguration: Sendable, Equatable {
         self.scrcpyServerPath = scrcpyServerPath
         self.serverVersion = serverVersion
         self.remoteServerPath = remoteServerPath
+        self.usePerSessionRemotePath = usePerSessionRemotePath
         self.videoCodec = videoCodec
         self.maxSize = max(0, maxSize)
         self.maxFPS = max(1, maxFPS)
         self.videoBitRate = max(500_000, videoBitRate)
         self.acceptTimeoutSeconds = max(2.0, acceptTimeoutSeconds)
+    }
+
+    /// 校验远端临时路径（严格限定在 `/data/local/tmp/` 目录内，仅允许安全 POSIX 字符，禁止目录穿越、空段与 shell 元字符）。
+    public static func validateRemoteServerPath(_ path: String) throws {
+        guard path.hasPrefix("/data/local/tmp/"),
+              !path.hasSuffix("/"),
+              !path.contains("//"),
+              path.allSatisfy({ ch in
+                  ch.isASCII && (ch.isLetter || ch.isNumber || ch == "/" || ch == "." || ch == "_" || ch == "-")
+              }) else {
+            throw ScrcpyDriverError.protocolFailure("非法远端 scrcpy-server 路径")
+        }
+        let segments = path.split(separator: "/")
+        guard segments.count >= 4,
+              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            throw ScrcpyDriverError.protocolFailure("非法远端 scrcpy-server 路径")
+        }
+    }
+
+    /// 按会话 `scidHex` 生成互不冲突的远端临时 jar 路径，避免快速连续重连时旧会话 `cleanup=true`
+    /// 的亚秒级异步 unlink 尾延迟竞态删除新会话刚推送的临时 jar。
+    public func resolvedRemoteServerPath(forScidHex scidHex: String) throws -> String {
+        try Self.validateRemoteServerPath(remoteServerPath)
+        guard usePerSessionRemotePath else {
+            return remoteServerPath
+        }
+        guard scidHex.count == 8,
+              scidHex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            throw ScrcpyDriverError.protocolFailure("非法 scidHex: \(scidHex)")
+        }
+        let nsPath = remoteServerPath as NSString
+        let ext = nsPath.pathExtension
+        if ext.isEmpty {
+            return "\(remoteServerPath)-\(scidHex)"
+        }
+        let stem = nsPath.deletingPathExtension
+        return "\(stem)-\(scidHex).\(ext)"
     }
 }
 
@@ -314,6 +354,7 @@ public struct ProcessAdbCommandExecutor: AdbCommandExecuting {
 public struct ScrcpyStartReport: Sendable, Equatable {
     public let session: SessionKey
     public let socketName: String
+    public let remoteServerPath: String
     public let localPort: UInt16
     public let serverDeviceName: String
     public let codec: VideoCodecKind
@@ -325,6 +366,7 @@ public struct ScrcpyStartReport: Sendable, Equatable {
 /// Android scrcpy 停止清理报告。
 public struct ScrcpyStopReport: Sendable, Equatable {
     public let reverseRemoved: Bool
+    public let remoteServerCleaned: Bool
     public let decodedFrames: UInt64
     public let decodeErrors: UInt64
 }
@@ -354,6 +396,8 @@ public actor ScrcpySessionDriver {
 
     private var processEntryID: UUID?
     private var activeSocketName: String?
+    private var activeRemoteServerPath: String?
+    private var didLaunchServerProcess: Bool = false
     private var listener: LoopbackScrcpyListener?
     private var videoFD: Int32 = -1
     private var controlFD: Int32 = -1
@@ -435,6 +479,10 @@ public actor ScrcpySessionDriver {
             throw ScrcpyDriverError.protocolFailure("scrcpy 会话已在运行或已销毁，不支持重复启动")
         }
 
+        let scid = UInt32.random(in: 1...0x7FFF_FFFF)
+        let scidHex = String(format: "%08x", scid)
+        let sessionRemotePath = try configuration.resolvedRemoteServerPath(forScidHex: scidHex)
+
         isStarting = true
         defer { isStarting = false }
 
@@ -447,6 +495,7 @@ public actor ScrcpySessionDriver {
 
         activeRunID = runID
         isStopped = false
+        didLaunchServerProcess = false
         isHeaderDelivered = false
         videoLoopStarted = false
         controlLoopStarted = false
@@ -460,11 +509,14 @@ public actor ScrcpySessionDriver {
         let serial = identity.unsafeRawValue
 
         do {
-            // 1. 推送匹配版本的 scrcpy-server 到目标设备临时目录。
+            // 1. 推送匹配版本的 scrcpy-server 到目标设备临时目录（默认按会话 scid 区分文件名，消除快速重连 cleanup 尾延迟竞态）。
             let pushResult = try await adbExecutor.run(
                 adbPath: configuration.adbPath,
-                arguments: ["-s", serial, "push", configuration.scrcpyServerPath, configuration.remoteServerPath]
+                arguments: ["-s", serial, "push", configuration.scrcpyServerPath, sessionRemotePath]
             )
+            if pushResult.status == 0 {
+                self.activeRemoteServerPath = sessionRemotePath
+            }
             try ensureStillActive(runID: runID)
             guard pushResult.status == 0 else {
                 throw ScrcpyDriverError.adbCommandFailed(step: "push scrcpy-server", detail: pushResult.stderr)
@@ -474,8 +526,6 @@ public actor ScrcpySessionDriver {
             let loopbackListener = try LoopbackScrcpyListener()
             self.listener = loopbackListener
 
-            let scid = UInt32.random(in: 1...0x7FFF_FFFF)
-            let scidHex = String(format: "%08x", scid)
             let socketName = "scrcpy_\(scidHex)"
             let reverseSpec = "localabstract:\(socketName)"
             let tcpSpec = "tcp:\(loopbackListener.port)"
@@ -495,7 +545,7 @@ public actor ScrcpySessionDriver {
             // 3. 经 ProcessSupervisor 启动手机端 scrcpy-server（首版关闭音频，仅投屏时关闭控制）。
             let codecArg = configuration.videoCodec == .hevc ? "h265" : "h264"
             let serverArgs = [
-                "CLASSPATH=\(configuration.remoteServerPath)",
+                "CLASSPATH=\(sessionRemotePath)",
                 "app_process", "/", "com.genymobile.scrcpy.Server",
                 configuration.serverVersion,
                 "scid=\(scidHex)",
@@ -535,6 +585,7 @@ public actor ScrcpySessionDriver {
                 }
             )
             self.processEntryID = spawned.entry.id
+            self.didLaunchServerProcess = true
             try ensureStillActive(runID: runID)
 
             // 4. 按协议顺序接收视频连接与双向控制连接。
@@ -602,6 +653,7 @@ public actor ScrcpySessionDriver {
             return ScrcpyStartReport(
                 session: activeKey,
                 socketName: socketName,
+                remoteServerPath: sessionRemotePath,
                 localPort: loopbackListener.port,
                 serverDeviceName: header.deviceName,
                 codec: header.codec,
@@ -616,7 +668,7 @@ public actor ScrcpySessionDriver {
     }
 
     private func ensureStillActive(runID: UUID) throws {
-        guard !isStopped, activeRunID == runID else {
+        guard !isStopped, !Task.isCancelled, activeRunID == runID else {
             throw ScrcpyDriverError.protocolFailure("scrcpy 会话在启动期间被停止")
         }
     }
@@ -744,6 +796,7 @@ public actor ScrcpySessionDriver {
             state.runID = nil
         }
         inputTransport.detach()
+        frameSlot.setOnFrameAvailable(nil)
 
         if videoFD >= 0 {
             let fd = videoFD
@@ -794,12 +847,31 @@ public actor ScrcpySessionDriver {
             }
         }
 
+        // 仅清理本会话专属远端临时 jar（或在未启动服务端时清理回滚文件），绝不使用通配符或干扰其他会话。
+        var remoteServerCleaned = false
+        if let remotePath = activeRemoteServerPath {
+            activeRemoteServerPath = nil
+            let shouldRemoveRemote = configuration.usePerSessionRemotePath || !didLaunchServerProcess
+            didLaunchServerProcess = false
+            if shouldRemoveRemote {
+                if let res = try? await adbExecutor.run(
+                    adbPath: configuration.adbPath,
+                    arguments: ["-s", identity.unsafeRawValue, "shell", "rm", "-f", remotePath]
+                ) {
+                    remoteServerCleaned = (res.status == 0)
+                }
+            }
+        } else {
+            didLaunchServerProcess = false
+        }
+
         let metrics = decoder.metrics
         decoder.invalidate()
         await session.disconnect(reason: "已断开 Android scrcpy 会话")
 
         return ScrcpyStopReport(
             reverseRemoved: reverseRemoved,
+            remoteServerCleaned: remoteServerCleaned,
             decodedFrames: metrics.decodedFrames,
             decodeErrors: metrics.decodeErrors
         )

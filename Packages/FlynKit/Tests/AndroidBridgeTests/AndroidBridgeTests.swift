@@ -1,4 +1,5 @@
 import AndroidBridge
+import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -6,17 +7,27 @@ import Darwin
 import DeviceCore
 import Foundation
 import Media
+import Metal
+import MetalKit
 import Testing
 import VideoToolbox
 import os
 
 private final class MockAdbExecutor: AdbCommandExecuting, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: [([String])]())
+    private let responder: (@Sendable ([String]) -> (status: Int32, stdout: String, stderr: String))?
+
+    init(responder: (@Sendable ([String]) -> (status: Int32, stdout: String, stderr: String))? = nil) {
+        self.responder = responder
+    }
 
     var recordedCommands: [[String]] { lock.withLock { $0 } }
 
     func run(adbPath: String, arguments: [String]) async throws -> (status: Int32, stdout: String, stderr: String) {
         lock.withLock { $0.append(arguments) }
+        if let responder {
+            return responder(arguments)
+        }
         return (0, "", "")
     }
 }
@@ -583,13 +594,767 @@ struct AndroidBridgeTests {
 
         let stopReport = await driver.stop()
         #expect(stopReport.reverseRemoved == true)
+        #expect(stopReport.remoteServerCleaned == true)
         #expect(stopReport.decodedFrames >= 1)
         #expect(await supervisor.runningEntries().isEmpty)
 
-        // 核验仅清理本会话 reverse，绝不执行 --remove-all 或 kill-server。
+        // 核验仅清理本会话 reverse 与本会话专属临时 jar，绝不执行 --remove-all、kill-server 或通配符删除。
         let commands = mockAdb.recordedCommands
+        #expect(report.remoteServerPath.hasPrefix("/data/local/tmp/flyn-scrcpy-server-"))
+        #expect(report.remoteServerPath.hasSuffix(".jar"))
+        #expect(commands.contains { $0.contains("push") && $0.last == report.remoteServerPath })
         #expect(commands.contains { $0.contains("reverse") && $0.contains("--remove") && $0.contains("localabstract:\(report.socketName)") })
-        #expect(!commands.contains { $0.contains("--remove-all") || $0.contains("kill-server") })
+        #expect(commands.contains { $0 == ["-s", "MOCK-ANDROID-SERIAL", "shell", "rm", "-f", report.remoteServerPath] })
+        #expect(!commands.contains { $0.contains("--remove-all") || $0.contains("kill-server") || $0.joined(separator: " ").contains("*") })
+    }
+
+    @Test("快速连续重连按会话隔离远端临时 jar，启动中途失败回滚且拦截非法远端路径")
+    func perSessionRemoteJarIsolationRollbackAndValidation() async throws {
+        // 1. 非法远端路径（越出 /data/local/tmp/、目录穿越、空段、shell 元字符）必须在执行任何 adb 命令前拦截。
+        let badPaths = [
+            "relative/path.jar",
+            "/sdcard/user.bin",
+            "/data/local/tmp",
+            "/data/local/tmp/.",
+            "/data/local/tmp//a.jar",
+            "/data/local/tmp/../evil.jar",
+            "/data/local/tmp/a;rm -rf /.jar",
+            "/data/local/tmp/with space.jar",
+            "/data/local/tmp/"
+        ]
+        for badPath in badPaths {
+            let badConfig = ScrcpySessionConfiguration(
+                adbPath: "/usr/bin/mock-adb",
+                scrcpyServerPath: "/tmp/mock-scrcpy-server",
+                remoteServerPath: badPath
+            )
+            let mockAdb = MockAdbExecutor()
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-bad-path-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: MockScrcpyProcessBackend { _ in })
+            let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-BAD-PATH")
+            let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "Bad Path", transport: .usb)
+            let driver = ScrcpySessionDriver(
+                record: record,
+                identity: identity,
+                isViewOnly: true,
+                configuration: badConfig,
+                supervisor: supervisor,
+                adbExecutor: mockAdb
+            )
+            do {
+                _ = try await driver.start()
+                Issue.record("非法路径应被拦截：\(badPath)")
+            } catch {
+                #expect(mockAdb.recordedCommands.isEmpty)
+            }
+        }
+
+        // 2. 启动中途失败（push 成功但 adb reverse 失败）必须回滚清理已推送的本会话专属 jar。
+        do {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-rollback-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+            let failingAdb = MockAdbExecutor { args in
+                if args.contains("reverse") && !args.contains("--remove") {
+                    return (1, "", "error: closed")
+                }
+                return (0, "", "")
+            }
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: MockScrcpyProcessBackend { _ in })
+            let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-ROLLBACK")
+            let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "Rollback", transport: .usb)
+            let config = ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server")
+            let driver = ScrcpySessionDriver(
+                record: record,
+                identity: identity,
+                isViewOnly: true,
+                configuration: config,
+                supervisor: supervisor,
+                adbExecutor: failingAdb
+            )
+
+            do {
+                _ = try await driver.start()
+                Issue.record("adb reverse 失败应抛出错误")
+            } catch let err as ScrcpyDriverError {
+                if case .adbCommandFailed(let step, _) = err {
+                    #expect(step == "adb reverse")
+                } else {
+                    Issue.record("错误类型不符：\(err)")
+                }
+            }
+
+            let cmds = failingAdb.recordedCommands
+            let pushedPath = try #require(cmds.first(where: { $0.contains("push") })?.last)
+            #expect(pushedPath.hasPrefix("/data/local/tmp/flyn-scrcpy-server-"))
+            #expect(cmds.contains { $0 == ["-s", "MOCK-ROLLBACK", "shell", "rm", "-f", pushedPath] })
+            #expect(await supervisor.runningEntries().isEmpty)
+        }
+
+        // 3. 快速连续重连两次：两次会话必须使用不同 scid 与不同远端临时 jar，CLASSPATH 与单文件清理一一对应。
+        do {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-rapid-reconnect-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+            let (cfgPayload, keyPayload) = try #require(
+                OfflineScrcpyFixture.encodeAnnexBConfigAndKeyframe(size: PixelSize(width: 320, height: 640))
+            )
+            var stream = makeScrcpy501Header(name: "Rapid", codec: ScrcpyProtocol.codecIDH264, width: 320, height: 640)
+            stream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 0, isConfig: true, isKeyframe: false, payload: cfgPayload))
+            stream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 16_666, isConfig: false, isKeyframe: true, payload: keyPayload))
+            let immutableStream = stream
+
+            let launchedShellArgs = OSAllocatedUnfairLock<[String]>(initialState: [])
+            let backend = MockScrcpyProcessBackend { spec in
+                if let shellCmd = spec.arguments.last {
+                    launchedShellArgs.withLock { $0.append(shellCmd) }
+                }
+                guard let port = spec.localPorts.first else { return }
+                DispatchQueue.global().async {
+                    let vFD = OfflineScrcpyFixture.connectLoopback(port: port)
+                    guard vFD >= 0 else { return }
+                    immutableStream.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            _ = Darwin.send(vFD, base, immutableStream.count, 0)
+                        }
+                    }
+                    var buf = [UInt8](repeating: 0, count: 16)
+                    while Darwin.recv(vFD, &buf, buf.count, 0) > 0 {}
+                    Darwin.close(vFD)
+                }
+            }
+
+            let mockAdb = MockAdbExecutor()
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+            let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-RAPID-SERIAL")
+            let config = ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server")
+
+            var reports: [ScrcpyStartReport] = []
+            for _ in 0..<2 {
+                let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "Rapid", transport: .usb)
+                let driver = ScrcpySessionDriver(
+                    record: record,
+                    identity: identity,
+                    isViewOnly: true,
+                    configuration: config,
+                    supervisor: supervisor,
+                    adbExecutor: mockAdb
+                )
+                let rep = try await driver.start()
+                reports.append(rep)
+                let stopRep = await driver.stop()
+                #expect(stopRep.reverseRemoved == true)
+                #expect(stopRep.remoteServerCleaned == true)
+            }
+
+            #expect(reports.count == 2)
+            #expect(reports[0].socketName != reports[1].socketName)
+            #expect(reports[0].remoteServerPath != reports[1].remoteServerPath)
+
+            let shellCmds = launchedShellArgs.withLock { $0 }
+            #expect(shellCmds.count == 2)
+            #expect(shellCmds[0].contains("CLASSPATH=\(reports[0].remoteServerPath)"))
+            #expect(shellCmds[1].contains("CLASSPATH=\(reports[1].remoteServerPath)"))
+        }
+
+        // 4. 启动中途（push 挂起期）并发调用 stop() 必须立即回滚已推送的远端 jar，且绝不继续建 reverse 或启动服务端；
+        //    同时重复 start() 必须被拒绝。
+        do {
+            final class BlockingPushAdbExecutor: AdbCommandExecuting, @unchecked Sendable {
+                private let cmdsLock = OSAllocatedUnfairLock<[[String]]>(initialState: [])
+                private let pushEntered = DispatchSemaphore(value: 0)
+                private let allowPushFinish = DispatchSemaphore(value: 0)
+
+                var recordedCommands: [[String]] { cmdsLock.withLock { $0 } }
+
+                func waitUntilPushEntered() { _ = pushEntered.wait(timeout: .now() + 2.0) }
+                func releasePush() { allowPushFinish.signal() }
+
+                func run(adbPath: String, arguments: [String]) async throws -> (status: Int32, stdout: String, stderr: String) {
+                    cmdsLock.withLock { $0.append(arguments) }
+                    if arguments.contains("push") {
+                        pushEntered.signal()
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            DispatchQueue.global().async {
+                                _ = self.allowPushFinish.wait(timeout: .now() + 2.0)
+                                cont.resume()
+                            }
+                        }
+                    }
+                    return (0, "", "")
+                }
+            }
+
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-concurrent-stop-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+            let blockingAdb = BlockingPushAdbExecutor()
+            let spawnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let supervisor = ProcessSupervisor(
+                ledgerURL: ledgerURL,
+                backend: MockScrcpyProcessBackend { _ in spawnedCount.withLock { $0 += 1 } }
+            )
+            let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-CONCURRENT-STOP")
+            let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "ConcurrentStop", transport: .usb)
+            let config = ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server")
+            let driver = ScrcpySessionDriver(
+                record: record,
+                identity: identity,
+                isViewOnly: true,
+                configuration: config,
+                supervisor: supervisor,
+                adbExecutor: blockingAdb
+            )
+
+            let startTask = Task { try await driver.start() }
+            blockingAdb.waitUntilPushEntered()
+
+            // 处于 starting 状态时重复调用 start() 必须被拒绝。
+            do {
+                _ = try await driver.start()
+                Issue.record("starting 期间重复 start() 应被拒绝")
+            } catch let err as ScrcpyDriverError {
+                if case .protocolFailure = err {} else { Issue.record("错误类型不符：\(err)") }
+            }
+
+            // 在 push 尚未返回前并发调用 stop()，随后放行 push。
+            let stopTask = Task { await driver.stop() }
+            try? await Task.sleep(for: .milliseconds(20))
+            blockingAdb.releasePush()
+
+            _ = await stopTask.value
+            do {
+                _ = try await startTask.value
+                Issue.record("并发 stop() 后的 start() 应取消并回滚")
+            } catch is CancellationError {
+                // 预期取消
+            } catch let err as ScrcpyDriverError {
+                if case .protocolFailure = err {} else {
+                    Issue.record("错误类型不符：\(err)")
+                }
+            }
+
+            let cmds = blockingAdb.recordedCommands
+            let pushedPath = try #require(cmds.first(where: { $0.contains("push") })?.last)
+            #expect(cmds.contains { $0 == ["-s", "MOCK-CONCURRENT-STOP", "shell", "rm", "-f", pushedPath] })
+            #expect(!cmds.contains { $0.contains("reverse") })
+            #expect(spawnedCount.withLock { $0 } == 0)
+            #expect(await supervisor.runningEntries().isEmpty)
+        }
+    }
+
+    @Test("ADR 0004：双 Android 会话并行隔离（单机停止不干扰另一台）与共享 ADB server 全局重启保护")
+    func adr0004DualAndroidIsolationAndGlobalRestartOffline() async throws {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-adr0004-dual-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let (cfgPayload, keyPayload) = try #require(
+            OfflineScrcpyFixture.encodeAnnexBConfigAndKeyframe(size: PixelSize(width: 320, height: 640))
+        )
+        var stream = makeScrcpy501Header(name: "Dual", codec: ScrcpyProtocol.codecIDH264, width: 320, height: 640)
+        stream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 0, isConfig: true, isKeyframe: false, payload: cfgPayload))
+        stream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 16_666, isConfig: false, isKeyframe: true, payload: keyPayload))
+        let immutableStream = stream
+
+        let controlCountsByPort = OSAllocatedUnfairLock<[UInt16: Int]>(initialState: [:])
+        let backend = MockScrcpyProcessBackend { spec in
+            guard let port = spec.localPorts.first else { return }
+            DispatchQueue.global().async {
+                let vFD = OfflineScrcpyFixture.connectLoopback(port: port)
+                guard vFD >= 0 else { return }
+                let cFD = OfflineScrcpyFixture.connectLoopback(port: port)
+                guard cFD >= 0 else {
+                    Darwin.close(vFD)
+                    return
+                }
+                immutableStream.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = Darwin.send(vFD, base, immutableStream.count, 0)
+                    }
+                }
+                var buf = [UInt8](repeating: 0, count: 256)
+                while true {
+                    let n = buf.withUnsafeMutableBytes { Darwin.recv(cFD, $0.baseAddress, $0.count, 0) }
+                    if n > 0 {
+                        controlCountsByPort.withLock { $0[port, default: 0] += n }
+                    } else {
+                        break
+                    }
+                }
+                Darwin.close(cFD)
+                Darwin.close(vFD)
+            }
+        }
+
+        let mockAdb = MockAdbExecutor()
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+        let monitor = AdbServerMonitor()
+        let config = ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server")
+
+        let id1 = DeviceIdentityToken(verifiedIdentifier: "SER-ANDROID-01")
+        let id2 = DeviceIdentityToken(verifiedIdentifier: "SER-ANDROID-02")
+        let rec1 = DeviceRecord(platform: .android, verifiedIdentity: id1, displayName: "Android 1", transport: .usb)
+        let rec2 = DeviceRecord(platform: .android, verifiedIdentity: id2, displayName: "Android 2", transport: .usb)
+
+        let driver1 = ScrcpySessionDriver(
+            record: rec1, identity: id1, isViewOnly: false,
+            configuration: config, supervisor: supervisor, adbExecutor: mockAdb, adbMonitor: monitor
+        )
+        let driver2 = ScrcpySessionDriver(
+            record: rec2, identity: id2, isViewOnly: false,
+            configuration: config, supervisor: supervisor, adbExecutor: mockAdb, adbMonitor: monitor
+        )
+
+        let rep1 = try await driver1.start()
+        let rep2 = try await driver2.start()
+        #expect(rep1.localPort != rep2.localPort)
+        #expect(rep1.socketName != rep2.socketName)
+        #expect(rep1.remoteServerPath != rep2.remoteServerPath)
+
+        for _ in 0..<40 {
+            if driver1.frameSlot.readLatest() != nil && driver2.frameSlot.readLatest() != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let router = InputRouter()
+        router.register(session: driver1.session)
+        router.register(session: driver2.session)
+
+        // 并行运行一条 iOS 会话以核验零干扰。
+        let iosRecord = DeviceRecord(platform: .iOS, displayName: "iPhone 15", transport: .usb)
+        let iosSession = DeviceSession(record: iosRecord, isViewOnly: false, initialCapabilities: .touchOnly())
+        let iosKey = await iosSession.currentSessionKey()
+        _ = await iosSession.acceptFrameMetadata(session: iosKey, frameID: 1, sourceSize: PixelSize(width: 1179, height: 2556), orientation: .portrait0)
+        await iosSession.updateControl(state: .ready, capabilities: .touchOnly())
+        router.register(session: iosSession)
+
+        // 1. 触发共享 ADB server 全局重启事件：两台 Android 代次递增且控制输入被阻断，iOS 不受影响。
+        let gen1Before = await driver1.session.currentSessionKey().generation
+        let gen2Before = await driver2.session.currentSessionKey().generation
+        let genIOSBefore = await iosSession.currentSessionKey().generation
+
+        let restartSummary = await monitor.handleGlobalServerRestart(reason: "另一版本 adb 重启了共享 server")
+        #expect(Set(restartSummary.affectedDeviceIDs) == Set([rec1.id, rec2.id]))
+        #expect(restartSummary.bannerMessage.contains("正在恢复 2 台设备"))
+        #expect(await driver1.session.currentSessionKey().generation == gen1Before + 1)
+        #expect(await driver2.session.currentSessionKey().generation == gen2Before + 1)
+        #expect(await iosSession.currentSessionKey().generation == genIOSBefore)
+        #expect(iosSession.currentSnapshot.controlState.isReady == true)
+
+        // 旧代次或尚未重新核对画面的 Android 输入必须全部被拒绝，控制套接字收到 0 字节。
+        let vp = SurfaceViewport(boundsSize: CGSize(width: 320, height: 640))
+        let blocked1 = router.sendTap(to: rec1.id, viewPoint: CGPoint(x: 160, y: 320), viewport: vp)
+        let blocked2 = router.sendTap(to: rec2.id, viewPoint: CGPoint(x: 160, y: 320), viewport: vp)
+        #expect(!blocked1.wasDispatched)
+        #expect(!blocked2.wasDispatched)
+        #expect(controlCountsByPort.withLock { $0[rep1.localPort] ?? 0 } == 0)
+        #expect(controlCountsByPort.withLock { $0[rep2.localPort] ?? 0 } == 0)
+
+        // 2. 停止设备 1 仅清理设备 1 的 reverse 与远端 jar，不移除设备 2 的资源。
+        let stop1 = await driver1.stop()
+        #expect(stop1.reverseRemoved == true)
+        #expect(stop1.remoteServerCleaned == true)
+        #expect(mockAdb.recordedCommands.contains { $0 == ["-s", "SER-ANDROID-01", "reverse", "--remove", "localabstract:\(rep1.socketName)"] })
+        #expect(!mockAdb.recordedCommands.contains { $0 == ["-s", "SER-ANDROID-02", "reverse", "--remove", "localabstract:\(rep2.socketName)"] })
+
+        let stop2 = await driver2.stop()
+        #expect(stop2.reverseRemoved == true)
+        #expect(stop2.remoteServerCleaned == true)
+        #expect(await supervisor.runningEntries().isEmpty)
+        #expect(!mockAdb.recordedCommands.contains { $0.contains("--remove-all") || $0.contains("kill-server") })
+    }
+
+    @Test("Android 11+ 无线调试 mDNS 服务解析：严格区分配对端口与连接端口，拦截裸 IPv6 与非法端点")
+    func androidWirelessMdnsServiceParsing() {
+        let sample = """
+        List of discovered mdns services
+        adb-TESTSERIAL-a1b2c3\t_adb-tls-pairing._tcp\t192.168.1.42:37891
+        My Phone Name\t_adb-tls-connect._tcp.\t192.168.1.42:41289
+        adb-IPV6DEV-9988\t_adb-tls-connect._tcp\t[fe80::1234:5678]:42001
+        adb-LEGACY-0001\t_adb._tcp\t192.168.1.42:5555
+        adb-BARE-IPV6\t_adb-tls-connect._tcp\tfe80::1234
+        adb-DASH-HOST\t_adb-tls-connect._tcp\t-evil:41289
+        adb-SHELL-HOST\t_adb-tls-connect._tcp\t192.168.1.1;rm:41289
+        adb-BAD-BRACKET\t_adb-tls-connect._tcp\t[fe80::1[bad]:42001
+        adb-PLUS-PORT\t_adb-tls-connect._tcp\t192.168.1.1:+41289
+        adb-FAKE-TYPE\t_adb-tls-pairing._tcp_fake\t192.168.1.42:39000
+        """
+        let parsed = AdbTrackDevicesDemuxer.parseMdnsServices(sample)
+        #expect(parsed.count == 3)
+        #expect(parsed[0] == AdbMdnsService(instanceName: "adb-TESTSERIAL-a1b2c3", kind: .pairing, host: "192.168.1.42", port: 37891))
+        #expect(parsed[1] == AdbMdnsService(instanceName: "My Phone Name", kind: .connect, host: "192.168.1.42", port: 41289))
+        #expect(parsed[2] == AdbMdnsService(instanceName: "adb-IPV6DEV-9988", kind: .connect, host: "fe80::1234:5678", port: 42001))
+        #expect(parsed[2].formattedEndpoint == "[fe80::1234:5678]:42001")
+        // 传统非 TLS 5555、裸 IPv6、前导连字符主机、带 + 端口与伪造服务类型均被严格过滤。
+        #expect(!parsed.contains { $0.port == 5555 || $0.port == 1234 || $0.port == 39000 })
+    }
+
+    @Test(
+        "真机只读 20 次正式建连与原生桌面实窗 Metal 上屏时序验收（需显式设置 FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE=1，不发任何真机输入）",
+        .enabled(if: ProcessInfo.processInfo.environment["FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE"] == "1")
+    )
+    func liveAndroidUSB20RoundsDesktopMetalFormalAcceptance() async throws {
+        let requestedRounds = max(1, Int(ProcessInfo.processInfo.environment["FLYN_LIVE_ANDROID_ROUNDS"] ?? "20") ?? 20)
+        let env = await AdbDeviceDiscovery.probeEnvironmentAndDevices()
+        #expect(env.isScrcpyReady, "Android 环境未就绪：\(env.statusMessage)")
+
+        let readyDevices = env.devices.filter { $0.state == .device && !$0.isWireless }
+        #expect(readyDevices.count == 1, "仅在唯一一台已授权 USB Android 真机上运行，当前数量：\(readyDevices.count)")
+        let target = try #require(readyDevices.first)
+        let adbPath = try #require(env.adbPath)
+        let serverPath = try #require(env.scrcpyServerPath)
+
+        let mtlDevice = try #require(MTLCreateSystemDefaultDevice(), "系统无可用 Metal 设备")
+        let clock = SystemMonotonicClock()
+
+        // 在主线程创建非激活、不抢占焦点、忽略鼠键事件的原生无边框实窗与 MTKView，20 轮复用窗口并按轮次重绑 MetalVideoRenderer。
+        @MainActor
+        final class DesktopMetalWindowHost {
+            let app: NSApplication
+            let window: NSWindow
+            let mtkView: MTKView
+            let renderer: MetalVideoRenderer
+            let receiptsLock = OSAllocatedUnfairLock<[PresentationReceipt]>(initialState: [])
+
+            init(device: MTLDevice, initialSlot: LatestFrameSlot, initialBinding: SurfaceBindingKey, clock: any MonotonicClock) throws {
+                let app = NSApplication.shared
+                app.setActivationPolicy(.accessory)
+                self.app = app
+
+                let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 100, y: 100, width: 1200, height: 800)
+                let winSize = NSSize(width: 248, height: 540)
+                let winOrigin = NSPoint(
+                    x: screenFrame.maxX - winSize.width - 40,
+                    y: screenFrame.minY + 40
+                )
+                let win = NSWindow(
+                    contentRect: NSRect(origin: winOrigin, size: winSize),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.isOpaque = false
+                win.backgroundColor = .clear
+                win.hasShadow = false
+                win.level = .floating
+                win.collectionBehavior = [.canJoinAllSpaces, .transient]
+                win.ignoresMouseEvents = true
+                win.isReleasedWhenClosed = false
+
+                let lock = receiptsLock
+                let r = try MetalVideoRenderer(
+                    device: device,
+                    frameSlot: initialSlot,
+                    bindingKey: initialBinding,
+                    clock: clock
+                ) { receipt in
+                    lock.withLock { $0.append(receipt) }
+                }
+
+                let view = MTKView(frame: NSRect(origin: .zero, size: winSize), device: device)
+                view.colorPixelFormat = .bgra8Unorm
+                view.preferredFramesPerSecond = 60
+                view.enableSetNeedsDisplay = false
+                view.delegate = r
+                view.isPaused = true
+
+                win.contentView = view
+                win.orderFrontRegardless()
+                win.displayIfNeeded()
+                CATransaction.flush()
+
+                self.window = win
+                self.mtkView = view
+                self.renderer = r
+
+                // 预热窗口首次 CoreAnimation 合成上屏（不调用 app.finishLaunching()，避免抢占 swift-testing 主循环）。
+                for _ in 0..<4 {
+                    view.draw()
+                    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.025))
+                }
+            }
+
+            func bind(slot: LatestFrameSlot, binding: SurfaceBindingKey) {
+                mtkView.isPaused = true
+                receiptsLock.withLock { $0.removeAll() }
+                let lock = receiptsLock
+                renderer.rebind(frameSlot: slot, bindingKey: binding) { receipt in
+                    lock.withLock { $0.append(receipt) }
+                }
+                mtkView.delegate = renderer
+            }
+
+            func pause() {
+                mtkView.isPaused = true
+            }
+
+            func pumpUntilFirstPresented(timeoutSeconds: Double) -> PresentationReceipt? {
+                let deadline = Date(timeIntervalSinceNow: timeoutSeconds)
+                while Date() < deadline {
+                    mtkView.draw()
+                    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.016))
+                    if let first = receiptsLock.withLock({ $0.first(where: { $0.presentedAtNanoseconds != nil }) }) {
+                        return first
+                    }
+                }
+                return nil
+            }
+
+            func close() {
+                mtkView.isPaused = true
+                mtkView.delegate = nil
+                window.orderOut(nil)
+                window.close()
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+            }
+        }
+
+        let placeholderID = UUID()
+        let host = try await MainActor.run {
+            try DesktopMetalWindowHost(
+                device: mtlDevice,
+                initialSlot: LatestFrameSlot(deviceID: placeholderID),
+                initialBinding: SurfaceBindingKey(windowID: "desktop.formal", surfaceID: UUID(), bindingGeneration: 0, deviceID: placeholderID),
+                clock: clock
+            )
+        }
+
+        struct RoundSample {
+            let round: Int
+            let passed: Bool
+            let connectMs: Double
+            let headerToDecodeMs: Double
+            let decodeToSubmitMs: Double
+            let submitToPresentMs: Double
+            let decodeToPresentMs: Double
+            let headerToWindowPresentMs: Double
+            let startToWindowPresentMs: Double
+            let decodedFrames: UInt64
+            let decodeErrors: UInt64
+            let reverseRemoved: Bool
+            let remoteJarCleaned: Bool
+            let viewOnlyBlocked: Bool
+            let missingDisplayTs: UInt64
+            let streamSize: String
+            let remoteJarBasename: String
+            let failureDetail: String?
+        }
+
+        var samples: [RoundSample] = []
+        let sharedSurfaceID = UUID()
+
+        for round in 1...requestedRounds {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-live-formal-r\(round)-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+            let timeline = EventTimeline()
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, timeline: timeline)
+            let record = DeviceRecord(
+                platform: .android,
+                verifiedIdentity: target.identity,
+                displayName: target.displayName,
+                transport: .usb
+            )
+            let config = ScrcpySessionConfiguration(
+                adbPath: adbPath,
+                scrcpyServerPath: serverPath,
+                serverVersion: ScrcpyProtocol.supportedServerVersion,
+                usePerSessionRemotePath: true,
+                videoCodec: .h264,
+                maxSize: 1080,
+                maxFPS: 60
+            )
+            let driver = ScrcpySessionDriver(
+                record: record,
+                identity: target.identity,
+                isViewOnly: true,
+                configuration: config,
+                supervisor: supervisor,
+                timeline: timeline,
+                clock: clock
+            )
+
+            let binding = SurfaceBindingKey(
+                windowID: "desktop.formal",
+                surfaceID: sharedSurfaceID,
+                bindingGeneration: UInt64(round),
+                deviceID: record.id
+            )
+            await MainActor.run {
+                host.bind(slot: driver.frameSlot, binding: binding)
+            }
+
+            let tStart = clock.nowNanoseconds()
+            do {
+                let report = try await driver.start()
+                let tHeader = clock.nowNanoseconds()
+
+                let firstReceipt = await MainActor.run {
+                    host.pumpUntilFirstPresented(timeoutSeconds: 6.0)
+                }
+
+                // 验证仅投屏阻断（不向真机发任何触控）。
+                let router = InputRouter()
+                router.register(session: driver.session)
+                let tapRes = router.sendTap(
+                    to: record.id,
+                    viewPoint: CGPoint(x: 120, y: 240),
+                    viewport: SurfaceViewport(boundsSize: CGSize(width: 248, height: 540))
+                )
+                let viewOnlyBlocked: Bool
+                if case .rejected(.viewOnlyBlocked) = tapRes {
+                    viewOnlyBlocked = true
+                } else {
+                    viewOnlyBlocked = false
+                }
+
+                await MainActor.run { host.pause() }
+                let slotMetrics = driver.frameSlot.timingMetrics
+                let stopReport = await driver.stop()
+                let runningLeft = await supervisor.runningEntries().count
+
+                if let r = firstReceipt,
+                   let presentedAt = r.presentedAtNanoseconds,
+                   let submittedAt = r.submittedAtNanoseconds,
+                   report.controlConnected == false,
+                   viewOnlyBlocked,
+                   stopReport.decodeErrors == 0,
+                   stopReport.reverseRemoved,
+                   stopReport.remoteServerCleaned,
+                   runningLeft == 0,
+                   slotMetrics.presentedFrameCount >= 1 {
+                    let connectMs = Double(tHeader - tStart) / 1_000_000.0
+                    let headerToDecodeMs = r.producedAtNanoseconds >= tHeader
+                        ? Double(r.producedAtNanoseconds - tHeader) / 1_000_000.0
+                        : 0.0
+                    let decodeToSubmitMs = Double(submittedAt - r.producedAtNanoseconds) / 1_000_000.0
+                    let submitToPresentMs = presentedAt >= submittedAt
+                        ? Double(presentedAt - submittedAt) / 1_000_000.0
+                        : 0.0
+                    let decodeToPresentMs = presentedAt >= r.producedAtNanoseconds
+                        ? Double(presentedAt - r.producedAtNanoseconds) / 1_000_000.0
+                        : 0.0
+                    let headerToWindowMs = presentedAt >= tHeader
+                        ? Double(presentedAt - tHeader) / 1_000_000.0
+                        : decodeToPresentMs
+                    let startToWindowMs = presentedAt >= tStart
+                        ? Double(presentedAt - tStart) / 1_000_000.0
+                        : 0.0
+                    let jarName = (report.remoteServerPath as NSString).lastPathComponent
+
+                    let sample = RoundSample(
+                        round: round,
+                        passed: true,
+                        connectMs: connectMs,
+                        headerToDecodeMs: headerToDecodeMs,
+                        decodeToSubmitMs: decodeToSubmitMs,
+                        submitToPresentMs: submitToPresentMs,
+                        decodeToPresentMs: decodeToPresentMs,
+                        headerToWindowPresentMs: headerToWindowMs,
+                        startToWindowPresentMs: startToWindowMs,
+                        decodedFrames: stopReport.decodedFrames,
+                        decodeErrors: stopReport.decodeErrors,
+                        reverseRemoved: stopReport.reverseRemoved,
+                        remoteJarCleaned: stopReport.remoteServerCleaned,
+                        viewOnlyBlocked: viewOnlyBlocked,
+                        missingDisplayTs: slotMetrics.missingDisplayTimestampReceiptCount,
+                        streamSize: "\(report.initialVideoSize.width)x\(report.initialVideoSize.height)",
+                        remoteJarBasename: jarName,
+                        failureDetail: nil
+                    )
+                    samples.append(sample)
+                    print(
+                        """
+                        [ANDROID_USB_FORMAL_ROUND] round=\(round)/\(requestedRounds) status=PASS \
+                        connectMs=\(String(format: "%.1f", connectMs)) headerToDecodeMs=\(String(format: "%.1f", headerToDecodeMs)) \
+                        decodeToSubmitMs=\(String(format: "%.2f", decodeToSubmitMs)) submitToPresentMs=\(String(format: "%.2f", submitToPresentMs)) \
+                        decodeToPresentMs=\(String(format: "%.2f", decodeToPresentMs)) headerToWindowMs=\(String(format: "%.1f", headerToWindowMs)) \
+                        startToWindowMs=\(String(format: "%.1f", startToWindowMs)) streamSize=\(sample.streamSize) \
+                        decodedFrames=\(stopReport.decodedFrames) decodeErrors=\(stopReport.decodeErrors) \
+                        reverseRemoved=\(stopReport.reverseRemoved) jarCleaned=\(stopReport.remoteServerCleaned) \
+                        missingDisplayTs=\(slotMetrics.missingDisplayTimestampReceiptCount) jar=\(jarName)
+                        """
+                    )
+                } else {
+                    let displayAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+                    let detail = "receipt=\(firstReceipt != nil) displayAsleep=\(displayAsleep) control=\(report.controlConnected) viewOnly=\(viewOnlyBlocked) decFrames=\(stopReport.decodedFrames) decErr=\(stopReport.decodeErrors) rev=\(stopReport.reverseRemoved) jar=\(stopReport.remoteServerCleaned) left=\(runningLeft) missTs=\(slotMetrics.missingDisplayTimestampReceiptCount)"
+                    samples.append(
+                        RoundSample(
+                            round: round, passed: false,
+                            connectMs: Double(tHeader - tStart) / 1_000_000.0,
+                            headerToDecodeMs: -1, decodeToSubmitMs: -1, submitToPresentMs: -1,
+                            decodeToPresentMs: -1, headerToWindowPresentMs: -1, startToWindowPresentMs: -1,
+                            decodedFrames: stopReport.decodedFrames, decodeErrors: stopReport.decodeErrors,
+                            reverseRemoved: stopReport.reverseRemoved, remoteJarCleaned: stopReport.remoteServerCleaned,
+                            viewOnlyBlocked: viewOnlyBlocked, missingDisplayTs: slotMetrics.missingDisplayTimestampReceiptCount,
+                            streamSize: "\(report.initialVideoSize.width)x\(report.initialVideoSize.height)",
+                            remoteJarBasename: (report.remoteServerPath as NSString).lastPathComponent,
+                            failureDetail: detail
+                        )
+                    )
+                    print("[ANDROID_USB_FORMAL_ROUND] round=\(round)/\(requestedRounds) status=FAIL detail=\(detail)")
+                }
+            } catch {
+                await MainActor.run { host.pause() }
+                _ = await driver.stop()
+                samples.append(
+                    RoundSample(
+                        round: round, passed: false,
+                        connectMs: -1, headerToDecodeMs: -1, decodeToSubmitMs: -1, submitToPresentMs: -1,
+                        decodeToPresentMs: -1, headerToWindowPresentMs: -1, startToWindowPresentMs: -1,
+                        decodedFrames: 0, decodeErrors: 0,
+                        reverseRemoved: false, remoteJarCleaned: false,
+                        viewOnlyBlocked: false, missingDisplayTs: 0,
+                        streamSize: "unknown", remoteJarBasename: "unknown",
+                        failureDetail: "\(error)"
+                    )
+                )
+                print("[ANDROID_USB_FORMAL_ROUND] round=\(round)/\(requestedRounds) status=ERROR error=\(error)")
+            }
+        }
+
+        await MainActor.run { host.close() }
+
+        let passed = samples.filter(\.passed)
+        func pct(_ values: [Double], _ p: Double) -> Double {
+            let s = values.sorted()
+            guard !s.isEmpty else { return -1 }
+            let idx = min(s.count - 1, max(0, Int(ceil(Double(s.count) * p)) - 1))
+            return s[idx]
+        }
+
+        let uniqueJars = Set(passed.map(\.remoteJarBasename)).count
+        print(
+            """
+            [ANDROID_USB_FORMAL_SUMMARY] passed=\(passed.count)/\(requestedRounds) uniqueJars=\(uniqueJars) \
+            connectP50Ms=\(String(format: "%.1f", pct(passed.map(\.connectMs), 0.50))) connectP95Ms=\(String(format: "%.1f", pct(passed.map(\.connectMs), 0.95))) \
+            headerToDecodeP50Ms=\(String(format: "%.1f", pct(passed.map(\.headerToDecodeMs), 0.50))) headerToDecodeP95Ms=\(String(format: "%.1f", pct(passed.map(\.headerToDecodeMs), 0.95))) \
+            decodeToSubmitP50Ms=\(String(format: "%.2f", pct(passed.map(\.decodeToSubmitMs), 0.50))) decodeToSubmitP95Ms=\(String(format: "%.2f", pct(passed.map(\.decodeToSubmitMs), 0.95))) \
+            submitToPresentP50Ms=\(String(format: "%.2f", pct(passed.map(\.submitToPresentMs), 0.50))) submitToPresentP95Ms=\(String(format: "%.2f", pct(passed.map(\.submitToPresentMs), 0.95))) \
+            decodeToPresentP50Ms=\(String(format: "%.2f", pct(passed.map(\.decodeToPresentMs), 0.50))) decodeToPresentP95Ms=\(String(format: "%.2f", pct(passed.map(\.decodeToPresentMs), 0.95))) \
+            headerToWindowP50Ms=\(String(format: "%.1f", pct(passed.map(\.headerToWindowPresentMs), 0.50))) headerToWindowP95Ms=\(String(format: "%.1f", pct(passed.map(\.headerToWindowPresentMs), 0.95))) \
+            startToWindowP50Ms=\(String(format: "%.1f", pct(passed.map(\.startToWindowPresentMs), 0.50))) startToWindowP95Ms=\(String(format: "%.1f", pct(passed.map(\.startToWindowPresentMs), 0.95))) \
+            startToWindowMaxMs=\(String(format: "%.1f", passed.map(\.startToWindowPresentMs).max() ?? -1))
+            """
+        )
+
+        #expect(passed.count == requestedRounds, "正式建连与桌面 Metal 上屏应全部通过，实际 \(passed.count)/\(requestedRounds)")
+        #expect(uniqueJars == requestedRounds, "每轮应使用独立的按会话远端临时 jar 文件名")
+        #expect(pct(passed.map(\.startToWindowPresentMs), 0.95) <= 5000.0, "首帧呈现 P95 必须 ≤ 5000 ms")
     }
 
     @Test("ScrcpySessionDriver 协议版本不匹配时提前拦截且不触发任何 ADB 命令")

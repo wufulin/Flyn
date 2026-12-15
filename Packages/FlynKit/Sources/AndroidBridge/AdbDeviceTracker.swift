@@ -158,6 +158,121 @@ public struct AdbTrackDevicesDemuxer: Sendable {
         }
         return devices
     }
+
+    /// 解析 `adb mdns services` 输出，严格区分 Android 11+ 无线调试的配对端口与连接端口，不回退传统 5555。
+    public static func parseMdnsServices(_ output: String) -> [AdbMdnsService] {
+        var services: [AdbMdnsService] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("List of ") else { continue }
+
+            let columns: [String]
+            if line.contains("\t") {
+                columns = line
+                    .split(separator: "\t", omittingEmptySubsequences: true)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+            } else {
+                columns = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            }
+            guard columns.count >= 3 else { continue }
+
+            let instanceName = columns[0]
+            let serviceType = columns[1]
+            let endpoint = columns[2]
+            guard !instanceName.isEmpty else { continue }
+
+            let kind: AdbMdnsServiceKind
+            if serviceType == "_adb-tls-pairing._tcp" || serviceType.hasPrefix("_adb-tls-pairing._tcp.") {
+                kind = .pairing
+            } else if serviceType == "_adb-tls-connect._tcp" || serviceType.hasPrefix("_adb-tls-connect._tcp.") {
+                kind = .connect
+            } else {
+                continue
+            }
+
+            guard let (host, port) = parseHostPort(endpoint), port > 0 else { continue }
+            services.append(
+                AdbMdnsService(
+                    instanceName: instanceName,
+                    kind: kind,
+                    host: host,
+                    port: port
+                )
+            )
+        }
+        return services
+    }
+
+    private static func parseHostPort(_ endpoint: String) -> (String, UInt16)? {
+        func parseStrictPort(_ portStr: String) -> UInt16? {
+            guard !portStr.isEmpty,
+                  portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let port = UInt16(portStr),
+                  port > 0 else {
+                return nil
+            }
+            return port
+        }
+
+        if endpoint.hasPrefix("[") {
+            guard let closeIdx = endpoint.firstIndex(of: "]") else { return nil }
+            let host = String(endpoint[endpoint.index(after: endpoint.startIndex)..<closeIdx])
+            let afterBracket = endpoint.index(after: closeIdx)
+            guard afterBracket < endpoint.endIndex, endpoint[afterBracket] == ":" else { return nil }
+            let portStr = String(endpoint[endpoint.index(after: afterBracket)...])
+            guard !host.isEmpty,
+                  host.contains(":"),
+                  !host.hasPrefix("-"),
+                  host.allSatisfy({ ch in
+                      ch.isASCII && (ch.isHexDigit || ch == ":" || ch == "." || ch == "%")
+                  }),
+                  let port = parseStrictPort(portStr) else {
+                return nil
+            }
+            return (host, port)
+        }
+        guard let colonIdx = endpoint.lastIndex(of: ":") else { return nil }
+        let host = String(endpoint[..<colonIdx])
+        let portStr = String(endpoint[endpoint.index(after: colonIdx)...])
+        guard !host.isEmpty,
+              !host.contains(":"),
+              !host.hasPrefix("-"),
+              host.allSatisfy({ ch in
+                  ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "-")
+              }),
+              let port = parseStrictPort(portStr) else {
+            return nil
+        }
+        return (host, port)
+    }
+}
+
+/// Android 11+ 无线调试 mDNS 服务类型（严格分离配对端口与日常连接端口）。
+public enum AdbMdnsServiceKind: Sendable, Equatable, Hashable {
+    case pairing
+    case connect
+}
+
+/// 从 `adb mdns services` 解析出的无线调试服务端点。
+public struct AdbMdnsService: Sendable, Equatable, Hashable {
+    public let instanceName: String
+    public let kind: AdbMdnsServiceKind
+    public let host: String
+    public let port: UInt16
+
+    public init(instanceName: String, kind: AdbMdnsServiceKind, host: String, port: UInt16) {
+        self.instanceName = instanceName
+        self.kind = kind
+        self.host = host
+        self.port = port
+    }
+
+    public var formattedEndpoint: String {
+        if host.contains(":") {
+            return "[\(host)]:\(port)"
+        }
+        return "\(host):\(port)"
+    }
 }
 
 /// ADB 版本信息。

@@ -218,6 +218,25 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         }
     }
 
+    /// 当某次提交的 `MTLDrawable.presentedTime <= 0`（如窗口首次上屏前的首帧或短暂被遮挡）被门禁拒绝时，
+    /// 仅在当前仍为同一 `(generation, binding, frameID)` 时释放去重占位，允许后续真正可见的绘制重试获取真实上屏时间，
+    /// 避免静止画面因首帧无显示时间戳而被永久卡死。
+    public func releaseUnpresentedSubmissionClaim(
+        snapshot: FrameSnapshot,
+        bindingKey: SurfaceBindingKey
+    ) {
+        let uniqueKey = UniqueFrameKey(
+            sessionGeneration: snapshot.session.generation,
+            binding: bindingKey,
+            frameID: snapshot.frameID
+        )
+        stateLock.withLock { state in
+            if state.bindingKey == bindingKey && state.lastSubmittedUniqueKey == uniqueKey {
+                state.lastSubmittedUniqueKey = nil
+            }
+        }
+    }
+
     public func setViewTransform(zoomScale: Double, panOffset: CGPoint) {
         stateLock.withLock { state in
             state.zoomScale = max(0.25, zoomScale)
@@ -333,7 +352,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
                 producedAtNanoseconds: drawnSnapshot.producedAtNanoseconds,
                 submittedAtNanoseconds: submittedAt
             )
-            drawable.addPresentedHandler { presentedDrawable in
+            drawable.addPresentedHandler { [weak self] presentedDrawable in
                 let callbackObservedAt = clock.nowNanoseconds()
                 let receipt = Self.makePresentationReceipt(
                     binding: bindingKey,
@@ -342,6 +361,9 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
                     drawablePresentedTime: presentedDrawable.presentedTime,
                     callbackObservedAtNanoseconds: callbackObservedAt
                 )
+                if receipt.presentedAtNanoseconds == nil {
+                    self?.releaseUnpresentedSubmissionClaim(snapshot: drawnSnapshot, bindingKey: bindingKey)
+                }
                 slot.recordPresented(receipt)
                 callback?(receipt)
             }
