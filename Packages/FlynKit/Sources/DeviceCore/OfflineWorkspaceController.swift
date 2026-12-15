@@ -87,14 +87,40 @@ public final class OfflineZeroSideEffectGateway: RealDeviceSideEffectGateway, @u
     }
 }
 
-// MARK: - 双窗口标识、快捷键与焦点优先级（FLYN-004）
+// MARK: - 独立控制台 + 每屏独立无边框设备窗口标识（兼顾既有安全回归兼容）
 
-public enum WorkspaceWindowID: String, Sendable, CaseIterable, Codable, Hashable {
-    case main = "window.main"
-    case secondary = "window.secondary"
+public enum WorkspaceWindowID: Hashable, Sendable, Codable {
+    /// 独立浅色半透明浮窗控制台。
+    case console
+    /// 单台显示设备对应的独立顶层无边框原生窗口（按 `deviceID` 一一对应）。
+    case device(UUID)
+    /// 兼容既有跨窗/并发屏障测试的窗口标识。
+    case main
+    case secondary
+
+    public var rawValue: String {
+        switch self {
+        case .console: return "window.console"
+        case .device(let id): return "window.device.\(id.uuidString)"
+        case .main: return "window.main"
+        case .secondary: return "window.secondary"
+        }
+    }
+
+    public var isDeviceWindow: Bool {
+        if case .device = self { return true }
+        return false
+    }
+
+    public var deviceID: UUID? {
+        if case .device(let id) = self { return id }
+        return nil
+    }
 
     public var displayGroupID: String {
         switch self {
+        case .console: return DisplayGroup.mainDisplayID
+        case .device(let id): return "display.device.\(id.uuidString)"
         case .main: return DisplayGroup.mainDisplayID
         case .secondary: return WorkspaceWindowID.secondaryDisplayID
         }
@@ -635,6 +661,7 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
     public let role: DemoDeviceRole
     public let watermarkID: String
     public let displayName: String
+    public let shortName: String
     public let subtitle: String
     public let platform: DevicePlatform
     public let nativeSize: PixelSize
@@ -657,6 +684,7 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
         role: DemoDeviceRole,
         watermarkID: String,
         displayName: String,
+        shortName: String? = nil,
         subtitle: String,
         platform: DevicePlatform,
         nativeSize: PixelSize,
@@ -672,6 +700,7 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
         self.role = role
         self.watermarkID = watermarkID
         self.displayName = displayName
+        self.shortName = shortName ?? displayName
         self.subtitle = subtitle
         self.platform = platform
         self.nativeSize = nativeSize
@@ -753,18 +782,28 @@ public final class OfflineWorkspaceController {
     public private(set) var isApplicationModalPresented: Bool = false
     public private(set) var globalInputTargetID: UUID? = nil
     public private(set) var isConsoleCollapsed: Bool = false
+    /// 全局屏幕级窗口排布模式（`.tile` / `.focus` / `.overview`），直接驱动每屏独立无边框 `NSWindow.frame`。
+    public private(set) var workspaceLayoutMode: WorkspaceLayoutMode = .tile
+    public private(set) var focusedDeviceID: UUID? = nil
+    public private(set) var preFocusLayoutMode: WorkspaceLayoutMode? = nil
+    /// 画外底部设备名称胶囊显隐（仅改变透明度，视频位移严格 0 pt）。
+    public private(set) var areCaptionsVisible: Bool = true
+    /// 控制台每页排版容量配置（支持 3 或 4 台/页，绝不伪造不存在的设备）。
+    public private(set) var pageCapacity: Int = 4
     public private(set) var activeModalsByWindow: [WorkspaceWindowID: ActiveModalPresentation] = [:]
     public private(set) var windowModalSlots: [WorkspaceWindowID: WindowModalSlot] = [
+        .console: WindowModalSlot(),
         .main: WindowModalSlot(),
         .secondary: WindowModalSlot()
     ]
     public private(set) var windowSessionGenerations: [WorkspaceWindowID: UInt64] = [
+        .console: 1,
         .main: 1,
         .secondary: 1
     ]
     public private(set) var activePrecisionOverlay: ActivePrecisionOverlay? = nil
     public private(set) var globalInteractionEpoch: UInt64 = 0
-    public private(set) var windowInteractionEpochs: [WorkspaceWindowID: UInt64] = [.main: 0, .secondary: 0]
+    public private(set) var windowInteractionEpochs: [WorkspaceWindowID: UInt64] = [.console: 0, .main: 0, .secondary: 0]
     public private(set) var deviceInteractionEpochs: [UUID: UInt64] = [:]
     public private(set) var surfaceRebindEpochs: [UUID: UInt64] = [:]
     public var isOptionPressed: Bool = false
@@ -828,11 +867,20 @@ public final class OfflineWorkspaceController {
     }
 
     public func isPrecisionActive(in windowID: WorkspaceWindowID) -> Bool {
-        isPrecisionPinned(in: windowID) || (isOptionPressed && activeWindowID == windowID)
+        switch windowID {
+        case .device:
+            return isPrecisionPinned(in: windowID)
+                || isPrecisionPinned(in: .console)
+                || (isOptionPressed && (activeWindowID == windowID || activeWindowID == .console))
+        case .console:
+            return isPrecisionPinned(in: .console) || (isOptionPressed && activeWindowID == .console)
+        case .main, .secondary:
+            return isPrecisionPinned(in: windowID) || (isOptionPressed && activeWindowID == windowID)
+        }
     }
 
     public var isPrecisionActive: Bool {
-        isPrecisionActive(in: activeWindowID)
+        isPrecisionActive(in: activeWindowID) || isPrecisionPinned(in: .console)
     }
 
     public func windowInteractionEpoch(for windowID: WorkspaceWindowID) -> UInt64 {
@@ -869,11 +917,11 @@ public final class OfflineWorkspaceController {
     public func clearPrecisionOverlayIfInactive() {
         if let overlay = activePrecisionOverlay, !isPrecisionActive(in: overlay.windowID) {
             activePrecisionOverlay = nil
-            if overlay.windowID == .main {
+            if overlay.windowID == .main || overlay.windowID == .console || overlay.windowID.isDeviceWindow {
                 activeInspection = nil
             }
         }
-        if !isPrecisionActive(in: .main) {
+        if !isPrecisionActive(in: .main) && !isPrecisionActive(in: .console) && activePrecisionOverlay == nil {
             activeInspection = nil
         }
     }
@@ -889,9 +937,34 @@ public final class OfflineWorkspaceController {
 
     public var globalInputSummaryText: String {
         guard let target = globalInputTargetDevice else {
-            return "输入目标：未选中"
+            return "输入：未选中"
         }
-        return "输入目标：\(target.displayName)（可控 · 代次 #\(target.session.currentSnapshot.session.generation)）"
+        return "输入：\(target.shortName) · #\(target.receivedTapCount)"
+    }
+
+    /// 控制台真实在线/掉线设备计数摘要（绝不伪造多余设备或虚假在线数）。
+    public var onlineCountSummaryText: String {
+        let disconnected = devices.filter { $0.recoveryPhase == .disconnectedFrozen }.count
+        let recovering = devices.filter {
+            if case .recoveringAwaitingPresentation = $0.recoveryPhase { return true }
+            return false
+        }.count
+        let online = devices.count - disconnected - recovering
+        if disconnected == 0 && recovering == 0 {
+            return "\(online) 在线"
+        }
+        var parts: [String] = ["\(online) 在线"]
+        if disconnected > 0 { parts.append("\(disconnected) 掉线") }
+        if recovering > 0 { parts.append("\(recovering) 恢复中") }
+        return parts.joined(separator: " · ")
+    }
+
+    public var closedDeviceWindowCount: Int {
+        devices.filter { !isDeviceWindowOpen($0.id) }.count
+    }
+
+    public func isDeviceWindowOpen(_ deviceID: UUID) -> Bool {
+        windows[.device(deviceID)]?.isOpen ?? true
     }
 
     public init(
@@ -904,13 +977,13 @@ public final class OfflineWorkspaceController {
         self.sideEffectGateway = sideEffectGateway
         self.clock = clock
         self.timeline = timeline ?? EventTimeline(clock: clock)
-        self.registry = DeviceRegistry(mainDisplayName: "主窗口")
+        self.registry = DeviceRegistry(mainDisplayName: "主屏幕")
         self.inputRouter = InputRouter(clock: clock)
 
-        let specs: [(role: DemoDeviceRole, watermark: String, name: String, subtitle: String, platform: DevicePlatform, size: PixelSize, viewOnly: Bool, display: String)] = [
-            (.deviceA, "WM-A", "演示 A · iPhone 15 Pro", "可控回放 · 独立标靶 A", .iOS, PixelSize(width: 590, height: 1278), false, DisplayGroup.mainDisplayID),
-            (.deviceB, "WM-B", "演示 B · Pixel 9 Pro", "可控回放 · 独立标靶 B", .android, PixelSize(width: 640, height: 1428), false, DisplayGroup.mainDisplayID),
-            (.deviceC, "WM-C", "演示 C · 仅投屏样机", "常驻仅投屏 · 禁止控制", .iOS, PixelSize(width: 540, height: 960), true, WorkspaceWindowID.secondaryDisplayID)
+        let specs: [(role: DemoDeviceRole, watermark: String, name: String, shortName: String, subtitle: String, platform: DevicePlatform, size: PixelSize, viewOnly: Bool, display: String)] = [
+            (.deviceA, "WM-A", "iPhone 15 Pro", "iPhone 15 Pro", "可控回放 · 演示 A", .iOS, PixelSize(width: 590, height: 1278), false, DisplayGroup.mainDisplayID),
+            (.deviceB, "WM-B", "Pixel 9 Pro", "Pixel 9 Pro", "可控回放 · 演示 B", .android, PixelSize(width: 640, height: 1428), false, DisplayGroup.mainDisplayID),
+            (.deviceC, "WM-C", "iPhone Air（仅投屏）", "iPhone Air", "常驻仅投屏 · 演示 C", .iOS, PixelSize(width: 540, height: 960), true, WorkspaceWindowID.secondaryDisplayID)
         ]
 
         var created: [OfflineDemoDevice] = []
@@ -943,6 +1016,7 @@ public final class OfflineWorkspaceController {
                     role: spec.role,
                     watermarkID: spec.watermark,
                     displayName: spec.name,
+                    shortName: spec.shortName,
                     subtitle: spec.subtitle,
                     platform: spec.platform,
                     nativeSize: spec.size,
@@ -956,10 +1030,19 @@ public final class OfflineWorkspaceController {
         }
 
         self.devices = created
-        self.windows = [
+        var initialWindows: [WorkspaceWindowID: WindowViewportState] = [
+            .console: WindowViewportState(windowID: .console, isOpen: true, layoutMode: .tile, soloDeviceID: nil, browsedDeviceID: created[0].id, zoomScale: 1.0),
             .main: WindowViewportState(windowID: .main, isOpen: true, layoutMode: .tile, soloDeviceID: nil, browsedDeviceID: created[0].id, zoomScale: 1.0),
             .secondary: WindowViewportState(windowID: .secondary, isOpen: true, layoutMode: .tile, soloDeviceID: nil, browsedDeviceID: created[2].id, zoomScale: 1.0)
         ]
+        for dev in created {
+            let winID = WorkspaceWindowID.device(dev.id)
+            initialWindows[winID] = WindowViewportState(windowID: winID, isOpen: true, layoutMode: .tile, soloDeviceID: nil, browsedDeviceID: dev.id, zoomScale: 1.0)
+            self.windowModalSlots[winID] = WindowModalSlot()
+            self.windowSessionGenerations[winID] = 1
+            self.windowInteractionEpochs[winID] = 0
+        }
+        self.windows = initialWindows
         // FLYN-004：起始全局输入目标必须为空，绝不自动选定或授权任何设备。
         self.globalInputTargetID = nil
         self.inputRouter.selectDevice(nil)
@@ -998,8 +1081,51 @@ public final class OfflineWorkspaceController {
     }
 
     public func devices(in windowID: WorkspaceWindowID) -> [OfflineDemoDevice] {
-        let displayID = windowID.displayGroupID
-        return devices.filter { $0.displayGroupID == displayID }
+        switch windowID {
+        case .console:
+            return devices
+        case .device(let id):
+            return devices.filter { $0.id == id }
+        case .main, .secondary:
+            let displayID = windowID.displayGroupID
+            return devices.filter { $0.displayGroupID == displayID }
+        }
+    }
+
+    /// 计算当前工作区在给定屏幕可见工作区中的真实多窗口布局（1 独立浮窗控制台 + N 独立无边框设备窗）。
+    public func computeDesktopLayout(
+        screenVisibleRect: CGRect,
+        consoleCustomOrigin: CGPoint? = nil
+    ) -> DesktopWindowLayout {
+        let deviceInputs = devices.map { dev -> DesktopWindowLayoutEngine.DeviceInput in
+            let size = dev.session.currentSnapshot.latestFrame?.displayContentPixelSize ?? dev.nativeSize
+            let winState = windowState(for: .device(dev.id))
+            return DesktopWindowLayoutEngine.DeviceInput(
+                id: dev.id,
+                displayAspectRatio: size.aspectRatio,
+                isOpen: winState.isOpen,
+                userScale: winState.zoomScale
+            )
+        }
+        let precisionDeviceID: UUID? = {
+            if let activeDeviceID = activeWindowID.deviceID, isPrecisionActive(in: .device(activeDeviceID)) {
+                return activeDeviceID
+            }
+            if let pinned = devices.first(where: { isPrecisionPinned(in: .device($0.id)) }) {
+                return pinned.id
+            }
+            return activePrecisionOverlay?.deviceID
+        }()
+        return DesktopWindowLayoutEngine.computeLayout(
+            screenVisibleRect: screenVisibleRect,
+            layoutMode: workspaceLayoutMode,
+            focusedDeviceID: focusedDeviceID ?? globalInputTargetID,
+            devices: deviceInputs,
+            isConsoleCollapsed: isConsoleCollapsed,
+            captionsVisible: areCaptionsVisible || isShiftPressed,
+            precisionOverlayDeviceID: precisionDeviceID,
+            consoleCustomOrigin: consoleCustomOrigin
+        )
     }
 
     public func windowState(for windowID: WorkspaceWindowID) -> WindowViewportState {
@@ -1164,7 +1290,7 @@ public final class OfflineWorkspaceController {
         in windowID: WorkspaceWindowID,
         presentationID: UUID = UUID()
     ) -> PendingScreenshotToken? {
-        if windowID == .secondary && !windowState(for: .secondary).isOpen {
+        if (windowID == .secondary || windowID.isDeviceWindow) && !windowState(for: windowID).isOpen {
             return nil
         }
         guard let dev = device(withID: deviceID) else { return nil }
@@ -1188,7 +1314,7 @@ public final class OfflineWorkspaceController {
         _ token: PendingScreenshotToken,
         snapshot: FrameSnapshot
     ) -> ScreenshotPreviewPresentation? {
-        if token.ownerWindow == .secondary && !windowState(for: .secondary).isOpen {
+        if (token.ownerWindow == .secondary || token.ownerWindow.isDeviceWindow) && !windowState(for: token.ownerWindow).isOpen {
             return nil
         }
         guard windowSessionGeneration(for: token.ownerWindow) == token.windowSessionGeneration else {
@@ -1249,7 +1375,7 @@ public final class OfflineWorkspaceController {
 
     /// 按窗口打开离线边界说明弹窗（与同窗截图槽位独立并存）。
     public func presentOfflineBoundaryInfo(in windowID: WorkspaceWindowID) {
-        if windowID == .secondary && !windowState(for: .secondary).isOpen {
+        if (windowID == .secondary || windowID.isDeviceWindow) && !windowState(for: windowID).isOpen {
             return
         }
         var slot = windowModalSlots[windowID] ?? WindowModalSlot()
@@ -1293,7 +1419,16 @@ public final class OfflineWorkspaceController {
     private func enterWindowModalSideEffects(in windowID: WorkspaceWindowID, reason: String) {
         windowInteractionEpochs[windowID, default: 0] &+= 1
         cancelActivePress(in: windowID)
-        let targetBelongsToWindow = (globalInputTargetDevice?.displayGroupID == windowID.displayGroupID)
+        let targetBelongsToWindow: Bool = {
+            switch windowID {
+            case .device(let id):
+                return globalInputTargetID == id
+            case .console:
+                return activeWindowID == .console
+            case .main, .secondary:
+                return globalInputTargetDevice?.displayGroupID == windowID.displayGroupID
+            }
+        }()
         if targetBelongsToWindow || activeWindowID == windowID {
             revokeGlobalInputTargetSynchronously(
                 reason: reason,
@@ -1303,7 +1438,7 @@ public final class OfflineWorkspaceController {
         }
         if activePrecisionOverlay?.windowID == windowID {
             activePrecisionOverlay = nil
-            if windowID == .main {
+            if windowID == .main || windowID == .console {
                 activeInspection = nil
             }
         }
@@ -1371,23 +1506,46 @@ public final class OfflineWorkspaceController {
         )
     }
 
-    /// 同步更新活动窗口（① / P0-R2-1）：切窗瞬间即更新 `activeWindowID` 并推进 `globalInteractionEpoch`，
-    /// 消除队列未消费前旧窗口 ID 被冻结或主→副→主快速来回复活旧事件的窗口。
+    /// 同步更新活动窗口（① / P0-R2-1 / 独立无边框窗口模型）：
+    /// - 切换至 `.secondary`、仅投屏设备窗（`.device(C)`）或另一台不同设备的独立窗时，立即同步撤权旧目标并推进 `globalInteractionEpoch`；
+    /// - 切换至独立控制台窗 `.console` 时取消未完成按压并推进 `globalInteractionEpoch`，保留目标引用供控制台操作按钮（旋转/截图/聚焦）响应，
+    ///   绝不自动授予新输入权。
     public func setActiveWindowSynchronously(_ windowID: WorkspaceWindowID) {
         let previous = activeWindowID
         if previous != windowID {
             globalInteractionEpoch &+= 1
         }
         activeWindowID = windowID
-        if windowID == .secondary {
+        switch windowID {
+        case .secondary:
             revokeGlobalInputTargetSynchronously(reason: "切换至副窗口（仅投屏工作区）", endActiveGestureIfTrusted: true)
-        } else if previous != windowID {
-            activePress = nil
+        case .device(let deviceID):
+            if let dev = device(withID: deviceID), (dev.isPermanentlyViewOnly || dev.session.currentSnapshot.isViewOnly) {
+                revokeGlobalInputTargetSynchronously(reason: "切换至仅投屏设备窗口（\(dev.shortName)）", endActiveGestureIfTrusted: true)
+            } else if let currentTarget = globalInputTargetID, currentTarget != deviceID {
+                revokeGlobalInputTargetSynchronously(reason: "切换至另一台独立设备窗口", endActiveGestureIfTrusted: true)
+            } else if previous != windowID {
+                activePress = nil
+            }
             if activePrecisionOverlay?.windowID != windowID {
                 activePrecisionOverlay = nil
             }
-            if !isPrecisionActive(in: .main) {
-                activeInspection = nil
+        case .console:
+            if previous != windowID {
+                activePress = nil
+                if activePrecisionOverlay?.windowID != windowID {
+                    activePrecisionOverlay = nil
+                }
+            }
+        case .main:
+            if previous != windowID {
+                activePress = nil
+                if activePrecisionOverlay?.windowID != windowID {
+                    activePrecisionOverlay = nil
+                }
+                if !isPrecisionActive(in: .main) {
+                    activeInspection = nil
+                }
             }
         }
     }
@@ -1435,6 +1593,225 @@ public final class OfflineWorkspaceController {
         windowInteractionEpochs[windowID, default: 0] &+= 1
         cancelActivePress(in: windowID)
         revokeGlobalInputTargetSynchronously(reason: "单机放大切换（同步抢占撤权）", endActiveGestureIfTrusted: true)
+    }
+
+    // MARK: - 独立无边框单设备窗口生命周期与全局屏幕排布（平铺 / 聚焦 / 总览）
+
+    /// 关闭单台设备的独立无边框原生窗口：
+    /// - 仅关闭该设备窗、清空其弹层与画布绑定凭据并递增其会话窗代次；
+    /// - 若该设备是当前全局输入目标则同步撤权；
+    /// - 绝不重置任何设备（含被关设备自身与其余设备）的会话、代次或累计计数。
+    public func closeDeviceWindow(_ deviceID: UUID) async {
+        let winID = WorkspaceWindowID.device(deviceID)
+        var state = windowState(for: winID)
+        guard state.isOpen else { return }
+
+        windowInteractionEpochs[winID, default: 0] &+= 1
+        windowSessionGenerations[winID, default: 1] &+= 1
+        state.isOpen = false
+        state.soloDeviceID = nil
+        state.preSoloLayoutMode = nil
+        windows[winID] = state
+
+        windowModalSlots[winID] = WindowModalSlot()
+        activeModalsByWindow.removeValue(forKey: winID)
+        if activePrecisionOverlay?.windowID == winID {
+            activePrecisionOverlay = nil
+        }
+
+        if globalInputTargetID == deviceID {
+            revokeGlobalInputTargetSynchronously(reason: "关闭当前目标设备窗口", endActiveGestureIfTrusted: true)
+        }
+        clearDevicePresentationForRebindSynchronously(deviceID)
+
+        if focusedDeviceID == deviceID {
+            focusedDeviceID = devices.first(where: { $0.id != deviceID && isDeviceWindowOpen($0.id) })?.id
+            if focusedDeviceID == nil && workspaceLayoutMode == .focus {
+                workspaceLayoutMode = preFocusLayoutMode ?? .tile
+                preFocusLayoutMode = nil
+            }
+        }
+        if activeWindowID == winID {
+            setActiveWindowSynchronously(.console)
+        }
+
+        if let dev = device(withID: deviceID) {
+            timeline.record(
+                deviceID: dev.id,
+                sessionGeneration: dev.session.currentSnapshot.session.generation,
+                category: "WindowLifecycle",
+                level: .info,
+                message: "独立设备窗已关闭（\(dev.shortName)），会话代次与累计计数均未重置"
+            )
+            lastStatusMessage = "已关闭 \(dev.shortName) 窗口，可在控制台随时恢复"
+        }
+    }
+
+    /// 重新打开单台设备的独立无边框原生窗口：
+    /// - 递增窗口会话代次并清理关闭前的旧绑定/旧弹层，拒收关窗前迟到回执与迟到截图；
+    /// - 绝不重置任何设备会话、代次或累计计数，也绝不自动授予输入权。
+    public func reopenDeviceWindow(_ deviceID: UUID, isColdStart: Bool = false) async {
+        let winID = WorkspaceWindowID.device(deviceID)
+        var state = windowState(for: winID)
+        if state.isOpen {
+            return
+        }
+
+        windowInteractionEpochs[winID, default: 0] &+= 1
+        windowSessionGenerations[winID, default: 1] &+= 1
+        windowModalSlots[winID] = WindowModalSlot()
+        activeModalsByWindow.removeValue(forKey: winID)
+        state.isOpen = true
+        windows[winID] = state
+
+        clearDevicePresentationForRebindSynchronously(deviceID)
+
+        if let dev = device(withID: deviceID), !isColdStart {
+            timeline.record(
+                deviceID: dev.id,
+                sessionGeneration: dev.session.currentSnapshot.session.generation,
+                category: "WindowLifecycle",
+                level: .info,
+                message: "独立设备窗已恢复（\(dev.shortName)），会话代次与计数保持连续"
+            )
+            lastStatusMessage = "已恢复 \(dev.shortName) 独立窗口"
+        }
+    }
+
+    /// 恢复所有已关闭的独立设备窗口（控制台顶部按钮）。
+    public func restoreAllDeviceWindows() async {
+        for dev in devices where !isDeviceWindowOpen(dev.id) {
+            await reopenDeviceWindow(dev.id, isColdStart: false)
+        }
+    }
+
+    /// 拖窗或等比缩放独立设备窗口时的同步保护：
+    /// - 立即取消该设备窗口未完成按压并推进本窗代次，保证拖窗、缩放与导航期间 0 控制写入。
+    public func notifyWindowMoveOrResize(deviceID: UUID, isResize: Bool, newScale: Double? = nil) {
+        let winID = WorkspaceWindowID.device(deviceID)
+        windowInteractionEpochs[winID, default: 0] &+= 1
+        cancelActivePress(in: winID)
+        if let newScale {
+            var state = windowState(for: winID)
+            state.zoomScale = min(1.35, max(0.65, newScale))
+            windows[winID] = state
+        }
+        if isResize {
+            if let dev = device(withID: deviceID) {
+                dev.session.clearPresentationCredentialSynchronously(clearExpectedBinding: false, cancelGesture: true)
+            }
+            if globalInputTargetID == deviceID {
+                revokeGlobalInputTargetSynchronously(
+                    reason: "缩放独立设备窗口",
+                    endActiveGestureIfTrusted: true,
+                    bumpGlobalEpoch: false
+                )
+            }
+        }
+    }
+
+    /// 同步准备全局屏幕级窗口排布模式（`.tile` / `.focus` / `.overview`）。
+    public func prepareWorkspaceLayoutModeSynchronously(_ mode: WorkspaceLayoutMode) {
+        globalInteractionEpoch &+= 1
+        activePress = nil
+        if mode == .overview {
+            workspaceLayoutMode = .overview
+            preFocusLayoutMode = nil
+            focusedDeviceID = nil
+            revokeGlobalInputTargetSynchronously(reason: "进入总览布局（全程只导航）", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
+        }
+    }
+
+    /// 切换全局屏幕级窗口排布模式（驱动所有独立无边框设备窗的 `NSWindow.frame`）。
+    public func setWorkspaceLayoutMode(_ mode: WorkspaceLayoutMode) async {
+        let previous = workspaceLayoutMode
+        workspaceLayoutMode = mode
+        switch mode {
+        case .tile:
+            preFocusLayoutMode = nil
+            focusedDeviceID = nil
+        case .focus:
+            if preFocusLayoutMode == nil && previous != .focus {
+                preFocusLayoutMode = previous
+            }
+            if focusedDeviceID == nil || !isDeviceWindowOpen(focusedDeviceID!) {
+                focusedDeviceID = activeWindowID.deviceID
+                    ?? globalInputTargetID
+                    ?? devices.first(where: { isDeviceWindowOpen($0.id) })?.id
+            }
+            revokeGlobalInputTargetSynchronously(reason: "切换至聚焦布局", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
+        case .overview:
+            preFocusLayoutMode = nil
+            focusedDeviceID = nil
+            revokeGlobalInputTargetSynchronously(reason: "进入总览布局（全程只导航）", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
+            lastStatusMessage = "总览模式：全程只导航，不发送控制"
+        }
+        for dev in devices {
+            let winID = WorkspaceWindowID.device(dev.id)
+            var state = windowState(for: winID)
+            state.layoutMode = mode
+            windows[winID] = state
+        }
+    }
+
+    /// 切换聚焦（`Space`）：从平铺或总览进入聚焦指定设备，再次触发则还原进入前布局。
+    public func toggleFocusMode(for deviceID: UUID? = nil) async {
+        let targetID = deviceID
+            ?? activeWindowID.deviceID
+            ?? globalInputTargetID
+            ?? devices.first(where: { isDeviceWindowOpen($0.id) })?.id
+        guard let targetID else { return }
+
+        if workspaceLayoutMode == .focus && focusedDeviceID == targetID {
+            let restore = preFocusLayoutMode ?? .tile
+            preFocusLayoutMode = nil
+            focusedDeviceID = nil
+            await setWorkspaceLayoutMode(restore)
+            return
+        }
+
+        if workspaceLayoutMode != .focus {
+            preFocusLayoutMode = workspaceLayoutMode
+        }
+        focusedDeviceID = targetID
+        await setWorkspaceLayoutMode(.focus)
+        if let dev = device(withID: targetID) {
+            clearDevicePresentationForRebindSynchronously(targetID)
+            lastStatusMessage = "已聚焦 \(dev.shortName) 独立窗口"
+        }
+    }
+
+    /// `Esc` 还原：聚焦退回进入前布局（总览或平铺），或关闭精准坐标钉住。
+    public func escapeRestoreWorkspace() async {
+        if workspaceLayoutMode == .focus {
+            let restore = preFocusLayoutMode ?? .tile
+            preFocusLayoutMode = nil
+            focusedDeviceID = nil
+            await setWorkspaceLayoutMode(restore)
+            return
+        }
+        if workspaceLayoutMode == .overview {
+            await setWorkspaceLayoutMode(.tile)
+            return
+        }
+        if isPrecisionPinned(in: activeWindowID) {
+            var state = windowState(for: activeWindowID)
+            state.isPrecisionPinned = false
+            windows[activeWindowID] = state
+            clearPrecisionOverlayIfInactive()
+        }
+    }
+
+    public func toggleCaptionsVisible() {
+        areCaptionsVisible.toggle()
+    }
+
+    public func toggleConsoleCollapsed() {
+        isConsoleCollapsed.toggle()
+    }
+
+    public func setPageCapacity(_ capacity: Int) {
+        pageCapacity = max(1, min(8, capacity))
     }
 
     /// 关闭副窗口：将 C 保持仅投屏只读迁至主窗口末尾，A/B 会话代次与计数绝不重置。
@@ -1692,12 +2069,15 @@ public final class OfflineWorkspaceController {
         }
 
         let targetWin = windowState(for: deviceWindow)
+        let isConsoleSelectingOpenDevice = (originWindow == .console && deviceWindow == .device(deviceID) && targetWin.isOpen)
+        let isOverviewActive = (targetWin.layoutMode == .overview) || (deviceWindow.isDeviceWindow && workspaceLayoutMode == .overview)
         let isNonControllableSelection = dev.isPermanentlyViewOnly
             || dev.session.currentSnapshot.isViewOnly
             || deviceWindow == .secondary
-            || deviceWindow != originWindow
-            || targetWin.layoutMode == .overview
+            || (!isConsoleSelectingOpenDevice && deviceWindow != originWindow)
+            || isOverviewActive
             || isModalPresented(in: deviceWindow)
+            || !targetWin.isOpen
 
         if isNonControllableSelection {
             revokeGlobalInputTargetSynchronously(
@@ -1776,12 +2156,30 @@ public final class OfflineWorkspaceController {
             return
         }
 
-        // 总览模式、仅投屏设备、弹层打开、应用级模态、副窗口或设备所属窗非当前活动窗绝不授予全局输入权，
-        // 且因已校验 originWindow == activeWindowID，必须撤销当前主窗输入目标（绝不遗漏主窗列表点副窗 C）。
-        if win.layoutMode == .overview
+        let isConsoleSelectingOpenDevice = (originWindow == .console && deviceWindow == .device(deviceID) && win.isOpen)
+        let isOverviewActive = (win.layoutMode == .overview) || (deviceWindow.isDeviceWindow && workspaceLayoutMode == .overview)
+
+        // 若处于全局聚焦布局且从控制台切换设备，同步更新聚焦窗并清空旧呈现凭据等待新窗口呈现。
+        if deviceWindow.isDeviceWindow && workspaceLayoutMode == .focus && focusedDeviceID != deviceID && win.isOpen {
+            focusedDeviceID = deviceID
+            windowInteractionEpochs[deviceWindow, default: 0] &+= 1
+            revokeGlobalInputTargetSynchronously(
+                reason: "聚焦模式切换目标至 \(dev.shortName)，等待新帧呈现",
+                endActiveGestureIfTrusted: true,
+                bumpGlobalEpoch: !alreadyPreparedSynchronously
+            )
+            clearDevicePresentationForRebindSynchronously(deviceID)
+            lastStatusMessage = "已聚焦 \(dev.shortName) 窗口"
+            return
+        }
+
+        // 总览模式、仅投屏设备、弹层打开、应用级模态、副窗口、关闭窗口或设备所属窗非当前活动窗绝不授予全局输入权，
+        // 且因已校验 originWindow == activeWindowID，必须撤销当前主窗输入目标（绝不遗漏控制台点 C）。
+        if isOverviewActive
+            || !win.isOpen
             || isModalPresented(in: deviceWindow)
             || isApplicationModalPresented
-            || activeWindowID != deviceWindow
+            || (!isConsoleSelectingOpenDevice && activeWindowID != deviceWindow)
             || dev.isPermanentlyViewOnly
             || dev.session.currentSnapshot.isViewOnly
             || deviceWindow == .secondary {
@@ -1801,11 +2199,12 @@ public final class OfflineWorkspaceController {
         }
 
         revokeGlobalInputTargetSynchronously(reason: "切换全局输入目标", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
-        let scopeBeforeGrant = captureScopeToken(windowID: deviceWindow, deviceID: deviceID)
+        let scopeBeforeGrant = captureScopeToken(windowID: originWindow, deviceID: deviceID)
 
         guard isApplicationActive,
               !isApplicationModalPresented,
-              activeWindowID == deviceWindow,
+              (isConsoleSelectingOpenDevice || activeWindowID == deviceWindow),
+              activeWindowID == originWindow,
               !isModalPresented(in: deviceWindow),
               !dev.recoveryPhase.isFrozen,
               dev.session.currentSnapshot.canAcceptTouchControl else {
@@ -1819,7 +2218,8 @@ public final class OfflineWorkspaceController {
         guard isScopeTokenValid(scopeBeforeGrant),
               isApplicationActive,
               !isApplicationModalPresented,
-              activeWindowID == deviceWindow,
+              (isConsoleSelectingOpenDevice || activeWindowID == deviceWindow),
+              activeWindowID == originWindow,
               !isModalPresented(in: deviceWindow),
               !dev.recoveryPhase.isFrozen else {
             return
@@ -1829,7 +2229,8 @@ public final class OfflineWorkspaceController {
             guard isScopeTokenValid(scopeBeforeGrant),
                   isApplicationActive,
                   !isApplicationModalPresented,
-                  activeWindowID == deviceWindow,
+                  (isConsoleSelectingOpenDevice || activeWindowID == deviceWindow),
+                  activeWindowID == originWindow,
                   !isModalPresented(in: deviceWindow),
                   !dev.recoveryPhase.isFrozen else {
                 _ = dev.session.revokeAuthorizationSynchronously(endActiveGestureIfTrusted: false)
@@ -1873,30 +2274,66 @@ public final class OfflineWorkspaceController {
             return .ignoredWindowClosed
         }
 
+        let isDesktopMultiWindow = (targetWindow == .console || targetWindow.isDeviceWindow)
+
         switch action {
         case .layoutTile:
-            await setLayoutMode(.tile, in: targetWindow)
+            if isDesktopMultiWindow {
+                await setWorkspaceLayoutMode(.tile)
+            } else {
+                await setLayoutMode(.tile, in: targetWindow)
+            }
         case .layoutFocus:
-            await setLayoutMode(.focus, in: targetWindow)
+            if isDesktopMultiWindow {
+                await setWorkspaceLayoutMode(.focus)
+            } else {
+                await setLayoutMode(.focus, in: targetWindow)
+            }
         case .layoutOverview:
-            await setLayoutMode(.overview, in: targetWindow)
+            if isDesktopMultiWindow {
+                await setWorkspaceLayoutMode(.overview)
+            } else {
+                await setLayoutMode(.overview, in: targetWindow)
+            }
         case .toggleSolo:
-            await toggleSolo(in: targetWindow)
+            if isDesktopMultiWindow {
+                await toggleFocusMode(for: targetWindow.deviceID)
+            } else {
+                await toggleSolo(in: targetWindow)
+            }
         case .escapeRestore:
-            escapeRestore(in: targetWindow)
+            if isDesktopMultiWindow {
+                await escapeRestoreWorkspace()
+            } else {
+                escapeRestore(in: targetWindow)
+            }
         case .selectPrevious:
             await stepDeviceSelection(step: -1, in: targetWindow)
         case .selectNext:
             await stepDeviceSelection(step: 1, in: targetWindow)
         case .zoomIn:
-            adjustZoom(delta: 0.25, in: targetWindow)
+            if let devID = targetWindow.deviceID ?? globalInputTargetID, isDesktopMultiWindow {
+                let current = windowState(for: .device(devID)).zoomScale
+                notifyWindowMoveOrResize(deviceID: devID, isResize: true, newScale: current + 0.15)
+            } else {
+                adjustZoom(delta: 0.25, in: targetWindow)
+            }
         case .zoomOut:
-            adjustZoom(delta: -0.25, in: targetWindow)
+            if let devID = targetWindow.deviceID ?? globalInputTargetID, isDesktopMultiWindow {
+                let current = windowState(for: .device(devID)).zoomScale
+                notifyWindowMoveOrResize(deviceID: devID, isResize: true, newScale: current - 0.15)
+            } else {
+                adjustZoom(delta: -0.25, in: targetWindow)
+            }
         case .zoomReset:
-            resetZoom(in: targetWindow)
+            if let devID = targetWindow.deviceID ?? globalInputTargetID, isDesktopMultiWindow {
+                notifyWindowMoveOrResize(deviceID: devID, isResize: true, newScale: 1.0)
+            } else {
+                resetZoom(in: targetWindow)
+            }
         case .toggleConsole:
-            // Muse ④：副窗没有控制台，副窗按 C 键严禁跨窗改动主窗控制台折叠状态。
-            guard targetWindow == .main else {
+            // 副窗（旧双容器兼容）无控制台；独立多窗模式下控制台与各设备窗均可触发控制台折叠/展开。
+            guard targetWindow != .secondary else {
                 return .ignoredUnsupportedInWindow(windowID: targetWindow)
             }
             isConsoleCollapsed.toggle()
@@ -1911,6 +2348,19 @@ public final class OfflineWorkspaceController {
     }
 
     private func stepDeviceSelection(step: Int, in windowID: WorkspaceWindowID) async {
+        if windowID == .console || windowID.isDeviceWindow {
+            let openList = devices.filter { isDeviceWindowOpen($0.id) }
+            guard !openList.isEmpty else { return }
+            let currentID = focusedDeviceID ?? globalInputTargetID ?? windowID.deviceID
+            let nextID: UUID
+            if let currentID, let idx = openList.firstIndex(where: { $0.id == currentID }) {
+                nextID = openList[(idx + step + openList.count) % openList.count].id
+            } else {
+                nextID = openList[0].id
+            }
+            await selectDeviceExplicitly(nextID, in: .device(nextID), from: windowID)
+            return
+        }
         let list = devices(in: windowID)
         guard !list.isEmpty else { return }
         let win = windowState(for: windowID)
@@ -1974,8 +2424,10 @@ public final class OfflineWorkspaceController {
 
         let win = windowState(for: windowID)
 
-        // 2. 总览模式（且非单机放大）：全程只导航，不授权也不发控制。
-        if !win.isSoloMode && win.layoutMode == .overview {
+        // 2. 总览模式（且非单机/聚焦放大）：全程只导航，不授权也不发控制。
+        let inOverviewMode = (!win.isSoloMode && win.layoutMode == .overview)
+            || (windowID.isDeviceWindow && workspaceLayoutMode == .overview)
+        if inOverviewMode {
             var updatedWin = win
             updatedWin.browsedDeviceID = deviceID
             windows[windowID] = updatedWin
@@ -2390,27 +2842,39 @@ public final class OfflineWorkspaceController {
               !isModalPresented(in: windowID),
               let viewPoint,
               let dev = device(withID: deviceID),
-              dev.displayGroupID == windowID.displayGroupID,
+              deviceMatchesWindow(dev, windowID: windowID),
               let frame = dev.session.currentSnapshot.latestFrame,
               let inspection = CoordinateMapper.inspect(viewPoint: viewPoint, viewport: viewport, frame: frame) else {
             if activePrecisionOverlay?.windowID == windowID {
                 activePrecisionOverlay = nil
             }
-            if windowID == .main {
+            if windowID == .main || windowID == .console || windowID.isDeviceWindow {
                 activeInspection = nil
             }
             return
         }
-        // ④：主窗控制台读数 `activeInspection` 仅接受来自 `.main` 的坐标，彻底隔绝副窗 C 跨窗串显。
-        activeInspection = (windowID == .main) ? inspection : nil
+        // ④：主窗控制台读数 `activeInspection` 在旧双容器下仅接受 `.main`（隔绝 `.secondary`）；
+        // 独立多窗模式下接受独立设备窗 `.device(id)` 与 `.console` 读数。
+        activeInspection = (windowID == .secondary) ? nil : inspection
         activePrecisionOverlay = ActivePrecisionOverlay(
             windowID: windowID,
             deviceID: dev.id,
-            deviceName: dev.displayName,
+            deviceName: dev.shortName,
             watermarkID: dev.watermarkID,
             isViewOnly: dev.isPermanentlyViewOnly || dev.session.currentSnapshot.isViewOnly,
             inspection: inspection
         )
+    }
+
+    private func deviceMatchesWindow(_ device: OfflineDemoDevice, windowID: WorkspaceWindowID) -> Bool {
+        switch windowID {
+        case .device(let winDevID):
+            return winDevID == device.id
+        case .console:
+            return true
+        case .main, .secondary:
+            return device.displayGroupID == windowID.displayGroupID
+        }
     }
 
     /// 兼容旧签名的精准坐标悬停入口，默认归属当前活动窗口。

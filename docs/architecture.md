@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-[离线原型](prototype/Flyn.html) 使用 JavaScript、Canvas 和本地素材模拟设备，设备数量上限 32 只用于检验布局。原生端已建立 [App/Flyn](../App/Flyn/) 与 Swift 6 模块 [Packages/FlynKit](../Packages/FlynKit/)，默认以零副作用离线演示模式运行双窗口三路回放（主窗 A/B 可控回放，副窗 C 常驻仅投屏），详见[原生离线演示说明](native-offline-demo.md)。真实桌面窗口呈现性能、真机客户端集成、系统兼容范围与并发上限仍待验证。
+[离线原型](prototype/Flyn.html) 使用 JavaScript、Canvas 和本地素材模拟设备，设备数量上限 32 只用于检验布局。原生端已建立 [App/Flyn](../App/Flyn/) 与 Swift 6 模块 [Packages/FlynKit](../Packages/FlynKit/)，默认以零副作用离线演示模式运行原生多窗口三路回放（**1 个独立浅色半透明控制台浮窗 + 每台设备 1 个独立顶层无边框原生 `NSWindow`**，窗口间露出真实 macOS 桌面；A/B 可控回放，C 常驻仅投屏），详见[原生离线演示说明](native-offline-demo.md)。真实桌面实窗视觉与 5 分钟连续稳定性验收、真机客户端集成、系统兼容范围与并发上限仍待验证。
 
 详细设计与工作量估算见 [macOS App 技术开发方案与排期](macos-development-plan.md)。本文维护长期架构边界，阶段目标、验收阈值及路线选择在开发方案中维护。影响工程骨架、交付形态或安全边界的待定事项记录在[架构决策记录](decisions/README.md)中，决策接受后再更新本文。
 
@@ -10,15 +10,15 @@
 
 | 边界 | 职责 |
 | --- | --- |
-| SwiftUI 控制台与 AppKit 窗口 (`App/Flyn`) | 采用单实例 `Window` 场景、真实 `event.window` 注册表映射、系统应用级模态（`NSApp.modalWindow`）监听与按窗按 `presentationID` 不可变回调句柄（`ScreenshotSheetBindingCallbacks`，无共享可变 `@State` 或回落当前 ID）；主窗 `M` 图标与读数固定绑定 `.main`；直接接入 `WorkspaceLayoutMetrics` 布局模型与共享 `OfflineWorkspaceEventCoordinator`；画布初始化与重绑经生产 `SurfaceRebindTracker` 与 `surfaceRebindEpoch` 先同步失效旧凭据并注册新绑定后再启用 `MetalVideoRenderer`，拆卸时由 `viewDidMoveToWindow`/`dismantleNSView` 停绘 |
-| 离线工作区控制器与共享事件协调器 (`DeviceCore`) | `OfflineWorkspaceController` 维护跨窗唯一全局输入目标、三层作用域 Epoch（全局/按窗/按设备）、发起窗 vs 展示窗统一列表撤权（入队与消费单次推进 `globalInteractionEpoch`）、按窗按 `presentationID` 截图与弹层槽位（`WindowModalSlot`，普通 Sheet 仅限本窗作用域）、独立应用级模态态（`isApplicationModalPresented`）、首击连击抑制、单机同步切换、B 恢复待呈现冻结幂等与双向 C 迁移先清理旧绑定；`OfflineWorkspaceEventCoordinator` 为入队事件绑定作用域令牌并同步抢占失效；`OfflineZeroSideEffectGateway` 硬隔离真机枚举、外部驱动与真实账本回收 |
+| SwiftUI 控制台与 AppKit 多窗口管理器 (`App/Flyn`) | `DesktopWindowManager` 原生托管 1 个独立浅色半透明浮窗控制台（`FloatingConsoleWindow`，宽 `248–306 pt`、圆角 `23 pt`、内边距 `12 pt`）、按 `deviceID` 管理的每屏独立顶层无边框 `NSWindow`（`BorderlessDeviceWindow`，视频四角 0 遮挡，画外底部 `30 pt` 拖窗与短签区，支持独立拖窗/等比缩放/单窗关重开）与外部非激活 Option 精准坐标浮窗（`PrecisionHUDWindow`，关闭时 0 透明占位）；真实 `event.window` 注册表区分已注册 `.floating` 控制台与外部系统模态（`NSApp.modalWindow`）；直接接入 `DesktopWindowLayoutEngine`、`OfflineWorkspaceEventCoordinator` 与不可变截图回调句柄（`ScreenshotSheetBindingCallbacks`）；画布初始化与重绑经 `SurfaceRebindTracker` 先同步失效旧凭据并注册新绑定后再启用 `MetalVideoRenderer` |
+| 离线工作区控制器、桌面排布与共享事件协调器 (`DeviceCore`) | `DesktopWindowLayoutEngine` 计算屏幕级平铺/聚焦/总览各独立 `NSWindow.frame` 与外部 Option HUD 位置（显名与 Option 开关位移严格 `0 pt`）；`OfflineWorkspaceController` 维护跨窗唯一全局输入目标、三层作用域 Epoch（全局/按窗/按设备）、发起窗 vs 展示窗统一列表撤权（入队与消费单次推进 `globalInteractionEpoch`）、单设备窗关闭/恢复不重置会话与计数、拖窗/缩放 0 控制写入、按窗按 `presentationID` 截图与弹层槽位（`WindowModalSlot`）、独立应用级模态态（`isApplicationModalPresented`）、首击连击抑制与 B 恢复待呈现冻结幂等；`OfflineWorkspaceEventCoordinator` 为入队事件绑定作用域令牌并同步抢占失效；`OfflineZeroSideEffectGateway` 硬隔离真机枚举、外部驱动与真实账本回收 |
 | 设备注册表 (`DeviceRegistry`) | 使用稳定的内部设备 ID 关联发现记录。USB 与无线地址可变，禁止仅凭设备名称或列表位置合并 |
 | 设备会话 (`DeviceSession`) | 每台设备独立管理连接、能力、代次、单调授权序号（与撤权同锁原子分配）、真实呈现凭据（`PresentationReceipt`）、生产端 `expectedGeometryID` 一致性（拒绝在途旧方向帧）与 `snapshotLock` 单调保护（旧快照绝不覆盖更新的同步撤权或新绑定）。换机、重绑、旋转或重连时清空呈现凭据并递增代次 |
-| 视频管线 (`Media`) | 协议适配器解析视频，VideoToolbox 按序解码，Metal 严格区分 `producedAt`、`submittedAt` 与源自 `MTLDrawable.presentedTime` 的 `presentedAt`（不可用时保持 `nil` 并由门禁拒绝，绝不伪造上屏时间），按 `(generation, binding, frameID)` 唯一帧去重并在冻结期零上报 |
+| 视频管线 (`Media`) | 协议适配器解析视频，VideoToolbox 按序解码，离线合成器（`SyntheticFrameGenerator`）默认以 `.realisticPhone` 复用同源壁纸与示例图呈现自然手机画面及真实点击回显，Metal 严格区分 `producedAt`、`submittedAt` 与源自 `MTLDrawable.presentedTime` 的 `presentedAt`（不可用时保持 `nil` 并由门禁拒绝，绝不伪造上屏时间），按 `(generation, binding, frameID)` 唯一帧去重并在冻结期零上报 |
 | 输入路由与串行临界区 (`InputRouter` / `DeviceInputExecutor`) | 按下固定目标、绑定、代次、几何、操作者及授权序号；`AtomicInputPermitBox` 临界区锁严格串行化最终校验、同步写入与撤权，消除 TOCTOU；仅投屏在分发层阻断 |
 | 外部进程监管 (`ProcessSupervisor`) | 统一管理未来真机阶段的子进程组、持久化账本与重启限流；离线演示模式不激活真实账本回收 |
 
-控制台与画面窗口共享同一份会话状态，各窗口独立维护浏览、缩放与单机状态，同一时刻全应用仅允许一个明确的输入目标。窗口不直接启动外部进程。
+独立浅色控制台与各独立无边框设备窗口共享同一份会话状态，各设备窗独立维护位置、等比缩放与开闭生命周期，同一时刻全应用仅允许一个明确的输入目标。窗口不直接启动外部进程。
 
 ## 两条接入路径
 

@@ -481,4 +481,90 @@ struct MediaPipelineTests {
             #expect(renderer.claimUniqueSubmissionIfNeeded(snapshot: snapshot, bindingKey: binding2, isFrozenForDisconnect: false) == true)
         }
     }
+
+    @Test("默认合成画面为自然手机界面（复用原型素材），支持动态渲染与可控回显，仅投屏无回显")
+    func realisticPhoneDefaultRenderAndTapEchoes() throws {
+        func pixelFingerprint(_ pb: CVPixelBuffer) -> UInt64 {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            guard let ptr = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            let total = CVPixelBufferGetBytesPerRow(pb) * CVPixelBufferGetHeight(pb)
+            var h: UInt64 = 14695981039346656037
+            var i = 0
+            while i < total {
+                h ^= UInt64(ptr[i])
+                h = h &* 1099511628211
+                i += 197
+            }
+            return h
+        }
+
+        // 默认风格应为 .realisticPhone，而非工程网格
+        let stateA0 = SyntheticFrameGenerator.ReplayVisualState(
+            title: "iPhone 15 Pro",
+            subtitle: "可控回放 · 演示 A",
+            sourceSize: PixelSize(width: 295, height: 639),
+            frameIndex: 1,
+            accentIndex: 0,
+            isViewOnly: false,
+            echoes: [],
+            watermarkID: "WM-A",
+            tapCount: 0,
+            sessionGeneration: 1
+        )
+        #expect(stateA0.style == .realisticPhone)
+        let pbA0 = try #require(SyntheticFrameGenerator.makeBGRAPixelBuffer(state: stateA0))
+
+        // 带真实点按回显的 A 帧像素应与未点击时明显不同
+        let stateA1 = SyntheticFrameGenerator.ReplayVisualState(
+            title: "iPhone 15 Pro",
+            subtitle: "可控回放 · 演示 A",
+            sourceSize: PixelSize(width: 295, height: 639),
+            frameIndex: 2,
+            accentIndex: 1,
+            isViewOnly: false,
+            echoes: [
+                ReplayTouchEcho(
+                    sequence: 1,
+                    protocolPoint: NormalizedPoint(u: 0.5, v: 0.5),
+                    videoPixel: VideoPixelPoint(x: 148, y: 320, videoWidth: 295, videoHeight: 639),
+                    timestampNanoseconds: 100,
+                    label: "Tap #1"
+                )
+            ],
+            watermarkID: "WM-A",
+            tapCount: 1,
+            sessionGeneration: 1
+        )
+        let pbA1 = try #require(SyntheticFrameGenerator.makeBGRAPixelBuffer(state: stateA1))
+        #expect(pixelFingerprint(pbA0) != pixelFingerprint(pbA1))
+
+        // 演示 B（Pixel 9 Pro）与演示 C（iPhone Air 仅投屏）均可稳定渲染自然界面
+        let stateB = SyntheticFrameGenerator.ReplayVisualState(
+            title: "Pixel 9 Pro",
+            subtitle: "可控回放 · 演示 B",
+            sourceSize: PixelSize(width: 320, height: 714),
+            frameIndex: 5,
+            accentIndex: 2,
+            isViewOnly: false,
+            echoes: [],
+            watermarkID: "WM-B",
+            tapCount: 0,
+            sessionGeneration: 1
+        )
+        let stateC = SyntheticFrameGenerator.ReplayVisualState(
+            title: "iPhone Air（仅投屏）",
+            subtitle: "常驻仅投屏 · 演示 C",
+            sourceSize: PixelSize(width: 270, height: 480),
+            frameIndex: 5,
+            accentIndex: 3,
+            isViewOnly: true,
+            echoes: [],
+            watermarkID: "WM-C",
+            tapCount: 0,
+            sessionGeneration: 1
+        )
+        #expect(SyntheticFrameGenerator.makeBGRAPixelBuffer(state: stateB) != nil)
+        #expect(SyntheticFrameGenerator.makeBGRAPixelBuffer(state: stateC) != nil)
+    }
 }

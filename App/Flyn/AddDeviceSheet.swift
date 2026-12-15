@@ -38,7 +38,7 @@ struct AddDeviceSheet: View {
             .padding(14)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            Text("说明：首轮离线演示仅运行本地合成三路画面（主窗 A/B 可控、副窗 C 常驻仅投屏），真机联调将在后续独立授权阶段开启。")
+            Text("说明：首轮离线演示仅运行本地合成三路画面（1 个独立控制台浮窗 + 每屏独立无边框原生窗口，A/B 可控、C 常驻仅投屏），真机联调将在后续独立授权阶段开启。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
