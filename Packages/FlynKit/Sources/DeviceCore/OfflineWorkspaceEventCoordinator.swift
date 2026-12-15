@@ -320,8 +320,18 @@ public final class OfflineWorkspaceEventCoordinator {
         enqueue(.restoreAllDeviceWindows)
     }
 
-    public func dispatchWindowMoveOrResize(deviceID: UUID, isResize: Bool, newScale: Double? = nil) {
-        controller.notifyWindowMoveOrResize(deviceID: deviceID, isResize: isResize, newScale: newScale)
+    public func dispatchWindowMoveOrResize(
+        deviceID: UUID,
+        isResize: Bool,
+        manualFrame: CGRect? = nil,
+        newScale: Double? = nil
+    ) {
+        controller.notifyWindowMoveOrResize(
+            deviceID: deviceID,
+            isResize: isResize,
+            manualFrame: manualFrame,
+            newScale: newScale
+        )
         onStateDidChange?()
     }
 

@@ -637,12 +637,23 @@ final class WorkspaceViewModel {
         coordinator.dispatchRestoreAllDeviceWindows()
     }
 
-    func notifyWindowMoved(deviceID: UUID) {
-        coordinator.dispatchWindowMoveOrResize(deviceID: deviceID, isResize: false, newScale: nil)
+    func notifyWindowMoved(deviceID: UUID, manualFrame: CGRect? = nil) {
+        coordinator.dispatchWindowMoveOrResize(
+            deviceID: deviceID,
+            isResize: false,
+            manualFrame: manualFrame,
+            newScale: nil
+        )
     }
 
-    func notifyWindowResized(deviceID: UUID, newScale: Double) {
-        coordinator.dispatchWindowMoveOrResize(deviceID: deviceID, isResize: true, newScale: newScale)
+    func notifyWindowResized(deviceID: UUID, manualFrame: CGRect? = nil) {
+        // ① 窗口几何缩放与用户内容缩放彻底分离：仅持久化手动窗口几何并撤销旧呈现/输入权，绝不改写内容 zoomScale。
+        coordinator.dispatchWindowMoveOrResize(
+            deviceID: deviceID,
+            isResize: true,
+            manualFrame: manualFrame,
+            newScale: nil
+        )
     }
 
     func setWorkspaceLayoutMode(_ mode: WorkspaceLayoutMode) {

@@ -790,6 +790,8 @@ public final class OfflineWorkspaceController {
     public private(set) var areCaptionsVisible: Bool = true
     /// 控制台每页排版容量配置（支持 3 或 4 台/页，绝不伪造不存在的设备）。
     public private(set) var pageCapacity: Int = 4
+    /// 用户手动拖动或等比缩放后保留的设备窗实时工作区几何（③：开关 Option/显名/切焦点绝不重置，仅显式切布局模式或重排时清除）。
+    public private(set) var manualDeviceFrames: [UUID: CGRect] = [:]
     public private(set) var activeModalsByWindow: [WorkspaceWindowID: ActiveModalPresentation] = [:]
     public private(set) var windowModalSlots: [WorkspaceWindowID: WindowModalSlot] = [
         .console: WindowModalSlot(),
@@ -1093,6 +1095,10 @@ public final class OfflineWorkspaceController {
     }
 
     /// 计算当前工作区在给定屏幕可见工作区中的真实多窗口布局（1 独立浮窗控制台 + N 独立无边框设备窗）。
+    /// - 注意（① & ③）：
+    ///   - 窗口几何与用户内容缩放彻底分离：`DeviceInput.userScale` 恒为 `1.0`，内容缩放绝不反推外窗尺寸；
+    ///   - 自动合并 `manualDeviceFrames`，确保开关 Option、切换显名或状态刷新绝不重置手动拖放/缩窗位置，
+    ///     且外部 Option HUD 基于合并后的实时设备窗坐标计算避让。
     public func computeDesktopLayout(
         screenVisibleRect: CGRect,
         consoleCustomOrigin: CGPoint? = nil
@@ -1104,7 +1110,7 @@ public final class OfflineWorkspaceController {
                 id: dev.id,
                 displayAspectRatio: size.aspectRatio,
                 isOpen: winState.isOpen,
-                userScale: winState.zoomScale
+                userScale: 1.0
             )
         }
         let precisionDeviceID: UUID? = {
@@ -1124,7 +1130,8 @@ public final class OfflineWorkspaceController {
             isConsoleCollapsed: isConsoleCollapsed,
             captionsVisible: areCaptionsVisible || isShiftPressed,
             precisionOverlayDeviceID: precisionDeviceID,
-            consoleCustomOrigin: consoleCustomOrigin
+            consoleCustomOrigin: consoleCustomOrigin,
+            manualDeviceFrames: manualDeviceFrames
         )
     }
 
@@ -1678,24 +1685,38 @@ public final class OfflineWorkspaceController {
         }
     }
 
-    /// 恢复所有已关闭的独立设备窗口（控制台顶部按钮）。
+    /// 恢复所有已关闭的独立设备窗口（控制台顶部按钮），并清除旧手动覆盖以重新规整排布。
     public func restoreAllDeviceWindows() async {
+        clearManualDeviceFrames()
         for dev in devices where !isDeviceWindowOpen(dev.id) {
             await reopenDeviceWindow(dev.id, isColdStart: false)
         }
     }
 
-    /// 拖窗或等比缩放独立设备窗口时的同步保护：
-    /// - 立即取消该设备窗口未完成按压并推进本窗代次，保证拖窗、缩放与导航期间 0 控制写入。
-    public func notifyWindowMoveOrResize(deviceID: UUID, isResize: Bool, newScale: Double? = nil) {
+    /// 清除所有设备窗手动位置/尺寸覆盖（仅在用户显式切布局模式、聚焦/还原或重排时调用）。
+    public func clearManualDeviceFrames() {
+        manualDeviceFrames.removeAll()
+    }
+
+    /// 拖窗或等比缩放独立设备窗口时的同步保护（① 窗口几何与内容缩放彻底分离 + ③ 持久化手动位置与尺寸）：
+    /// - 立即取消该设备窗口未完成按压并推进本窗代次，保证拖窗、缩放与导航期间 0 控制写入；
+    /// - 若提供 `manualFrame`，持久化该设备窗的自定义位置与尺寸；
+    /// - **绝不改写 `WindowViewportState.zoomScale`（内容缩放）**：窗口几何变化时画面应按 `contentZoomScale`（默认 `1.0`）
+    ///   精确铺满新视口，杜绝 80% 缩小二次缩成内框或 105% 放大边缘裁切。
+    public func notifyWindowMoveOrResize(
+        deviceID: UUID,
+        isResize: Bool,
+        manualFrame: CGRect? = nil,
+        newScale: Double? = nil
+    ) {
         let winID = WorkspaceWindowID.device(deviceID)
         windowInteractionEpochs[winID, default: 0] &+= 1
         cancelActivePress(in: winID)
-        if let newScale {
-            var state = windowState(for: winID)
-            state.zoomScale = min(1.35, max(0.65, newScale))
-            windows[winID] = state
+        if let manualFrame {
+            manualDeviceFrames[deviceID] = manualFrame
         }
+        // 注：保留 `newScale` 参数仅作调用签名兼容，但窗口拖边几何缩放严格禁止写入内容 `zoomScale`（①）。
+        _ = newScale
         if isResize {
             if let dev = device(withID: deviceID) {
                 dev.session.clearPresentationCredentialSynchronously(clearExpectedBinding: false, cancelGesture: true)
@@ -1714,6 +1735,7 @@ public final class OfflineWorkspaceController {
     public func prepareWorkspaceLayoutModeSynchronously(_ mode: WorkspaceLayoutMode) {
         globalInteractionEpoch &+= 1
         activePress = nil
+        clearManualDeviceFrames()
         if mode == .overview {
             workspaceLayoutMode = .overview
             preFocusLayoutMode = nil
@@ -1724,6 +1746,7 @@ public final class OfflineWorkspaceController {
 
     /// 切换全局屏幕级窗口排布模式（驱动所有独立无边框设备窗的 `NSWindow.frame`）。
     public func setWorkspaceLayoutMode(_ mode: WorkspaceLayoutMode) async {
+        clearManualDeviceFrames()
         let previous = workspaceLayoutMode
         workspaceLayoutMode = mode
         switch mode {
@@ -2313,21 +2336,20 @@ public final class OfflineWorkspaceController {
             await stepDeviceSelection(step: 1, in: targetWindow)
         case .zoomIn:
             if let devID = targetWindow.deviceID ?? globalInputTargetID, isDesktopMultiWindow {
-                let current = windowState(for: .device(devID)).zoomScale
-                notifyWindowMoveOrResize(deviceID: devID, isResize: true, newScale: current + 0.15)
+                // ① 主动按键内容缩放仅修改内容 zoomScale，不改动窗口几何尺寸。
+                adjustZoom(delta: 0.25, in: .device(devID))
             } else {
                 adjustZoom(delta: 0.25, in: targetWindow)
             }
         case .zoomOut:
             if let devID = targetWindow.deviceID ?? globalInputTargetID, isDesktopMultiWindow {
-                let current = windowState(for: .device(devID)).zoomScale
-                notifyWindowMoveOrResize(deviceID: devID, isResize: true, newScale: current - 0.15)
+                adjustZoom(delta: -0.25, in: .device(devID))
             } else {
                 adjustZoom(delta: -0.25, in: targetWindow)
             }
         case .zoomReset:
             if let devID = targetWindow.deviceID ?? globalInputTargetID, isDesktopMultiWindow {
-                notifyWindowMoveOrResize(deviceID: devID, isResize: true, newScale: 1.0)
+                resetZoom(in: .device(devID))
             } else {
                 resetZoom(in: targetWindow)
             }
@@ -2801,6 +2823,8 @@ public final class OfflineWorkspaceController {
     public func rotateDevice(_ deviceID: UUID) async -> FrameSnapshot? {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return nil }
         deviceInteractionEpochs[deviceID, default: 0] &+= 1
+        // 旋转改变单台设备宽高比，仅清除该设备自身的手动外框覆盖，其余设备手动位置保持不变。
+        manualDeviceFrames.removeValue(forKey: deviceID)
         let nextOrientation = devices[idx].orientation.nextClockwise
         devices[idx].orientation = nextOrientation
         invalidateActivePressIfMatches(deviceID: deviceID)
