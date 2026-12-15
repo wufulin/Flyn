@@ -18,11 +18,11 @@ struct IndependentBorderlessWindowsTests {
     }
 
     private func makeThreeDeviceRealInputs() -> [DesktopWindowLayoutEngine.DeviceInput] {
-        // 首轮默认真实三路（A iPhone 15 Pro / B Pixel 9 Pro / C iPhone Air 仅投屏）
+        // 首轮默认真实三路（A iPhone 15 Pro 590×1278 / B Pixel 9 Pro 640×1428 / C iPhone Air 仅投屏 630×1368）
         [
             DesktopWindowLayoutEngine.DeviceInput(id: UUID(), displayAspectRatio: 590.0 / 1278.0),
             DesktopWindowLayoutEngine.DeviceInput(id: UUID(), displayAspectRatio: 640.0 / 1428.0),
-            DesktopWindowLayoutEngine.DeviceInput(id: UUID(), displayAspectRatio: 540.0 / 960.0)
+            DesktopWindowLayoutEngine.DeviceInput(id: UUID(), displayAspectRatio: 630.0 / 1368.0)
         ]
     }
 
@@ -229,7 +229,7 @@ struct IndependentBorderlessWindowsTests {
 
         // 默认 3 台真实设备（不伪造第 4 台或 11 在线），起始全局输入为空
         #expect(controller.devices.count == 3)
-        #expect(controller.onlineCountSummaryText == "3 在线")
+        #expect(controller.onlineCountSummaryText == "3 台就绪")
         #expect(controller.globalInputTargetID == nil)
 
         // 绑定三台独立设备窗口画布并注入真实呈现回执
@@ -332,10 +332,10 @@ struct IndependentBorderlessWindowsTests {
         await coordinator.drainPendingEvents()
         #expect(controller.workspaceLayoutMode == WorkspaceLayoutMode.overview)
 
-        // 6. 模拟 B 掉线时控制台实时反映「2 在线 · 1 掉线」，A 不受影响
+        // 6. 模拟 B 掉线时控制台实时反映「2 就绪 · 1 掉线」，A 不受影响
         coordinator.dispatchSimulateDisconnect(deviceID: devB.id)
         await coordinator.drainPendingEvents()
-        #expect(controller.onlineCountSummaryText == "2 在线 · 1 掉线")
+        #expect(controller.onlineCountSummaryText == "2 就绪 · 1 掉线")
         #expect(controller.sideEffectGateway.counters.totalExecutedSideEffects == 0)
     }
 }

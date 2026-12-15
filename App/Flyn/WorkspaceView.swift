@@ -47,42 +47,48 @@ private struct WindowDragHandleRepresentable: NSViewRepresentable {
     func updateNSView(_ nsView: DragHandleNSView, context: Context) {}
 }
 
-/// 翎幕 Flyn 叠翼矢量图标（保留原型品牌视觉识别）。
+/// 翎幕 Flyn 叠翼品牌图标：优先复用仓库打包的 `FlynMark.png` 原生品牌素材，仅在无资源包预览环境回退矢量叠翼。
 struct FlynStackedWingIcon: View {
     let size: CGFloat
 
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.06, green: 0.45, blue: 0.94),
-                            Color(red: 0.16, green: 0.66, blue: 0.98)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            Path { p in
-                let s = size
-                p.move(to: CGPoint(x: s * 0.22, y: s * 0.68))
-                p.addLine(to: CGPoint(x: s * 0.56, y: s * 0.24))
-                p.addLine(to: CGPoint(x: s * 0.78, y: s * 0.36))
-                p.addLine(to: CGPoint(x: s * 0.44, y: s * 0.76))
-                p.closeSubpath()
-            }
-            .fill(Color.white.opacity(0.95))
+    @MainActor
+    private static let bundledMarkImage: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "FlynMark", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
 
-            Path { p in
-                let s = size
-                p.move(to: CGPoint(x: s * 0.34, y: s * 0.76))
-                p.addLine(to: CGPoint(x: s * 0.66, y: s * 0.42))
-                p.addLine(to: CGPoint(x: s * 0.80, y: s * 0.52))
-                p.addLine(to: CGPoint(x: s * 0.52, y: s * 0.82))
-                p.closeSubpath()
+    var body: some View {
+        Group {
+            if let img = Self.bundledMarkImage {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else {
+                ZStack {
+                    Path { p in
+                        let s = size
+                        p.move(to: CGPoint(x: s * 0.16, y: s * 0.72))
+                        p.addLine(to: CGPoint(x: s * 0.54, y: s * 0.18))
+                        p.addLine(to: CGPoint(x: s * 0.82, y: s * 0.34))
+                        p.addLine(to: CGPoint(x: s * 0.44, y: s * 0.80))
+                        p.closeSubpath()
+                    }
+                    .fill(Color(red: 0.06, green: 0.45, blue: 0.94))
+
+                    Path { p in
+                        let s = size
+                        p.move(to: CGPoint(x: s * 0.30, y: s * 0.82))
+                        p.addLine(to: CGPoint(x: s * 0.66, y: s * 0.38))
+                        p.addLine(to: CGPoint(x: s * 0.86, y: s * 0.50))
+                        p.addLine(to: CGPoint(x: s * 0.52, y: s * 0.88))
+                        p.closeSubpath()
+                    }
+                    .fill(Color(red: 0.32, green: 0.72, blue: 1.0).opacity(0.85))
+                }
             }
-            .fill(Color.white.opacity(0.62))
         }
         .frame(width: size, height: size)
     }
@@ -92,7 +98,7 @@ struct FlynStackedWingIcon: View {
 
 /// 独立顶层浅色半透明控制台（不与任何手机画布拼在同一容器窗内）：
 /// - 对齐用户原图视觉与几何规范：宽 248–306 pt、圆角 23 pt、内边距 12 pt、单行紧凑设备列表；
-/// - 高对比浅色外观（正文 ≥10:1，蓝底选中行纯白字 ≥5.7:1）；
+/// - 高对比浅色外观（正文 ≥10:1，浅蓝选中行 + 清晰蓝字 ≥5.5:1）；
 /// - 底部 6 个单色图标全部接入真实可用功能，绝无无效占位按钮。
 struct FloatingConsoleContentView: View {
     @Bindable var viewModel: WorkspaceViewModel
@@ -100,8 +106,10 @@ struct FloatingConsoleContentView: View {
 
     private let inkPrimary = Color(red: 0.094, green: 0.129, blue: 0.204)
     private let inkSecondary = Color(red: 0.29, green: 0.35, blue: 0.46)
+    private let selectedBlueInk = Color(red: 0.00, green: 0.34, blue: 0.78)
+    private let selectedRowFill = Color(red: 0.79, green: 0.885, blue: 0.995)
+    private let selectedRowStroke = Color(red: 0.56, green: 0.74, blue: 0.97)
     private let selectedBlueTop = Color(red: 0.047, green: 0.41, blue: 0.88)
-    private let selectedBlueBottom = Color(red: 0.10, green: 0.49, blue: 0.95)
 
     private func makeOwnedScreenshotBinding(for currentItem: CapturedScreenshotItem?) -> Binding<CapturedScreenshotItem?> {
         let callbacks = currentItem?.sheetCallbacks
@@ -259,7 +267,7 @@ struct FloatingConsoleContentView: View {
             Text("Flyn")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(inkPrimary)
-            Text("离线")
+            Text("本地回放")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Color(red: 0.14, green: 0.30, blue: 0.56))
                 .padding(.horizontal, 6)
@@ -510,18 +518,18 @@ struct FloatingConsoleContentView: View {
             HStack(spacing: 8) {
                 Image(systemName: entry.snapshot.record.platform == .iOS ? "iphone" : "smartphone")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isTarget ? Color.white : inkSecondary)
+                    .foregroundStyle(isTarget ? selectedBlueInk : inkSecondary)
                     .frame(width: 16)
 
                 Text(entry.shortName)
                     .font(.system(size: 12.5, weight: isTarget ? .semibold : .medium))
-                    .foregroundStyle(isTarget ? Color.white : inkPrimary)
+                    .foregroundStyle(isTarget ? selectedBlueInk : inkPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Spacer(minLength: 4)
 
-                // 状态短标签：单行防折行，高对比配色
+                // 状态短标签：单行防折行，高对比配色（点击计数清晰保留在控制台行）
                 if !entry.isWindowOpen {
                     Text("已关窗")
                         .font(.system(size: 10, weight: .semibold))
@@ -561,12 +569,12 @@ struct FloatingConsoleContentView: View {
                 } else {
                     Text("#\(entry.receivedTapCount)")
                         .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(isTarget ? Color.white : Color(red: 0.18, green: 0.26, blue: 0.38))
+                        .foregroundStyle(isTarget ? selectedBlueInk : Color(red: 0.18, green: 0.26, blue: 0.38))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
                             isTarget
-                                ? Color.white.opacity(0.22)
+                                ? Color.white.opacity(0.72)
                                 : Color(red: 0.86, green: 0.90, blue: 0.96),
                             in: Capsule()
                         )
@@ -574,7 +582,7 @@ struct FloatingConsoleContentView: View {
                 }
 
                 Circle()
-                    .fill(isTarget ? Color.white : statusDotColor)
+                    .fill(statusDotColor)
                     .frame(width: 7, height: 7)
             }
             .padding(.horizontal, 10)
@@ -583,27 +591,21 @@ struct FloatingConsoleContentView: View {
                 Group {
                     if isTarget {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [selectedBlueTop, selectedBlueBottom],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
+                            .fill(selectedRowFill)
                     } else if isHovered {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color.black.opacity(0.06))
+                            .fill(Color.black.opacity(0.055))
                     } else {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color.white.opacity(0.45))
+                            .fill(Color.clear)
                     }
                 }
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .strokeBorder(
-                        isTarget ? Color.white.opacity(0.24) : Color.black.opacity(0.06),
-                        lineWidth: 0.7
+                        isTarget ? selectedRowStroke : Color.clear,
+                        lineWidth: 0.8
                     )
             )
         }
@@ -638,6 +640,7 @@ struct FloatingConsoleContentView: View {
             }
         }
         .accessibilityElement(children: .combine)
+        .accessibilityValue(entry.isPermanentlyViewOnly ? "仅投屏" : "已接收 \(entry.receivedTapCount) 次点击")
         .accessibilityIdentifier("flyn.console.device.\(entry.watermarkID)")
     }
 
@@ -724,7 +727,7 @@ struct BorderlessDeviceWindowContentView: View {
                         max(18, minSide * (entry.snapshot.record.platform == .iOS ? 0.128 : 0.106))
                     )
 
-                    VStack(spacing: DesktopWindowLayoutEngine.captionSpacing) {
+                    VStack(spacing: 0) {
                         // 1. 纯手机屏幕画面区（0 内部角标/文字遮挡）
                         DeviceMetalSurfaceView(
                             windowID: windowID,
@@ -801,9 +804,9 @@ struct BorderlessDeviceWindowContentView: View {
                             y: 9
                         )
 
-                        // 2. 画外底部 24 pt 短签与拖窗区（6 pt + 24 pt = 30 pt，严格位于画面之外）
+                        // 2. 画外底部整片 30 pt 拖窗与短签区（含 6 pt 顶留白 + 24 pt 短签，整片 30 pt 均可平稳拖窗且 0 控制发送）
                         outerCaptionDragStrip(entry: entry, isTarget: isTarget)
-                            .frame(width: videoWidth, height: DesktopWindowLayoutEngine.captionSlotHeight)
+                            .frame(width: videoWidth, height: DesktopWindowLayoutEngine.bottomDragStripHeight)
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
                 }
@@ -830,14 +833,17 @@ struct BorderlessDeviceWindowContentView: View {
             || viewModel.isConsoleCollapsed
             || viewModel.isShiftPressed
 
-        ZStack {
+        ZStack(alignment: .bottom) {
+            // 整片 30 pt 画外底槽均承接拖窗，不挤占画内手势、0 控制发送
             WindowDragHandleRepresentable()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack(spacing: 5) {
                 if isTarget {
-                    Image(systemName: "cursorarrow.fill")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(Color(red: 0.48, green: 0.84, blue: 1.0))
+                    // 使用本机 macOS 实证可用的 "cursorarrow"（"cursorarrow.fill" 在 macOS 返回 nil）
+                    Image(systemName: "cursorarrow")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white)
                 } else if entry.isPermanentlyViewOnly {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 9.5, weight: .bold))
@@ -868,11 +874,6 @@ struct BorderlessDeviceWindowContentView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.48))
                         .fixedSize(horizontal: true, vertical: false)
-                } else if isTarget || entry.receivedTapCount > 0 {
-                    Text("#\(entry.receivedTapCount)")
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Color(red: 0.76, green: 0.91, blue: 1.0))
-                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.horizontal, 10)
@@ -881,17 +882,18 @@ struct BorderlessDeviceWindowContentView: View {
                 Capsule()
                     .fill(
                         isTarget
-                            ? Color(red: 0.05, green: 0.27, blue: 0.56).opacity(0.86)
-                            : Color(red: 0.063, green: 0.133, blue: 0.231).opacity(0.76)
+                            ? Color(red: 0.06, green: 0.16, blue: 0.30).opacity(0.84)
+                            : Color(red: 0.063, green: 0.133, blue: 0.231).opacity(0.74)
                     )
             )
             .overlay(
                 Capsule()
                     .strokeBorder(
-                        isTarget ? Color(red: 0.42, green: 0.78, blue: 1.0).opacity(0.65) : Color.white.opacity(0.22),
+                        isTarget ? Color.white.opacity(0.32) : Color.white.opacity(0.18),
                         lineWidth: 0.7
                     )
             )
+            .padding(.top, DesktopWindowLayoutEngine.captionSpacing)
             .opacity(shouldShowFullPill ? 1.0 : 0.0)
             .allowsHitTesting(false)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: shouldShowFullPill)
@@ -918,6 +920,7 @@ struct BorderlessDeviceWindowContentView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(entry.shortName) 拖窗与状态区")
+        .accessibilityValue(entry.isPermanentlyViewOnly ? "仅投屏" : "已接收 \(entry.receivedTapCount) 次点击")
         .accessibilityIdentifier("flyn.device.caption.\(entry.watermarkID)")
     }
 }
