@@ -31,7 +31,7 @@
 3. [ ] **建立「核心不变量 ↔ 守卫测试」映射与分层校验**
    - 范围：依赖第 1 项。在 [架构说明](../../architecture.md) 中列出只读阻断、同机核对、锁屏停发、会话代次淘汰、画面外拒点、跨设备隔离等红线及其对应的 `XCTest` 名称；确认 `DeviceCore` / `Media` / `AndroidBridge` / `AppleBridge` / `App` 依赖方向符合分层约束。
    - 验收：每条已落地的红线都能定位到具体离线测试，未自动化项显式标出。
-4. [ ] **Android USB 首屏与协议回放闭环（离线先行、真机串行）**
+4. [x] **Android USB 首屏与协议回放闭环（离线先行、真机串行）**
    - 范围：依赖第 1 项。先在 `AndroidBridge` 补齐拆包、粘包、短读、断流与协议版本不匹配的离线回放单测；再在单台授权 Android 真机上串行验证 ADB 授权、scrcpy H.264 首屏和退出后转发/子进程清理（禁止全局重启共享 `adb server`）。
    - 验收：离线协议回归全绿；真机结果脱敏记录入 `docs/validation/` 并同步更新[技术验证进度表](../../validation/README.md)。
 5. [ ] **iPhone W2 路线评审前置实测与定案**
@@ -42,6 +42,7 @@
 
 - `2026-12-15`：启用 `docs/exec-plans/active/` 作为跨会话接力清单，活跃计划严格控制在 1–2 份；W1–W2 完成后整体移入 `completed/`。
 - `2026-12-15`：新增根目录 [Makefile](../../../Makefile) 与 [scripts/check-docs.cjs](../../../scripts/check-docs.cjs)，`make check` 统一收口原型校验、全量本地文档链接检查、FlynKit 离线单测与原生无签名构建，并与 [prototype.yml](../../../.github/workflows/prototype.yml) / [native.yml](../../../.github/workflows/native.yml) 共用同一组 target；保留 `node scripts/check-prototype.cjs` 兼容入口。
+- `2026-12-15`：完成任务 4 离线协议回放单测补齐与单台授权 USB Android 真机（`PMW110`，Android 17）5/5 轮只读首屏、仅投屏阻断与退出清理无头集成验证，脱敏证据落盘至 [2026-12-15-android-usb-first-frame.md](../../validation/2026-12-15-android-usb-first-frame.md)，「USB 视频与控制」状态更新为「部分」（有控触控、桌面实窗呈现、旋转重连、无线调试与双机冲突另测）。
 
 ## 发现的问题与风险（仅末尾追加）
 
