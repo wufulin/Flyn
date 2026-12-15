@@ -77,6 +77,117 @@ public struct DesktopWindowLayoutSignature: Sendable, Equatable {
     }
 }
 
+/// 控制台瞬态状态提示的单调版本状态（`DeviceCore` 生产与 `WorkspaceViewModel` / 无头回归共用）：
+/// - 每次发布或显式清除均严格递增 `revision`；
+/// - 迟到异步回调须校验 `expectedRevision`，过期自动消失定时器须校验 `ifMatchingRevision`，
+///   严禁旧回调覆写新消息，也严禁旧定时器误清后续同文案新提示。
+public struct ConsoleStatusBannerState: Sendable, Equatable {
+    public let message: String?
+    public let revision: UInt64
+
+    public init(message: String? = nil, revision: UInt64 = 0) {
+        self.message = message
+        self.revision = revision
+    }
+}
+
+/// 控制台状态提示在竖向排版中的承载方式（生产 `FloatingConsoleContentView` 与无头逻辑模型共用）。
+public enum ConsoleStatusBannerPlacement: Sendable, Equatable {
+    /// 旧版 `4382aa3` 行为：在 `VStack` 内条件插入独立横幅行（产生 `+height + sectionSpacing = +31 pt` 垂直高度增长）。
+    case separateRow(height: CGFloat)
+    /// 修复后行为：仅替换 `consoleStatusCapacityRow` 固定高度状态槽的左侧状态文本区，右侧「每页台数」Menu 始终保留原位（提示显隐高度差 `0 pt`、工具行位移 `0 pt`）。
+    case inlineInStatusRowLeftSlot
+}
+
+/// 生产 `FloatingConsoleContentView` 竖向结构度量（单一真源：SwiftUI 视图与无头回归直接消费同一常量与核算方法）。
+public struct ConsoleVerticalLayoutMetrics: Sendable, Equatable {
+    public let padding: CGFloat
+    public let sectionSpacing: CGFloat
+    public let headerHeight: CGFloat
+    public let modeBarHeight: CGFloat
+    public let statusRowHeight: CGFloat
+    public let deviceRowHeight: CGFloat
+    public let deviceRowSpacing: CGFloat
+    public let precisionRowHeight: CGFloat
+    public let dividerHeight: CGFloat
+    public let bottomActionsHeight: CGFloat
+    public let bannerPlacement: ConsoleStatusBannerPlacement
+
+    public init(
+        padding: CGFloat,
+        sectionSpacing: CGFloat,
+        headerHeight: CGFloat,
+        modeBarHeight: CGFloat,
+        statusRowHeight: CGFloat,
+        deviceRowHeight: CGFloat,
+        deviceRowSpacing: CGFloat,
+        precisionRowHeight: CGFloat,
+        dividerHeight: CGFloat,
+        bottomActionsHeight: CGFloat,
+        bannerPlacement: ConsoleStatusBannerPlacement
+    ) {
+        self.padding = padding
+        self.sectionSpacing = sectionSpacing
+        self.headerHeight = headerHeight
+        self.modeBarHeight = modeBarHeight
+        self.statusRowHeight = statusRowHeight
+        self.deviceRowHeight = deviceRowHeight
+        self.deviceRowSpacing = deviceRowSpacing
+        self.precisionRowHeight = precisionRowHeight
+        self.dividerHeight = dividerHeight
+        self.bottomActionsHeight = bottomActionsHeight
+        self.bannerPlacement = bannerPlacement
+    }
+
+    /// 当前生产控制台使用的竖向结构度量（单源真值：仅替换 24 pt 状态槽左侧文本区，右侧每页台数 Menu 始终保留，提示显隐 0 pt 高度差与 0 pt 工具行位移）。
+    public static let production = ConsoleVerticalLayoutMetrics(
+        padding: DesktopWindowLayoutEngine.consolePadding,
+        sectionSpacing: 8,
+        headerHeight: 24,
+        modeBarHeight: 34,
+        statusRowHeight: 24,
+        deviceRowHeight: 35,
+        deviceRowSpacing: 4,
+        precisionRowHeight: 22,
+        dividerHeight: 1,
+        bottomActionsHeight: 30,
+        bannerPlacement: .inlineInStatusRowLeftSlot
+    )
+}
+
+/// 控制台竖向排版与底部工具行坐标的离线几何模型核算结果（纯布局公式核算，不等同于真实 AppKit 窗口内 `NSHostingController` 实测）。
+public struct ConsoleVerticalLayoutSnapshot: Sendable, Equatable {
+    public let nominalWindowHeight: CGFloat
+    public let contentRequiredHeight: CGFloat
+    /// 布局公式核算的有效窗口高度：`max(nominalWindowHeight, contentRequiredHeight)`（纯公式下界估算，实窗行为仍须实窗复核）。
+    public let effectiveWindowHeight: CGFloat
+    public let statusRowMinY: CGFloat
+    public let statusRowHeight: CGFloat
+    public let preservesPageCapacityMenuSlot: Bool
+    public let deviceListMinY: CGFloat
+    public let bottomToolbarMinY: CGFloat
+
+    public init(
+        nominalWindowHeight: CGFloat,
+        contentRequiredHeight: CGFloat,
+        effectiveWindowHeight: CGFloat,
+        statusRowMinY: CGFloat,
+        statusRowHeight: CGFloat,
+        preservesPageCapacityMenuSlot: Bool,
+        deviceListMinY: CGFloat,
+        bottomToolbarMinY: CGFloat
+    ) {
+        self.nominalWindowHeight = nominalWindowHeight
+        self.contentRequiredHeight = contentRequiredHeight
+        self.effectiveWindowHeight = effectiveWindowHeight
+        self.statusRowMinY = statusRowMinY
+        self.statusRowHeight = statusRowHeight
+        self.preservesPageCapacityMenuSlot = preservesPageCapacityMenuSlot
+        self.deviceListMinY = deviceListMinY
+        self.bottomToolbarMinY = bottomToolbarMinY
+    }
+}
+
 /// 完整桌面多窗口排版结果：1 个独立浅色半透明控制台窗口 + N 个独立无边框设备窗口 + 可选外部独立 Option HUD 浮窗。
 public struct DesktopWindowLayout: Sendable, Equatable {
     public let screenVisibleRect: CGRect
@@ -173,6 +284,57 @@ public enum DesktopWindowLayoutEngine {
         let toolsH: CGFloat = 50
         let total = headerH + modeBarH + statusRowH + listH + coordH + toolsH + 10
         return min(max(248, total), max(248, maxScreenHeight - 42)).rounded()
+    }
+
+    /// 核算 `FloatingConsoleContentView` 在有/无 `statusBanner` 下的真实垂直内容需求高度、托管窗高与底部工具行 Y 坐标。
+    public static func consoleVerticalLayout(
+        deviceCount: Int,
+        showsCoordinateLine: Bool,
+        hasStatusBanner: Bool,
+        maxScreenHeight: CGFloat,
+        metrics: ConsoleVerticalLayoutMetrics = .production
+    ) -> ConsoleVerticalLayoutSnapshot {
+        let visibleRows = min(max(1, deviceCount), 6)
+        let nominal = consoleAdaptiveHeight(
+            deviceCount: deviceCount,
+            showsCoordinateLine: showsCoordinateLine,
+            maxScreenHeight: maxScreenHeight
+        )
+        let spacing = metrics.sectionSpacing
+        var y = metrics.padding
+        y += metrics.headerHeight + spacing
+        y += metrics.modeBarHeight + spacing
+        let statusRowMinY = y
+        y += metrics.statusRowHeight + spacing
+        let deviceListMinY = y
+        let deviceListHeight = CGFloat(visibleRows) * metrics.deviceRowHeight
+            + CGFloat(max(0, visibleRows - 1)) * metrics.deviceRowSpacing
+        y += deviceListHeight + spacing
+        if showsCoordinateLine {
+            y += metrics.precisionRowHeight + spacing
+        }
+        if hasStatusBanner {
+            switch metrics.bannerPlacement {
+            case .separateRow(let bannerHeight):
+                y += bannerHeight + spacing
+            case .inlineInStatusRowLeftSlot:
+                break
+            }
+        }
+        y += metrics.dividerHeight + spacing
+        let bottomToolbarMinY = y
+        y += metrics.bottomActionsHeight + metrics.padding
+        let required = y.rounded()
+        return ConsoleVerticalLayoutSnapshot(
+            nominalWindowHeight: nominal,
+            contentRequiredHeight: required,
+            effectiveWindowHeight: max(nominal, required),
+            statusRowMinY: statusRowMinY,
+            statusRowHeight: metrics.statusRowHeight,
+            preservesPageCapacityMenuSlot: true,
+            deviceListMinY: deviceListMinY,
+            bottomToolbarMinY: bottomToolbarMinY
+        )
     }
 
     /// 计算 1 个独立浮窗控制台 + N 个独立无边框设备窗口 + 可选外部 Option HUD 在屏幕工作区中的真实 `frame`。

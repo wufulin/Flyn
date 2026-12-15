@@ -317,6 +317,7 @@ public final class OfflineWorkspaceEventCoordinator {
     }
 
     public func dispatchRestoreAllDeviceWindows() {
+        controller.prepareRestoreAllDeviceWindowsSynchronously()
         enqueue(.restoreAllDeviceWindows)
     }
 

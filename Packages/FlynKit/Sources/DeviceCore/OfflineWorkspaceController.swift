@@ -813,7 +813,62 @@ public final class OfflineWorkspaceController {
     public var isOptionPressed: Bool = false
     public var isShiftPressed: Bool = false
     public var activeInspection: PrecisionInspection? = nil
-    public private(set) var lastStatusMessage: String? = nil
+    /// 控制台瞬态状态提示的单调版本权威状态（`WorkspaceViewModel` 与无头回归共用，严防旧回调/旧定时器覆写或误清）。
+    public private(set) var consoleStatusBanner = ConsoleStatusBannerState()
+    private var isSyncingConsoleBanner: Bool = false
+    public private(set) var lastStatusMessage: String? = nil {
+        didSet {
+            guard !isSyncingConsoleBanner else { return }
+            if let message = lastStatusMessage {
+                let nextRevision = consoleStatusBanner.revision &+ 1
+                consoleStatusBanner = ConsoleStatusBannerState(message: message, revision: nextRevision)
+            } else if consoleStatusBanner.message != nil {
+                let nextRevision = consoleStatusBanner.revision &+ 1
+                consoleStatusBanner = ConsoleStatusBannerState(message: nil, revision: nextRevision)
+            }
+        }
+    }
+
+    /// 发布控制台状态提示并严格递增单调序号；若携带 `expectedRevision` 与当前序号不一致，拒绝迟到旧回调覆写。
+    @discardableResult
+    public func publishConsoleStatusBanner(
+        _ message: String,
+        expectedRevision: UInt64? = nil
+    ) -> UInt64? {
+        if let expectedRevision, expectedRevision != consoleStatusBanner.revision {
+            return nil
+        }
+        let nextRevision = consoleStatusBanner.revision &+ 1
+        isSyncingConsoleBanner = true
+        consoleStatusBanner = ConsoleStatusBannerState(message: message, revision: nextRevision)
+        lastStatusMessage = message
+        isSyncingConsoleBanner = false
+        return nextRevision
+    }
+
+    /// 清除控制台状态提示；若携带 `ifMatchingRevision` 与当前序号不一致，拒绝过期定时器误清后续新提示。
+    @discardableResult
+    public func clearConsoleStatusBanner(ifMatchingRevision revision: UInt64? = nil) -> Bool {
+        if let revision, revision != consoleStatusBanner.revision {
+            return false
+        }
+        guard consoleStatusBanner.message != nil || lastStatusMessage != nil else {
+            return false
+        }
+        let nextRevision = consoleStatusBanner.revision &+ 1
+        isSyncingConsoleBanner = true
+        consoleStatusBanner = ConsoleStatusBannerState(message: nil, revision: nextRevision)
+        lastStatusMessage = nil
+        isSyncingConsoleBanner = false
+        return true
+    }
+
+    /// 在「恢复全部」入队瞬间同步清理过时「已关闭」提示，消除关闭后立即恢复的残留帧。
+    public func prepareRestoreAllDeviceWindowsSynchronously() {
+        if let current = consoleStatusBanner.message, current.contains("已关闭") {
+            _ = clearConsoleStatusBanner()
+        }
+    }
 
     /// 仅供无头并发屏障测试在 `grantInputAuthorization` 异步挂起点注入确定性屏障；生产环境保持 nil。
     public var onBeforeAuthorizationAwait: (@MainActor @Sendable () async -> Void)? = nil
@@ -1664,6 +1719,9 @@ public final class OfflineWorkspaceController {
         let winID = WorkspaceWindowID.device(deviceID)
         var state = windowState(for: winID)
         if state.isOpen {
+            if !isColdStart, let current = consoleStatusBanner.message, current.contains("已关闭") {
+                _ = clearConsoleStatusBanner()
+            }
             return
         }
 
@@ -1706,8 +1764,17 @@ public final class OfflineWorkspaceController {
     public func restoreAllDeviceWindows() async {
         clearManualDeviceFrames()
         explicitLayoutActionRevision &+= 1
+        var restoredNames: [String] = []
         for dev in devices where !isDeviceWindowOpen(dev.id) {
             await reopenDeviceWindow(dev.id, isColdStart: false)
+            restoredNames.append(dev.shortName)
+        }
+        if restoredNames.count == 1 {
+            _ = publishConsoleStatusBanner("已恢复 \(restoredNames[0]) 独立窗口")
+        } else if restoredNames.count > 1 {
+            _ = publishConsoleStatusBanner("已恢复 \(restoredNames.count) 个独立窗口")
+        } else if let current = consoleStatusBanner.message, current.contains("已关闭") {
+            _ = clearConsoleStatusBanner()
         }
     }
 

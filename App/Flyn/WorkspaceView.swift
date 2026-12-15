@@ -211,14 +211,18 @@ struct FloatingConsoleContentView: View {
         .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 8)
     }
 
+    private var consoleMetrics: ConsoleVerticalLayoutMetrics {
+        .production
+    }
+
     private var expandedConsoleCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: consoleMetrics.sectionSpacing) {
             consoleHeaderRow
             consoleModeSegmentedBar
             consoleStatusCapacityRow
 
-            // 4. 单行紧凑设备列表（按真实设备渲染，蓝底白字高亮目标，仅投屏 C 绝不断词）
-            VStack(spacing: 5) {
+            // 4. 单行紧凑设备列表（按真实设备渲染，浅蓝胶囊高对比选中，仅投屏 C 绝不断词）
+            VStack(spacing: consoleMetrics.deviceRowSpacing) {
                 ForEach(viewModel.devices) { entry in
                     consoleDeviceRow(entry)
                 }
@@ -226,25 +230,13 @@ struct FloatingConsoleContentView: View {
 
             consolePrecisionRow
 
-            // 6. 可选轻量状态提示（极简不重复）
-            if let banner = viewModel.statusBanner {
-                Text(banner)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(red: 0.12, green: 0.24, blue: 0.44))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(red: 0.88, green: 0.93, blue: 0.99), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-
             Divider()
+                .frame(height: consoleMetrics.dividerHeight)
                 .overlay(Color.black.opacity(0.08))
 
             consoleBottomActionsBar
         }
-        .padding(DesktopWindowLayoutEngine.consolePadding)
+        .padding(consoleMetrics.padding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(
             ZStack {
@@ -308,6 +300,7 @@ struct FloatingConsoleContentView: View {
             .accessibilityLabel("离线隔离审计")
             .accessibilityIdentifier("flyn.console.offlineBoundary")
         }
+        .frame(height: consoleMetrics.headerHeight)
     }
 
     private var consoleModeSegmentedBar: some View {
@@ -317,6 +310,7 @@ struct FloatingConsoleContentView: View {
             }
         }
         .padding(3)
+        .frame(height: consoleMetrics.modeBarHeight)
         .background(
             Color(red: 0.84, green: 0.87, blue: 0.92).opacity(0.78),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -357,16 +351,43 @@ struct FloatingConsoleContentView: View {
             ? Color(red: 0.85, green: 0.47, blue: 0.04)
             : Color(red: 0.09, green: 0.64, blue: 0.31)
         return HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                Text(viewModel.onlineCountSummaryText)
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(inkPrimary)
-                    .lineLimit(1)
+            if let banner = viewModel.statusBanner {
+                // 仅原位替换左侧状态文本槽：右侧「3/4 台 / 页」Menu 始终保留原位不移除不位移，固定 24 pt 单行高，0 pt 高度/工具行位移。
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(selectedBlueTop)
+                        .frame(width: 6, height: 6)
+                    Text(banner)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.08, green: 0.19, blue: 0.38))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 7)
+                .frame(maxWidth: .infinity, minHeight: consoleMetrics.statusRowHeight, maxHeight: consoleMetrics.statusRowHeight, alignment: .leading)
+                .background(
+                    Color(red: 0.86, green: 0.92, blue: 0.995),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .help(banner)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("状态提示")
+                .accessibilityValue(banner)
+                .accessibilityIdentifier("flyn.console.statusBanner")
+            } else {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                    Text(viewModel.onlineCountSummaryText)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(inkPrimary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer(minLength: 4)
+
+            // 右侧每页台数 Menu 始终常驻，绝不随 statusBanner 显隐被移除、隐藏或推挤位移。
             Menu {
                 Button("3 台 / 页") { viewModel.setPageCapacity(3) }
                 Button("4 台 / 页") { viewModel.setPageCapacity(4) }
@@ -387,6 +408,7 @@ struct FloatingConsoleContentView: View {
             .fixedSize()
             .accessibilityIdentifier("flyn.console.pageCapacity")
         }
+        .frame(maxWidth: .infinity, minHeight: consoleMetrics.statusRowHeight, maxHeight: consoleMetrics.statusRowHeight)
     }
 
     @ViewBuilder
@@ -403,7 +425,7 @@ struct FloatingConsoleContentView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
-            .frame(height: 24)
+            .frame(height: consoleMetrics.precisionRowHeight)
             .background(Color(red: 0.89, green: 0.94, blue: 1.0), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else if viewModel.isPrecisionActive(in: .console) {
             HStack(spacing: 6) {
@@ -417,7 +439,7 @@ struct FloatingConsoleContentView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
-            .frame(height: 24)
+            .frame(height: consoleMetrics.precisionRowHeight)
             .background(Color.black.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
@@ -586,7 +608,7 @@ struct FloatingConsoleContentView: View {
                     .frame(width: 7, height: 7)
             }
             .padding(.horizontal, 10)
-            .frame(height: 36)
+            .frame(height: consoleMetrics.deviceRowHeight)
             .background(
                 Group {
                     if isTarget {
@@ -656,7 +678,7 @@ struct FloatingConsoleContentView: View {
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(isActive ? Color.white : Color(red: 0.16, green: 0.22, blue: 0.32))
                 .frame(maxWidth: .infinity)
-                .frame(height: 30)
+                .frame(height: consoleMetrics.bottomActionsHeight)
                 .background(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(isActive ? selectedBlueTop : Color.black.opacity(0.045))
