@@ -14,14 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run FlynKit offline Swift 6 tests
-        run: swift test --package-path Packages/FlynKit
+        run: make test-flynkit
       - name: Build Flyn macOS app (unsigned)
-        run: |
-          xcodebuild \
-            -project Flyn.xcodeproj \
-            -scheme Flyn \
-            -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build
+        run: make build-native

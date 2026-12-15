@@ -25,7 +25,7 @@
 1. [ ] **收口并合入原生工程基线（PR #14）**
    - 范围：完成 PR #14 的最终评审与合入；合入后更新 [README.md](../../../README.md) 的原生构建/测试命令，并修正 [AGENTS.md](../../../AGENTS.md) 中「原生工程尚未创建」的表述。
    - 验收：PR #14 的 `.github/workflows/native.yml` 与 `node scripts/check-prototype.cjs` 在 `main` 上全绿；不再往该大分支继续追加新功能。
-2. [ ] **统一本地与 CI 检查入口（`Makefile` / `make check`）**
+2. [x] **统一本地与 CI 检查入口（`Makefile` / `make check`）**
    - 范围：依赖第 1 项。新增根目录 `Makefile`（或 `scripts/check.sh`），收口原型校验、本地文档链接检查和原生离线单元测试，本机提交前与 GitHub Actions 共用同一入口。
    - 验收：本机执行统一检查命令与 CI workflow 跑完全一致的步骤并全部通过。
 3. [ ] **建立「核心不变量 ↔ 守卫测试」映射与分层校验**
@@ -41,6 +41,7 @@
 ## 中途决定（仅末尾追加）
 
 - `2026-12-15`：启用 `docs/exec-plans/active/` 作为跨会话接力清单，活跃计划严格控制在 1–2 份；W1–W2 完成后整体移入 `completed/`。
+- `2026-12-15`：新增根目录 [Makefile](../../../Makefile) 与 [scripts/check-docs.cjs](../../../scripts/check-docs.cjs)，`make check` 统一收口原型校验、全量本地文档链接检查、FlynKit 离线单测与原生无签名构建，并与 [prototype.yml](../../../.github/workflows/prototype.yml) / [native.yml](../../../.github/workflows/native.yml) 共用同一组 target；保留 `node scripts/check-prototype.cjs` 兼容入口。
 
 ## 发现的问题与风险（仅末尾追加）
 
