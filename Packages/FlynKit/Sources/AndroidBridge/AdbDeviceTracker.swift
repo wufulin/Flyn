@@ -79,7 +79,13 @@ public struct AdbTrackDevicesDemuxer: Sendable {
 
         while buffer.count >= 4 {
             let headerData = buffer.prefix(4)
-            guard let headerStr = String(data: headerData, encoding: .ascii),
+            let isHexHeader = headerData.allSatisfy { byte in
+                (byte >= 0x30 && byte <= 0x39)
+                    || (byte >= 0x41 && byte <= 0x46)
+                    || (byte >= 0x61 && byte <= 0x66)
+            }
+            guard isHexHeader,
+                  let headerStr = String(data: headerData, encoding: .ascii),
                   let payloadLength = Int(headerStr, radix: 16),
                   payloadLength >= 0 else {
                 let bad = String(decoding: headerData, as: UTF8.self)

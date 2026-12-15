@@ -55,6 +55,12 @@ public final class ScrcpyInputTransport: SynchronousInputTransport, @unchecked S
     public init() {}
 
     public func attach(fileDescriptor: Int32) {
+        if fileDescriptor >= 0 {
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(fileDescriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var sendTimeout = timeval(tv_sec: 0, tv_usec: 200_000)
+            _ = Darwin.setsockopt(fileDescriptor, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
+        }
         fdLock.withLock { $0 = fileDescriptor }
     }
 
@@ -67,13 +73,14 @@ public final class ScrcpyInputTransport: SynchronousInputTransport, @unchecked S
     }
 
     public func send(_ command: VerifiedInputCommand) throws {
-        let fd = fdLock.withLock { $0 }
-        guard fd >= 0 else {
-            throw ScrcpyDriverError.protocolFailure("scrcpy 控制通道未连接")
-        }
         let packets = ScrcpyControlEncoder.encode(command: command)
-        for packet in packets {
-            try Self.writeAll(fd: fd, data: packet)
+        try fdLock.withLock { fd in
+            guard fd >= 0 else {
+                throw ScrcpyDriverError.protocolFailure("scrcpy 控制通道未连接")
+            }
+            for packet in packets {
+                try Self.writeAll(fd: fd, data: packet)
+            }
         }
     }
 
@@ -85,7 +92,7 @@ public final class ScrcpyInputTransport: SynchronousInputTransport, @unchecked S
                 let written = Darwin.send(fd, base.advanced(by: totalSent), data.count - totalSent, 0)
                 if written > 0 {
                     totalSent += written
-                } else if errno == EINTR {
+                } else if written < 0 && errno == EINTR {
                     continue
                 } else {
                     throw ScrcpyDriverError.protocolFailure("scrcpy 控制写入失败 (errno=\(errno))")
@@ -95,11 +102,13 @@ public final class ScrcpyInputTransport: SynchronousInputTransport, @unchecked S
     }
 }
 
-/// 仅在本机回环地址 `127.0.0.1` 监听的 scrcpy 反向隧道接收器。
+/// 仅在本机回环地址 `127.0.0.1` 监听的 scrcpy 反向隧道接收器（使用自唤醒管道安全中止 `poll`，杜绝 FD 复用竞态与 macOS `ENOTCONN` 挂起）。
 final class LoopbackScrcpyListener: @unchecked Sendable {
     let listenFD: Int32
     let port: UInt16
-    private let closedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let wakeupReadFD: Int32
+    private let wakeupWriteFD: Int32
+    private let fdStateLock = OSAllocatedUnfairLock<(closed: Bool, activeAccepts: Int)>(initialState: (false, 0))
 
     init() throws {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -146,19 +155,77 @@ final class LoopbackScrcpyListener: @unchecked Sendable {
             throw ScrcpyDriverError.listenerSetupFailed("listen() failed: errno=\(err)")
         }
 
+        var pipeFDs: [Int32] = [-1, -1]
+        guard Darwin.pipe(&pipeFDs) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw ScrcpyDriverError.listenerSetupFailed("pipe() failed: errno=\(err)")
+        }
+        for pfd in pipeFDs {
+            let flags = Darwin.fcntl(pfd, F_GETFL)
+            if flags >= 0 {
+                _ = Darwin.fcntl(pfd, F_SETFL, flags | O_NONBLOCK)
+            }
+        }
+
         self.listenFD = fd
         self.port = UInt16(bigEndian: boundAddr.sin_port)
+        self.wakeupReadFD = pipeFDs[0]
+        self.wakeupWriteFD = pipeFDs[1]
     }
 
     func acceptConnection(timeoutSeconds: Double) throws -> Int32 {
-        var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-        let timeoutMs = Int32(max(100, timeoutSeconds * 1000))
-        let ready = Darwin.poll(&pfd, 1, timeoutMs)
-        if ready == 0 {
-            throw ScrcpyDriverError.socketAcceptTimedOut(channel: "scrcpy-reverse")
+        let entered = fdStateLock.withLock { state -> Bool in
+            if state.closed { return false }
+            state.activeAccepts += 1
+            return true
         }
-        if ready < 0 {
-            throw ScrcpyDriverError.listenerSetupFailed("poll() failed: errno=\(errno)")
+        guard entered else {
+            throw ScrcpyDriverError.listenerSetupFailed("listener already closed")
+        }
+        defer {
+            let shouldCloseAll = fdStateLock.withLock { state -> Bool in
+                state.activeAccepts -= 1
+                return state.closed && state.activeAccepts == 0
+            }
+            if shouldCloseAll {
+                closeAllFDs()
+            }
+        }
+
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
+        while true {
+            if fdStateLock.withLock({ $0.closed }) {
+                throw ScrcpyDriverError.listenerSetupFailed("listener closed during accept")
+            }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs {
+                throw ScrcpyDriverError.socketAcceptTimedOut(channel: "scrcpy-reverse")
+            }
+            let remainingMs = Int32(max(1, min(Int64(Int32.max), Int64((deadlineNs - nowNs) / 1_000_000))))
+            var pfds = [
+                pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeupReadFD, events: Int16(POLLIN), revents: 0)
+            ]
+            let ready = pfds.withUnsafeMutableBufferPointer { buf in
+                Darwin.poll(buf.baseAddress, nfds_t(buf.count), remainingMs)
+            }
+            if ready == 0 {
+                throw ScrcpyDriverError.socketAcceptTimedOut(channel: "scrcpy-reverse")
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw ScrcpyDriverError.listenerSetupFailed("poll() failed: errno=\(errno)")
+            }
+            if pfds[1].revents != 0 || fdStateLock.withLock({ $0.closed }) {
+                throw ScrcpyDriverError.listenerSetupFailed("listener closed during accept")
+            }
+            if (pfds[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                throw ScrcpyDriverError.listenerSetupFailed("poll() listener closed (revents=\(pfds[0].revents))")
+            }
+            if (pfds[0].revents & Int16(POLLIN)) != 0 {
+                break
+            }
         }
 
         var clientAddr = sockaddr_in()
@@ -174,19 +241,29 @@ final class LoopbackScrcpyListener: @unchecked Sendable {
 
         var noDelay: Int32 = 1
         _ = Darwin.setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         return clientFD
     }
 
     func close() {
-        let shouldClose = closedLock.withLock { closed -> Bool in
-            if closed { return false }
-            closed = true
-            return true
+        let shouldCloseAll = fdStateLock.withLock { state -> Bool in
+            if state.closed { return false }
+            state.closed = true
+            // 在持锁期间写入自唤醒管道，保证 wakeupWriteFD 必然有效且毫秒级唤醒 poll()。
+            var byte: UInt8 = 1
+            _ = Darwin.write(wakeupWriteFD, &byte, 1)
+            return state.activeAccepts == 0
         }
-        if shouldClose {
-            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
-            Darwin.close(listenFD)
+        if shouldCloseAll {
+            closeAllFDs()
         }
+    }
+
+    private func closeAllFDs() {
+        Darwin.close(listenFD)
+        Darwin.close(wakeupReadFD)
+        Darwin.close(wakeupWriteFD)
     }
 
     deinit {
@@ -280,8 +357,21 @@ public actor ScrcpySessionDriver {
     private var listener: LoopbackScrcpyListener?
     private var videoFD: Int32 = -1
     private var controlFD: Int32 = -1
+    private var videoLoopStarted: Bool = false
+    private var controlLoopStarted: Bool = false
+    private var isStarting: Bool = false
     private var isStopped: Bool = false
+    private var isHeaderDelivered: Bool = false
+    private var hasInvalidatedDecoder: Bool = false
+    private var hasHandledUnexpectedInterruption: Bool = false
+    private var isApplyingViewOnly: Bool = false
+    private var desiredViewOnly: Bool?
+    private var viewOnlyWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pendingInterruptionReason: String?
+    private var activeRunID: UUID?
 
+    private let activeStreamSessionLock: OSAllocatedUnfairLock<(runID: UUID?, sessionKey: SessionKey)>
+    private let metadataStateLock = OSAllocatedUnfairLock<(seq: UInt64, lastSize: PixelSize?)>(initialState: (0, nil))
     private let videoIOQueue: DispatchQueue
     private let controlDrainQueue: DispatchQueue
 
@@ -333,6 +423,7 @@ public actor ScrcpySessionDriver {
         self.adbMonitor = adbMonitor
         self.timeline = timeline
         self.clock = clock
+        self.activeStreamSessionLock = OSAllocatedUnfairLock(initialState: (nil, initialKey))
         self.videoIOQueue = DispatchQueue(label: "com.flyn.android.video.\(record.id.uuidString)", qos: .userInteractive)
         self.controlDrainQueue = DispatchQueue(label: "com.flyn.android.control.\(record.id.uuidString)", qos: .utility)
     }
@@ -340,43 +431,67 @@ public actor ScrcpySessionDriver {
     /// 推送 `scrcpy-server`、建立独立反向隧道、启动服务端并接通视频与控制连接。
     public func start() async throws -> ScrcpyStartReport {
         try ScrcpyStreamDemuxer.validateServerVersion(configuration.serverVersion)
-        isStopped = false
+        guard !isStarting, activeRunID == nil, !hasInvalidatedDecoder else {
+            throw ScrcpyDriverError.protocolFailure("scrcpy 会话已在运行或已销毁，不支持重复启动")
+        }
 
-        let currentSession = await session.currentSessionKey()
-        let isViewOnly = session.currentSnapshot.isViewOnly
+        isStarting = true
+        defer { isStarting = false }
+
+        let runID = UUID()
+        // 同步读取同一份快照并在零 await 临界段内原子初始化 runID 与 trackedKey，
+        // 消除启动期并发 setViewOnly 导致的代次倒退覆写。
+        let initialSnapshot = session.currentSnapshot
+        let currentSession = initialSnapshot.session
+        let isViewOnly = initialSnapshot.isViewOnly
+
+        activeRunID = runID
+        isStopped = false
+        isHeaderDelivered = false
+        videoLoopStarted = false
+        controlLoopStarted = false
+        hasHandledUnexpectedInterruption = false
+        pendingInterruptionReason = nil
+        activeStreamSessionLock.withLock { $0 = (runID, currentSession) }
+        metadataStateLock.withLock { $0 = (0, nil) }
+        // 若 start() 之前已通过 setViewOnly(true) 等路径推进过代次，同步对齐解码器代次防止永久拒帧。
+        decoder.reset(for: currentSession)
+
         let serial = identity.unsafeRawValue
 
-        // 1. 推送匹配版本的 scrcpy-server 到目标设备临时目录。
-        let pushResult = try await adbExecutor.run(
-            adbPath: configuration.adbPath,
-            arguments: ["-s", serial, "push", configuration.scrcpyServerPath, configuration.remoteServerPath]
-        )
-        guard pushResult.status == 0 else {
-            throw ScrcpyDriverError.adbCommandFailed(step: "push scrcpy-server", detail: pushResult.stderr)
-        }
-
-        // 2. 在本机回环地址 127.0.0.1 分配临时端口并创建本会话专属 reverse 规则。
-        let loopbackListener = try LoopbackScrcpyListener()
-        self.listener = loopbackListener
-
-        let scid = UInt32.random(in: 1...0x7FFF_FFFF)
-        let scidHex = String(format: "%08x", scid)
-        let socketName = "scrcpy_\(scidHex)"
-        let reverseSpec = "localabstract:\(socketName)"
-        let tcpSpec = "tcp:\(loopbackListener.port)"
-
-        let reverseResult = try await adbExecutor.run(
-            adbPath: configuration.adbPath,
-            arguments: ["-s", serial, "reverse", reverseSpec, tcpSpec]
-        )
-        guard reverseResult.status == 0 else {
-            loopbackListener.close()
-            self.listener = nil
-            throw ScrcpyDriverError.adbCommandFailed(step: "adb reverse", detail: reverseResult.stderr)
-        }
-        self.activeSocketName = socketName
-
         do {
+            // 1. 推送匹配版本的 scrcpy-server 到目标设备临时目录。
+            let pushResult = try await adbExecutor.run(
+                adbPath: configuration.adbPath,
+                arguments: ["-s", serial, "push", configuration.scrcpyServerPath, configuration.remoteServerPath]
+            )
+            try ensureStillActive(runID: runID)
+            guard pushResult.status == 0 else {
+                throw ScrcpyDriverError.adbCommandFailed(step: "push scrcpy-server", detail: pushResult.stderr)
+            }
+
+            // 2. 在本机回环地址 127.0.0.1 分配临时端口并创建本会话专属 reverse 规则。
+            let loopbackListener = try LoopbackScrcpyListener()
+            self.listener = loopbackListener
+
+            let scid = UInt32.random(in: 1...0x7FFF_FFFF)
+            let scidHex = String(format: "%08x", scid)
+            let socketName = "scrcpy_\(scidHex)"
+            let reverseSpec = "localabstract:\(socketName)"
+            let tcpSpec = "tcp:\(loopbackListener.port)"
+
+            let reverseResult = try await adbExecutor.run(
+                adbPath: configuration.adbPath,
+                arguments: ["-s", serial, "reverse", reverseSpec, tcpSpec]
+            )
+            if reverseResult.status == 0 {
+                self.activeSocketName = socketName
+            }
+            try ensureStillActive(runID: runID)
+            guard reverseResult.status == 0 else {
+                throw ScrcpyDriverError.adbCommandFailed(step: "adb reverse", detail: reverseResult.stderr)
+            }
+
             // 3. 经 ProcessSupervisor 启动手机端 scrcpy-server（首版关闭音频，仅投屏时关闭控制）。
             let codecArg = configuration.videoCodec == .hevc ? "h265" : "h264"
             let serverArgs = [
@@ -412,23 +527,32 @@ public actor ScrcpySessionDriver {
                 launchSpec,
                 onUnexpectedExit: { [weak self] _, exitCode in
                     Task {
-                        await self?.handleServerUnexpectedExit(exitCode: exitCode)
+                        await self?.handleUnexpectedInterruption(
+                            reason: "scrcpy-server 异常退出（状态码 \(exitCode)）",
+                            runID: runID
+                        )
                     }
                 }
             )
             self.processEntryID = spawned.entry.id
+            try ensureStillActive(runID: runID)
 
             // 4. 按协议顺序接收视频连接与双向控制连接。
             let acceptTimeout = configuration.acceptTimeoutSeconds
             let vFD = try await acceptOnBackground(listener: loopbackListener, timeout: acceptTimeout)
             self.videoFD = vFD
+            try ensureStillActive(runID: runID)
 
             var cFD: Int32 = -1
             if !isViewOnly {
                 cFD = try await acceptOnBackground(listener: loopbackListener, timeout: acceptTimeout)
                 self.controlFD = cFD
-                inputTransport.attach(fileDescriptor: cFD)
-                startControlDrainLoop(fd: cFD)
+                try ensureStillActive(runID: runID)
+                if !session.currentSnapshot.isViewOnly {
+                    inputTransport.attach(fileDescriptor: cFD)
+                }
+                controlLoopStarted = true
+                startControlDrainLoop(fd: cFD, runID: runID)
             }
 
             // 已接受必需连接后即可关闭监听套接字，不再接受其他本机连接。
@@ -436,40 +560,54 @@ public actor ScrcpySessionDriver {
             self.listener = nil
 
             // 5. 同步等待读取首部（64B 设备名 + 4B codec + 12B 初始会话分辨率），再转入持续后台解码循环。
+            videoLoopStarted = true
             let header = try await startVideoStreamAndAwaitHeader(
                 fd: vFD,
-                sessionKey: currentSession,
+                runID: runID,
                 timeoutSeconds: acceptTimeout
             )
+            try ensureStillActive(runID: runID)
+            isHeaderDelivered = true
 
             if let adbMonitor {
                 await adbMonitor.registerAndroidSession(session)
+                try ensureStillActive(runID: runID)
             }
 
             // 同步首帧元数据到 DeviceSession（后续旋转或分辨率变化也自动同步）。
-            _ = await session.acceptFrameMetadata(
-                session: currentSession,
-                frameID: 0,
-                sourceSize: header.initialSize,
-                orientation: .portrait0
-            )
-            if !isViewOnly {
+            // 若在首部刚到达后视频流立即意外中断，禁止再次开放控制态。
+            let activeKey = activeStreamSessionLock.withLock { $0.sessionKey }
+            if !isStopped && !hasHandledUnexpectedInterruption && activeRunID == runID {
+                _ = await session.acceptFrameMetadata(
+                    session: activeKey,
+                    frameID: 0,
+                    sourceSize: header.initialSize,
+                    orientation: .portrait0
+                )
+            }
+            if !isViewOnly && !session.currentSnapshot.isViewOnly && desiredViewOnly != true && !isStopped && !hasHandledUnexpectedInterruption && activeRunID == runID {
+                if cFD >= 0 && !inputTransport.isConnected {
+                    inputTransport.attach(fileDescriptor: cFD)
+                }
                 let caps = Capabilities.touchOnly(
                     keyboardReason: "Android UHID 键盘待 W7 验证",
                     textReason: "Android 中文与组合文本输入待 P3 验收"
                 )
                 await session.updateControl(state: .ready, capabilities: caps)
+                if isStopped || hasHandledUnexpectedInterruption || activeRunID != runID || session.currentSnapshot.isViewOnly || desiredViewOnly == true {
+                    inputTransport.detach()
+                }
             }
 
             return ScrcpyStartReport(
-                session: currentSession,
+                session: activeKey,
                 socketName: socketName,
                 localPort: loopbackListener.port,
                 serverDeviceName: header.deviceName,
                 codec: header.codec,
                 initialVideoSize: header.initialSize,
-                controlConnected: cFD >= 0,
-                isViewOnly: isViewOnly
+                controlConnected: cFD >= 0 && inputTransport.isConnected,
+                isViewOnly: isViewOnly || session.currentSnapshot.isViewOnly
             )
         } catch {
             _ = await stop()
@@ -477,49 +615,171 @@ public actor ScrcpySessionDriver {
         }
     }
 
-    /// 切换仅投屏（先更新许可并阻断输入，再解绑控制传输）。
+    private func ensureStillActive(runID: UUID) throws {
+        guard !isStopped, activeRunID == runID else {
+            throw ScrcpyDriverError.protocolFailure("scrcpy 会话在启动期间被停止")
+        }
+    }
+
+    /// 切换仅投屏（单飞行串行合并，彻底消除跨 Actor 乱序、代次倒退、漏重置解码器及过渡窗口吞断流）。
     public func setViewOnly(_ viewOnly: Bool) async {
-        await session.setViewOnly(viewOnly)
         if viewOnly {
             inputTransport.detach()
-        } else if controlFD >= 0 {
-            inputTransport.attach(fileDescriptor: controlFD)
-            await session.updateControl(
-                state: .ready,
-                capabilities: .touchOnly(
-                    keyboardReason: "Android UHID 键盘待 W7 验证",
-                    textReason: "Android 中文与组合文本输入待 P3 验收"
+        }
+        desiredViewOnly = viewOnly
+
+        if isApplyingViewOnly {
+            await withCheckedContinuation { continuation in
+                viewOnlyWaiters.append(continuation)
+            }
+            return
+        }
+
+        isApplyingViewOnly = true
+        defer {
+            isApplyingViewOnly = false
+            let waiters = viewOnlyWaiters
+            viewOnlyWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        while let target = desiredViewOnly {
+            desiredViewOnly = nil
+            let runIDBefore = activeRunID
+            if target {
+                inputTransport.detach()
+            }
+            await session.setViewOnly(target)
+            let updatedKey = await session.currentSessionKey()
+
+            // 若本轮挂起窗口内发生了视频断流或服务端退出，在此补做会话失效，绝不吞掉断流保护。
+            if let pendingReason = pendingInterruptionReason {
+                pendingInterruptionReason = nil
+                desiredViewOnly = nil
+                inputTransport.detach()
+                decoder.markStreamInterrupted()
+                if !isStopped, session.currentSnapshot.videoState.isReady {
+                    _ = await session.invalidateSessionAndBeginReconnect(
+                        reason: pendingReason,
+                        recoverable: true,
+                        keepVideoFrozen: true
+                    )
+                }
+                return
+            }
+
+            guard let runID = activeRunID,
+                  (runIDBefore == nil || runID == runIDBefore),
+                  !isStopped,
+                  !hasHandledUnexpectedInterruption else {
+                if target || session.currentSnapshot.isViewOnly {
+                    inputTransport.detach()
+                }
+                continue
+            }
+
+            // 只要 DeviceSession 代次推进，无论本次目标为 true 还是 false，都必须同步推进 trackedKey 并重置解码器，
+            // 防止 setViewOnly(true) 紧跟 setViewOnly(false) 时漏调 decoder.reset 造成冻屏盲控。
+            let generationAdvanced: Bool = activeStreamSessionLock.withLock { state in
+                guard state.runID == runID else { return false }
+                if updatedKey.generation > state.sessionKey.generation {
+                    state.sessionKey = updatedKey
+                    return true
+                }
+                return false
+            }
+            if generationAdvanced {
+                decoder.reset(for: updatedKey)
+            }
+
+            if desiredViewOnly != nil {
+                continue
+            }
+
+            if target || session.currentSnapshot.isViewOnly {
+                inputTransport.detach()
+            } else if controlFD >= 0 && isHeaderDelivered {
+                inputTransport.attach(fileDescriptor: controlFD)
+                await session.updateControl(
+                    state: .ready,
+                    capabilities: .touchOnly(
+                        keyboardReason: "Android UHID 键盘待 W7 验证",
+                        textReason: "Android 中文与组合文本输入待 P3 验收"
+                    )
                 )
-            )
+                if let pendingReason = pendingInterruptionReason {
+                    pendingInterruptionReason = nil
+                    desiredViewOnly = nil
+                    inputTransport.detach()
+                    decoder.markStreamInterrupted()
+                    if !isStopped, session.currentSnapshot.videoState.isReady {
+                        _ = await session.invalidateSessionAndBeginReconnect(
+                            reason: pendingReason,
+                            recoverable: true,
+                            keepVideoFrozen: true
+                        )
+                    }
+                    return
+                }
+                if isStopped || hasHandledUnexpectedInterruption || activeRunID != runID || session.currentSnapshot.isViewOnly || desiredViewOnly == true {
+                    inputTransport.detach()
+                }
+            }
         }
     }
 
     /// 优雅停止会话：关闭套接字、停止手机端进程并仅移除本会话创建的 `adb reverse`。
     @discardableResult
     public func stop() async -> ScrcpyStopReport {
+        // 在任何 await 之前同步置位终态并关闭监听/套接字，阻断挂起窗口内并发 start() 复活。
         isStopped = true
+        hasInvalidatedDecoder = true
+        isHeaderDelivered = false
+        desiredViewOnly = nil
+        pendingInterruptionReason = nil
+        activeRunID = nil
+        activeStreamSessionLock.withLock { state in
+            state.runID = nil
+        }
         inputTransport.detach()
+
+        if videoFD >= 0 {
+            let fd = videoFD
+            let started = videoLoopStarted
+            videoFD = -1
+            videoLoopStarted = false
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            if started {
+                // 延迟到 videoIOQueue 退出 recv 循环后再 close，消除多机并发 FD 复用竞态。
+                videoIOQueue.async { Darwin.close(fd) }
+            } else {
+                Darwin.close(fd)
+            }
+        }
+        if controlFD >= 0 {
+            let fd = controlFD
+            let started = controlLoopStarted
+            controlFD = -1
+            controlLoopStarted = false
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            if started {
+                controlDrainQueue.async { Darwin.close(fd) }
+            } else {
+                Darwin.close(fd)
+            }
+        }
+        listener?.close()
+        listener = nil
 
         if let adbMonitor {
             await adbMonitor.unregisterAndroidSession(deviceID: deviceID)
         }
 
-        if videoFD >= 0 {
-            _ = Darwin.shutdown(videoFD, SHUT_RDWR)
-            Darwin.close(videoFD)
-            videoFD = -1
-        }
-        if controlFD >= 0 {
-            _ = Darwin.shutdown(controlFD, SHUT_RDWR)
-            Darwin.close(controlFD)
-            controlFD = -1
-        }
-        listener?.close()
-        listener = nil
-
         if let entryID = processEntryID {
-            await supervisor.stop(entryID: entryID, forceKill: false)
             processEntryID = nil
+            await supervisor.stop(entryID: entryID, forceKill: false)
         }
 
         var reverseRemoved = false
@@ -560,7 +820,7 @@ public actor ScrcpySessionDriver {
 
     private func startVideoStreamAndAwaitHeader(
         fd: Int32,
-        sessionKey: SessionKey,
+        runID: UUID,
         timeoutSeconds: Double
     ) async throws -> ScrcpyStreamHeader {
         let decoderRef = self.decoder
@@ -569,20 +829,25 @@ public actor ScrcpySessionDriver {
         let timelineRef = self.timeline
         let devID = self.deviceID
         let queue = self.videoIOQueue
+        let streamSessionLock = self.activeStreamSessionLock
+        let metaStateLock = self.metadataStateLock
 
-        // VideoToolbox 解出真实像素尺寸变化时同步更新 DeviceSession 元数据。
-        let syncedSizeLock = OSAllocatedUnfairLock<PixelSize?>(initialState: nil)
+        // VideoToolbox 解出真实像素尺寸变化时，与 sessionSizeChanged 共用同一把原子锁分配单调序号并去重，
+        // 彻底消除拆锁反序导致的旧尺寸覆盖新尺寸与后续跳过同步问题。
         slotRef.setOnFrameAvailable { snapshot in
-            let shouldSync = syncedSizeLock.withLock { current -> Bool in
-                if current == snapshot.sourceSize { return false }
-                current = snapshot.sourceSize
-                return true
+            let streamState = streamSessionLock.withLock { $0 }
+            guard streamState.runID == runID, streamState.sessionKey == snapshot.session else { return }
+            let monotonicFrameID: UInt64? = metaStateLock.withLock { state in
+                if state.lastSize == snapshot.sourceSize { return nil }
+                state.lastSize = snapshot.sourceSize
+                state.seq &+= 1
+                return state.seq
             }
-            if shouldSync {
+            if let monotonicFrameID {
                 Task {
                     _ = await sessionRef.acceptFrameMetadata(
                         session: snapshot.session,
-                        frameID: snapshot.frameID,
+                        frameID: monotonicFrameID,
                         sourceSize: snapshot.sourceSize,
                         orientation: snapshot.orientation,
                         activeCrop: snapshot.activeCrop,
@@ -605,14 +870,23 @@ public actor ScrcpySessionDriver {
                 }
             }
 
-            queue.async {
+            queue.async { [weak self] in
                 var demuxer = ScrcpyStreamDemuxer()
                 var readBuf = [UInt8](repeating: 0, count: 65536)
+                var headerDelivered = false
+                var streamTerminationReason: String?
 
                 while true {
+                    let preState = streamSessionLock.withLock { $0 }
+                    guard preState.runID == runID else { break }
+
                     let n = readBuf.withUnsafeMutableBytes { buf in
                         Darwin.recv(fd, buf.baseAddress, buf.count, 0)
                     }
+                    let currentStreamState = streamSessionLock.withLock { $0 }
+                    guard currentStreamState.runID == runID else { break }
+                    let trackedSession = currentStreamState.sessionKey
+
                     if n > 0 {
                         let chunk = Data(readBuf[0..<n])
                         do {
@@ -620,29 +894,41 @@ public actor ScrcpySessionDriver {
                             for event in events {
                                 switch event {
                                 case .header(let header):
+                                    headerDelivered = true
                                     if let pending = headerContLock.withLock({ c -> CheckedContinuation<ScrcpyStreamHeader, Error>? in
                                         let prev = c; c = nil; return prev
                                     }) {
                                         pending.resume(returning: header)
                                     }
                                 case .sessionSizeChanged(let newSize, _):
+                                    let latestState = streamSessionLock.withLock { $0 }
+                                    guard latestState.runID == runID else { continue }
+                                    let expectedKey = latestState.sessionKey
+                                    let monotonicFrameID = metaStateLock.withLock { state -> UInt64 in
+                                        state.lastSize = newSize
+                                        state.seq &+= 1
+                                        return state.seq
+                                    }
                                     Task {
-                                        let activeKey = await sessionRef.currentSessionKey()
+                                        guard await sessionRef.currentSessionKey() == expectedKey else { return }
                                         _ = await sessionRef.acceptFrameMetadata(
-                                            session: activeKey,
-                                            frameID: (sessionRef.currentSnapshot.latestFrame?.frameID ?? 0) + 1,
+                                            session: expectedKey,
+                                            frameID: monotonicFrameID,
                                             sourceSize: newSize,
                                             orientation: .portrait0
                                         )
                                     }
                                 case .unit(let unit):
+                                    let latestState = streamSessionLock.withLock { $0 }
+                                    guard latestState.runID == runID else { continue }
                                     let activeKey = sessionRef.currentSnapshot.session
-                                    if activeKey == sessionKey {
+                                    if activeKey == latestState.sessionKey {
                                         decoderRef.enqueue(unit, for: activeKey)
                                     }
                                 }
                             }
                         } catch {
+                            streamTerminationReason = "scrcpy 视频流解析异常：\(error)"
                             if let pending = headerContLock.withLock({ c -> CheckedContinuation<ScrcpyStreamHeader, Error>? in
                                 let prev = c; c = nil; return prev
                             }) {
@@ -650,7 +936,7 @@ public actor ScrcpySessionDriver {
                             }
                             timelineRef.record(
                                 deviceID: devID,
-                                sessionGeneration: sessionKey.generation,
+                                sessionGeneration: trackedSession.generation,
                                 category: "ScrcpySessionDriver",
                                 level: .error,
                                 message: "scrcpy 视频流解析异常：\(error)"
@@ -658,10 +944,29 @@ public actor ScrcpySessionDriver {
                             break
                         }
                     } else if n == 0 {
+                        if headerDelivered {
+                            do {
+                                try demuxer.finishAndValidateEOF()
+                                streamTerminationReason = "scrcpy 视频流意外断开（EOF）"
+                            } catch {
+                                streamTerminationReason = "scrcpy 视频流中段截断（\(error)）"
+                                timelineRef.record(
+                                    deviceID: devID,
+                                    sessionGeneration: trackedSession.generation,
+                                    category: "ScrcpySessionDriver",
+                                    level: .error,
+                                    message: "scrcpy 视频流中段截断：\(error)"
+                                )
+                            }
+                        }
                         break
                     } else if errno == EINTR {
                         continue
                     } else {
+                        let recvErr = errno
+                        if headerDelivered {
+                            streamTerminationReason = "scrcpy 视频流读取中断（errno=\(recvErr)）"
+                        }
                         break
                     }
                 }
@@ -670,16 +975,22 @@ public actor ScrcpySessionDriver {
                     let prev = c; c = nil; return prev
                 }) {
                     pending.resume(throwing: ScrcpyDriverError.protocolFailure("视频流在收到首部前断开"))
+                } else if headerDelivered, let reason = streamTerminationReason {
+                    let driverRef = self
+                    Task {
+                        await driverRef?.handleUnexpectedInterruption(reason: reason, runID: runID)
+                    }
                 }
             }
         }
     }
 
     /// 持续排空控制回包（设备剪贴板与确认包），不阻塞服务端发送缓冲，也不记录剪贴板原文。
-    private func startControlDrainLoop(fd: Int32) {
+    private func startControlDrainLoop(fd: Int32, runID: UUID) {
+        let streamSessionLock = self.activeStreamSessionLock
         controlDrainQueue.async {
             var discard = [UInt8](repeating: 0, count: 4096)
-            while true {
+            while streamSessionLock.withLock({ $0.runID == runID }) {
                 let n = discard.withUnsafeMutableBytes { buf in
                     Darwin.recv(fd, buf.baseAddress, buf.count, 0)
                 }
@@ -690,14 +1001,26 @@ public actor ScrcpySessionDriver {
         }
     }
 
-    private func handleServerUnexpectedExit(exitCode: Int32) async {
-        guard !isStopped else { return }
+    /// 统一处理视频断流/解析异常与服务端意外退出。
+    /// 在任何 await 之前同步置位 `hasHandledUnexpectedInterruption` 并摘除 `inputTransport`，
+    /// 彻底消除 Actor 重入竞态导致的双次递增代次或覆盖 `stop()`。
+    private func handleUnexpectedInterruption(reason: String, runID: UUID) async {
+        guard !isStopped, activeRunID == runID, !hasHandledUnexpectedInterruption else { return }
+        hasHandledUnexpectedInterruption = true
+        isHeaderDelivered = false
         inputTransport.detach()
         decoder.markStreamInterrupted()
-        _ = await session.invalidateSessionAndBeginReconnect(
-            reason: "scrcpy-server 异常退出（状态码 \(exitCode)）",
-            recoverable: true,
-            keepVideoFrozen: true
-        )
+
+        let trackedKey = activeStreamSessionLock.withLock { $0.sessionKey }
+        if session.currentSnapshot.session == trackedKey {
+            _ = await session.invalidateSessionAndBeginReconnect(
+                reason: reason,
+                recoverable: true,
+                keepVideoFrozen: true
+            )
+        } else if isApplyingViewOnly {
+            // 单飞行 setViewOnly 循环正在推进代次但尚未回写 trackedKey，由其本轮恢复后立即补做会话失效。
+            pendingInterruptionReason = reason
+        }
     }
 }
