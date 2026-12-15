@@ -714,6 +714,7 @@ struct BorderlessDeviceWindowContentView: View {
                 let isFocusedWindow = (viewModel.activeWindowID == windowID)
                 let winState = viewModel.windowState(for: windowID)
 
+                let vm = viewModel
                 GeometryReader { proxy in
                     let videoWidth = max(1, proxy.size.width)
                     let videoHeight = max(1, proxy.size.height - DesktopWindowLayoutEngine.bottomDragStripHeight)
@@ -732,14 +733,14 @@ struct BorderlessDeviceWindowContentView: View {
                             rebindEpoch: entry.surfaceRebindEpoch,
                             zoomScale: winState.zoomScale,
                             onBindSurface: { binding, onRendererRebind in
-                                viewModel.handleSurfaceBind(
+                                vm.handleSurfaceBind(
                                     binding,
                                     windowID: windowID,
                                     onRendererRebind: onRendererRebind
                                 )
                             },
                             onFramePresented: { receipt in
-                                viewModel.handleFramePresented(receipt)
+                                vm.handleFramePresented(receipt)
                             },
                             onPointerDown: { surfaceID, point, viewport, clickCount in
                                 viewModel.handlePointerDown(
