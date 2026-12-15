@@ -210,6 +210,7 @@ iPhone   → 将变换后的归一化坐标 (u′, v′) 发送给 Indigo
 | 2026-12-15 | [路线 B 息屏与锁屏（S1–S7）](validation/2026-12-15-iphone-sleep-camera.md#息屏与锁屏专项s1s7) | 有线 1 分钟锁定基线下，S3 最低亮度零色差、S1 证实单开 DisplayService 即可阻止自动锁屏、S2 手动锁屏不断会话、S5 单次电源键 `0.88s` 点亮、S6 解锁后复用原流 `104 ms` 自动恢复并回显 `143.61 ms`、S7 正常退出与 `SIGKILL` 强杀均由设备立即释放断言并锁屏；S4 续期 16/16 但含 1 次中途误触且未落盘结果帧 | S4 全程无干预 30 分钟复测与结果帧记录、无线与原生客户端形态 |
 | 2026-12-15 | [P4 相机和麦克风冲突](validation/2026-12-15-iphone-sleep-camera.md#p4-相机与麦克风冲突双向实测闭环) | 确认系统级双向硬互斥：相机或录音占用时启流（仅视频/仅音频）均报 `code 9022`；仅开纯视频流 158s 未断流但相机无法预览、语音备忘录无法录音；正常停流释放后均立刻恢复 | 异常终止未调停流时的残留释放、路线 A（AirPlay）共存对照与客户端暂停策略 |
 | 2026-12-15 | [Android USB 只读首屏与协议回放](validation/2026-12-15-android-usb-first-frame.md) | 离线协议回放与清理单测全绿（101/101）；无头客户端集成在 `PMW110`（Android 17、`adb 37.0.1`、`scrcpy 5.0.1`）连续 5/5 轮完成 H.264 `496×1080` 首帧解码（建连中位 `492.7 ms`、首帧解码中位 `195.9 ms`、`0` 解码错）、仅投屏阻断与无残留清理，共享 `adb` 未重启 | 桌面实窗 Metal 呈现、有控触控与按键、流中旋转与重连、20 次正式验收样本、无线调试与双机/ADB 冲突 |
+| 2026-12-15 | [Android USB 桌面实窗 Metal 与 20 次只读建连（组件级实窗）](validation/2026-12-15-android-usb-desktop-metal-acceptance.md) | 离线新增按会话隔离远端 jar（`flyn-scrcpy-server-<scid>.jar`）、ADR 0004 双 Android 隔离及无线 mDNS 解析单测；组件级 `NSWindow` + `MTKView` + `MetalVideoRenderer` 实测 15/15 NV12 真实 `MTLDrawable.presentedTime`；`PMW110` 只读 USB 20 次零间隔建连首轮因 Mac 自动熄屏 7/20（验证 `presentedTime==0` 门禁拒绝与亮屏恢复），亮屏复测 20/20 通过，建连至实窗首帧 P50 `517.8 ms` / P95 `604.1 ms`、`0` 错、`0` 残留、共享 `adb` 未重启 | `Flyn.app` 四窗目视与 5 分钟稳定性、有控输入与 100 次回显、Android 无线调试真机、双机与跨版本 ADB 冲突（ADR 0004 保持「提议」） |
 
 ### 实验计划
 

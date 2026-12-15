@@ -41,9 +41,11 @@ make check-native             # 运行原生 CI 全部步骤（test-flynkit + bu
 在仓库根目录运行以下离线验证与无签名构建命令（不连接真机、不打开桌面窗口、不触碰真实会话账本；仅证明纯逻辑/无头回归，不替代真实桌面实窗验收或真机联调，分栏边界见[原生离线演示说明](docs/native-offline-demo.md#4-验证范围严格区分)）：
 
 ```sh
-# 运行 FlynKit 全部 Swift 6 离线单元测试（显式禁用 env 门控真机烟雾入口）
+# 运行 FlynKit 全部 Swift 6 离线单元测试（显式禁用 env 门控真机与桌面实窗入口）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  -u FLYN_LIVE_DESKTOP_METAL_VALIDATION -u FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  FLYN_LIVE_DESKTOP_METAL_VALIDATION=0 FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE=0 \
   swift test --package-path Packages/FlynKit
 
 # 仅运行 FLYN-006 新窗口防重入、零二次缩放与 HUD 实窗避让回归集
