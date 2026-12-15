@@ -33,10 +33,14 @@ private final class MockScrcpyServerHandle: ManagedProcessHandle, @unchecked Sen
 }
 
 private final class MockScrcpyProcessBackend: ProcessExecutionBackend, @unchecked Sendable {
-    private let onSpawn: @Sendable (ProcessLaunchSpec) -> Void
+    private let onSpawn: @Sendable (ProcessLaunchSpec, @escaping @Sendable (Int32) -> Void) -> Void
 
     init(onSpawn: @escaping @Sendable (ProcessLaunchSpec) -> Void) {
-        self.onSpawn = onSpawn
+        self.onSpawn = { spec, _ in onSpawn(spec) }
+    }
+
+    init(onSpawnWithExit: @escaping @Sendable (ProcessLaunchSpec, @escaping @Sendable (Int32) -> Void) -> Void) {
+        self.onSpawn = onSpawnWithExit
     }
 
     func launch(
@@ -45,7 +49,7 @@ private final class MockScrcpyProcessBackend: ProcessExecutionBackend, @unchecke
         onStderrLine: @escaping @Sendable (String) -> Void,
         onExit: @escaping @Sendable (Int32) -> Void
     ) throws -> any ManagedProcessHandle {
-        onSpawn(spec)
+        onSpawn(spec, onExit)
         return MockScrcpyServerHandle()
     }
 
@@ -241,6 +245,99 @@ struct AndroidBridgeTests {
         }
     }
 
+    @Test("scrcpy 5.0.1 覆盖 HEVC、跨包短读、非法尺寸、缺失初始会话包与全阶段断流 EOF")
+    func scrcpyDemuxerCoversHevcShortReadsInvalidDimensionsAndAllStageEOFs() throws {
+        // 1. HEVC + 不规则短读分片 + 空块 + clientResized=true
+        var hevcStream = makeScrcpy501Header(name: "Test-HEVC", codec: ScrcpyProtocol.codecIDH265, width: 1080, height: 2400)
+        hevcStream.append(ScrcpyStreamDemuxer.encodeSessionPacket(width: 2400, height: 1080, clientResized: true))
+        hevcStream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 42_000, isConfig: false, isKeyframe: true, payload: Data([0x00, 0x00, 0x00, 0x01, 0x26, 0x01])))
+
+        var hevcDemuxer = ScrcpyStreamDemuxer()
+        var events: [ScrcpyStreamEvent] = []
+        #expect(try hevcDemuxer.feed(Data()).isEmpty)
+        var offset = 0
+        let chunkPattern = [5, 7, 11, 3, 13]
+        var idx = 0
+        while offset < hevcStream.count {
+            let step = min(chunkPattern[idx % chunkPattern.count], hevcStream.count - offset)
+            events.append(contentsOf: try hevcDemuxer.feed(hevcStream.subdata(in: offset..<(offset + step))))
+            offset += step
+            idx += 1
+        }
+        try hevcDemuxer.finishAndValidateEOF()
+
+        #expect(events.count == 3)
+        if case .header(let header) = events[0] {
+            #expect(header.codec == .hevc && header.initialSize == PixelSize(width: 1080, height: 2400))
+        } else {
+            Issue.record("缺少 HEVC stream header")
+        }
+        if case .sessionSizeChanged(let size, let resized) = events[1] {
+            #expect(size == PixelSize(width: 2400, height: 1080) && resized == true)
+        } else {
+            Issue.record("缺少 clientResized=true 会话尺寸变更包")
+        }
+        if case .unit(let unit) = events[2] {
+            #expect(unit.codec == .hevc && unit.isKeyframe == true && unit.presentationTimestampNanoseconds == 42_000_000)
+        } else {
+            Issue.record("缺少 HEVC 关键帧")
+        }
+
+        // 2. 缺失 5.0.1 初始会话头包（bit 63 == 0）
+        var missingSession = Data(repeating: 0x50, count: 64)
+        var h264BE = ScrcpyProtocol.codecIDH264.bigEndian
+        withUnsafeBytes(of: &h264BE) { missingSession.append(contentsOf: $0) }
+        missingSession.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 0, isConfig: true, isKeyframe: false, payload: Data([0x01])))
+        var noSessionDemuxer = ScrcpyStreamDemuxer()
+        #expect(throws: ScrcpyProtocolError.expectedInitialSessionPacket) {
+            _ = try noSessionDemuxer.feed(missingSession)
+        }
+
+        // 3. 初始或中途会话尺寸非法（宽为 0 或超过 16384）
+        var zeroDimDemuxer = ScrcpyStreamDemuxer()
+        let zeroDim = makeScrcpy501Header(name: "BadDim", codec: ScrcpyProtocol.codecIDH264, width: 0, height: 1080)
+        #expect(throws: ScrcpyProtocolError.invalidSessionDimensions(width: 0, height: 1080)) {
+            _ = try zeroDimDemuxer.feed(zeroDim)
+        }
+
+        var hugeDimDemuxer = ScrcpyStreamDemuxer()
+        var hugeDim = makeScrcpy501Header(name: "GoodInit", codec: ScrcpyProtocol.codecIDH264, width: 1080, height: 2400)
+        hugeDim.append(ScrcpyStreamDemuxer.encodeSessionPacket(width: 20_000, height: 1080))
+        #expect(throws: ScrcpyProtocolError.invalidSessionDimensions(width: 20_000, height: 1080)) {
+            _ = try hugeDimDemuxer.feed(hugeDim)
+        }
+
+        // 4. 全阶段断流 EOF：codecID、initialSessionPacket、packetHeader、framePayload
+        var codecEOFDemuxer = ScrcpyStreamDemuxer()
+        _ = try codecEOFDemuxer.feed(Data(repeating: 0x42, count: 64) + Data([0x68, 0x32]))
+        #expect(throws: ScrcpyProtocolError.unexpectedEOF(stage: "codecID", pendingBytes: 2)) {
+            try codecEOFDemuxer.finishAndValidateEOF()
+        }
+
+        var initSessionEOFDemuxer = ScrcpyStreamDemuxer()
+        var partialInitSession = Data(repeating: 0x43, count: 64)
+        withUnsafeBytes(of: &h264BE) { partialInitSession.append(contentsOf: $0) }
+        partialInitSession.append(Data(repeating: 0x80, count: 5))
+        _ = try initSessionEOFDemuxer.feed(partialInitSession)
+        #expect(throws: ScrcpyProtocolError.unexpectedEOF(stage: "initialSessionPacket", pendingBytes: 5)) {
+            try initSessionEOFDemuxer.finishAndValidateEOF()
+        }
+
+        var headerEOFDemuxer = ScrcpyStreamDemuxer()
+        let validHeader = makeScrcpy501Header(name: "TruncHdr", codec: ScrcpyProtocol.codecIDH264, width: 720, height: 1280)
+        _ = try headerEOFDemuxer.feed(validHeader + Data(repeating: 0x00, count: 7))
+        #expect(throws: ScrcpyProtocolError.unexpectedEOF(stage: "packetHeader", pendingBytes: 7)) {
+            try headerEOFDemuxer.finishAndValidateEOF()
+        }
+
+        var payloadEOFDemuxer = ScrcpyStreamDemuxer()
+        let fullPacket = ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 100, isConfig: false, isKeyframe: true, payload: Data(repeating: 0xAB, count: 64))
+        _ = try payloadEOFDemuxer.feed(validHeader + fullPacket.prefix(12 + 20))
+        #expect(throws: ScrcpyProtocolError.unexpectedEOF(stage: "framePayload", pendingBytes: 20)) {
+            try payloadEOFDemuxer.finishAndValidateEOF()
+        }
+    }
+
     @Test("scrcpy 控制消息编码字节长度与像素坐标正确")
     func scrcpyControlEncoderSerializesTouchAndHome() {
         let cmd = VerifiedInputCommand(
@@ -299,6 +396,29 @@ struct AndroidBridgeTests {
         #expect(snapshots[0][1].state == .unauthorized)
         #expect(snapshots[1][0].isWireless == true && snapshots[1][0].transportKind == .wifi)
         #expect(snapshots[1][1].state == .offline)
+
+        // 粘包（一次喂完）与逐字节拆包输出完全一致。
+        var stickyDemuxer = AdbTrackDevicesDemuxer()
+        let stickySnapshots = try stickyDemuxer.feed(stream)
+        try stickyDemuxer.checkCleanEOF()
+        #expect(stickySnapshots == snapshots)
+
+        // 非法长度头、超长负载与意外 EOF 必须拦截。
+        var badHeaderDemuxer = AdbTrackDevicesDemuxer()
+        #expect(throws: AdbTrackParseError.invalidFrameLengthHeader("ZZZZ")) {
+            _ = try badHeaderDemuxer.feed(Data("ZZZZ".utf8))
+        }
+
+        var limitDemuxer = AdbTrackDevicesDemuxer(maxFrameBytes: 256)
+        #expect(throws: AdbTrackParseError.payloadExceedsLimit(512)) {
+            _ = try limitDemuxer.feed(Data("0200".utf8))
+        }
+
+        var truncatedAdbDemuxer = AdbTrackDevicesDemuxer()
+        _ = try truncatedAdbDemuxer.feed(Data("0010SER0001".utf8))
+        #expect(throws: AdbTrackParseError.unexpectedEOF(pendingBytes: 11)) {
+            try truncatedAdbDemuxer.checkCleanEOF()
+        }
     }
 
     @Test("ADR 0004：ADB server 全局重启递增全部 Android 会话代次，不干扰 iOS 会话")
@@ -470,6 +590,199 @@ struct AndroidBridgeTests {
         let commands = mockAdb.recordedCommands
         #expect(commands.contains { $0.contains("reverse") && $0.contains("--remove") && $0.contains("localabstract:\(report.socketName)") })
         #expect(!commands.contains { $0.contains("--remove-all") || $0.contains("kill-server") })
+    }
+
+    @Test("ScrcpySessionDriver 协议版本不匹配时提前拦截且不触发任何 ADB 命令")
+    func scrcpySessionDriverRejectsVersionMismatchBeforeTouchingAdb() async {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-scrcpy-ver-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let mockAdb = MockAdbExecutor()
+        let backend = MockScrcpyProcessBackend { _ in
+            Issue.record("协议版本不匹配时不应启动任何子进程")
+        }
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+        let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-VERSION-MISMATCH")
+        let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "Mock Android", transport: .usb)
+        let badConfig = ScrcpySessionConfiguration(
+            adbPath: "/usr/bin/mock-adb",
+            scrcpyServerPath: "/tmp/mock-scrcpy-server",
+            serverVersion: "4.9.0"
+        )
+
+        let driver = ScrcpySessionDriver(
+            record: record,
+            identity: identity,
+            isViewOnly: true,
+            configuration: badConfig,
+            supervisor: supervisor,
+            adbExecutor: mockAdb
+        )
+
+        await #expect(throws: ScrcpyProtocolError.serverVersionMismatch(expected: "5.0.1", actual: "4.9.0")) {
+            _ = try await driver.start()
+        }
+        #expect(mockAdb.recordedCommands.isEmpty)
+        #expect(await supervisor.runningEntries().isEmpty)
+    }
+
+    @Test("ScrcpySessionDriver 首部前断流自动回收本会话 reverse，且仅投屏启动参数关闭控制")
+    func scrcpySessionDriverCleansUpReverseOnPrematureHeaderEOF() async {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-scrcpy-eof-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let capturedShellArg = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let backend = MockScrcpyProcessBackend { spec in
+            capturedShellArg.withLock { $0 = spec.arguments.last }
+            guard let port = spec.localPorts.first else { return }
+            DispatchQueue.global().async {
+                let vFD = OfflineScrcpyFixture.connectLoopback(port: port)
+                guard vFD >= 0 else { return }
+                // 仅发送 20 字节残缺设备名后立即断流（触发首部前 EOF）。
+                let partial = Data(repeating: 0x41, count: 20)
+                partial.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = Darwin.send(vFD, base, partial.count, 0)
+                    }
+                }
+                Darwin.close(vFD)
+            }
+        }
+
+        let mockAdb = MockAdbExecutor()
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+        let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-EOF-SERIAL")
+        let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "Mock EOF", transport: .usb)
+        let config = ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server")
+
+        let driver = ScrcpySessionDriver(
+            record: record,
+            identity: identity,
+            isViewOnly: true,
+            configuration: config,
+            supervisor: supervisor,
+            adbExecutor: mockAdb
+        )
+
+        await #expect(throws: ScrcpyDriverError.protocolFailure("视频流在收到首部前断开")) {
+            _ = try await driver.start()
+        }
+
+        let shellCmd = capturedShellArg.withLock { $0 } ?? ""
+        #expect(shellCmd.contains("control=false"))
+        #expect(shellCmd.contains("audio=false"))
+        #expect(shellCmd.contains("cleanup=true"))
+
+        let commands = mockAdb.recordedCommands
+        let addedReverse = commands.first { $0.contains("reverse") && !$0.contains("--remove") }
+        let removedReverse = commands.first { $0.contains("reverse") && $0.contains("--remove") }
+        #expect(addedReverse != nil)
+        #expect(removedReverse != nil)
+        if let addedSpec = addedReverse?.first(where: { $0.hasPrefix("localabstract:scrcpy_") }),
+           let removedSpec = removedReverse?.first(where: { $0.hasPrefix("localabstract:scrcpy_") }) {
+            #expect(addedSpec == removedSpec)
+        } else {
+            Issue.record("未记录匹配的本会话 reverse 规则清理命令")
+        }
+        #expect(!commands.contains { $0.contains("--remove-all") || $0.contains("kill-server") })
+        #expect(await supervisor.runningEntries().isEmpty)
+    }
+
+    @Test("ScrcpySessionDriver 服务端异常退出时递增代次、解绑控制并拒绝后续输入")
+    func scrcpySessionDriverInvalidatesSessionOnUnexpectedServerExit() async throws {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-scrcpy-exit-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let (cfgPayload, keyPayload) = try #require(
+            OfflineScrcpyFixture.encodeAnnexBConfigAndKeyframe(size: PixelSize(width: 320, height: 640))
+        )
+        var mockVideoStream = makeScrcpy501Header(name: "Mock Crash", codec: ScrcpyProtocol.codecIDH264, width: 320, height: 640)
+        mockVideoStream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 0, isConfig: true, isKeyframe: false, payload: cfgPayload))
+        mockVideoStream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 16_666, isConfig: false, isKeyframe: true, payload: keyPayload))
+        let immutableVideoStream = mockVideoStream
+
+        let exitCallbackLock = OSAllocatedUnfairLock<(@Sendable (Int32) -> Void)?>(initialState: nil)
+        let backend = MockScrcpyProcessBackend { spec, onExit in
+            exitCallbackLock.withLock { $0 = onExit }
+            guard let port = spec.localPorts.first else { return }
+            DispatchQueue.global().async {
+                let vFD = OfflineScrcpyFixture.connectLoopback(port: port)
+                guard vFD >= 0 else { return }
+                let cFD = OfflineScrcpyFixture.connectLoopback(port: port)
+                guard cFD >= 0 else {
+                    Darwin.close(vFD)
+                    return
+                }
+                immutableVideoStream.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = Darwin.send(vFD, base, immutableVideoStream.count, 0)
+                    }
+                }
+                // 保持套接字打开直到驱动停止
+                var buf = [UInt8](repeating: 0, count: 64)
+                while Darwin.recv(cFD, &buf, buf.count, 0) > 0 {}
+                Darwin.close(cFD)
+                Darwin.close(vFD)
+            }
+        }
+
+        let mockAdb = MockAdbExecutor()
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+        let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-EXIT-SERIAL")
+        let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "Mock Exit", transport: .usb)
+        let config = ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server")
+
+        let driver = ScrcpySessionDriver(
+            record: record,
+            identity: identity,
+            isViewOnly: false,
+            configuration: config,
+            supervisor: supervisor,
+            adbExecutor: mockAdb
+        )
+
+        let report = try await driver.start()
+        for _ in 0..<40 {
+            if driver.frameSlot.readLatest() != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(driver.inputTransport.isConnected == true)
+
+        let genBefore = await driver.session.currentSessionKey().generation
+        let onExit = try #require(exitCallbackLock.withLock { $0 })
+        onExit(137)
+
+        for _ in 0..<40 {
+            let currentGen = await driver.session.currentSessionKey().generation
+            if currentGen > genBefore && !driver.inputTransport.isConnected {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let genAfter = await driver.session.currentSessionKey().generation
+        #expect(genAfter == genBefore + 1)
+        #expect(driver.inputTransport.isConnected == false)
+        #expect(driver.session.currentSnapshot.controlState.isReady == false)
+
+        let router = InputRouter()
+        router.register(session: driver.session)
+        let tapAfterExit = router.sendTap(
+            to: record.id,
+            viewPoint: CGPoint(x: 160, y: 320),
+            viewport: SurfaceViewport(boundsSize: CGSize(width: 320, height: 640))
+        )
+        #expect(!tapAfterExit.wasDispatched)
+
+        let stopReport = await driver.stop()
+        #expect(stopReport.reverseRemoved == true)
+        #expect(mockAdb.recordedCommands.contains { $0.contains("reverse") && $0.contains("--remove") && $0.contains("localabstract:\(report.socketName)") })
     }
 
     @Test(
