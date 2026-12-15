@@ -145,7 +145,7 @@ public final class CoreDeviceInputTransport: SynchronousInputTransport, @uncheck
             return ("hold", ["u": formatCoord(p.u), "v": formatCoord(p.v), "durationMs": "\(durationMs)"])
         case .home:
             return ("home", [:])
-        case .keyDown, .keyUp, .commitText:
+        case .back, .keyDown, .keyUp, .commitText:
             return nil
         }
     }

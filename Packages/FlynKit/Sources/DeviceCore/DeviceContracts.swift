@@ -446,6 +446,7 @@ public enum CapabilityName: String, Sendable, CaseIterable, Hashable, Codable {
     case drag
     case hold
     case home
+    case back
     case keyboard
     case text
 }
@@ -479,6 +480,7 @@ public struct Capabilities: Sendable, Equatable {
     public var drag: CapabilityState
     public var hold: CapabilityState
     public var home: CapabilityState
+    public var back: CapabilityState
     public var keyboard: CapabilityState
     public var text: CapabilityState
 
@@ -489,6 +491,7 @@ public struct Capabilities: Sendable, Equatable {
         drag: CapabilityState = .unavailable(reason: "未启用控制"),
         hold: CapabilityState = .unavailable(reason: "未启用控制"),
         home: CapabilityState = .unavailable(reason: "未启用控制"),
+        back: CapabilityState = .unavailable(reason: "当前平台未启用返回键"),
         keyboard: CapabilityState = .unavailable(reason: "键盘尚未接入"),
         text: CapabilityState = .unavailable(reason: "文本输入尚未接入")
     ) {
@@ -498,6 +501,7 @@ public struct Capabilities: Sendable, Equatable {
         self.drag = drag
         self.hold = hold
         self.home = home
+        self.back = back
         self.keyboard = keyboard
         self.text = text
     }
@@ -511,6 +515,7 @@ public struct Capabilities: Sendable, Equatable {
             case .drag: return drag
             case .hold: return hold
             case .home: return home
+            case .back: return back
             case .keyboard: return keyboard
             case .text: return text
             }
@@ -523,6 +528,7 @@ public struct Capabilities: Sendable, Equatable {
             case .drag: drag = newValue
             case .hold: hold = newValue
             case .home: home = newValue
+            case .back: back = newValue
             case .keyboard: keyboard = newValue
             case .text: text = newValue
             }
@@ -541,12 +547,14 @@ public struct Capabilities: Sendable, Equatable {
             drag: blocked,
             hold: blocked,
             home: blocked,
+            back: blocked,
             keyboard: blocked,
             text: blocked
         )
     }
 
     public static func touchOnly(
+        back: CapabilityState = .unavailable(reason: "当前平台不提供通用返回键"),
         keyboardReason: String = "键盘输入尚未验证",
         textReason: String = "中文与文本输入尚未验证"
     ) -> Capabilities {
@@ -557,8 +565,20 @@ public struct Capabilities: Sendable, Equatable {
             drag: .available,
             hold: .available,
             home: .available,
+            back: back,
             keyboard: .unavailable(reason: keyboardReason),
             text: .unavailable(reason: textReason)
+        )
+    }
+
+    public static func androidTouchOnly(
+        keyboardReason: String = "Android UHID 键盘待 W7 验证",
+        textReason: String = "Android 中文与组合文本输入待 P3 验收"
+    ) -> Capabilities {
+        touchOnly(
+            back: .available,
+            keyboardReason: keyboardReason,
+            textReason: textReason
         )
     }
 
@@ -570,6 +590,7 @@ public struct Capabilities: Sendable, Equatable {
             drag: .available,
             hold: .available,
             home: .available,
+            back: .available,
             keyboard: .available,
             text: .unavailable(reason: "本地回放暂未启用文本组合输入")
         )
@@ -688,6 +709,7 @@ public enum InputAction: Sendable, Equatable {
     case tap(NormalizedPoint)
     case hold(NormalizedPoint, durationMilliseconds: Int)
     case home
+    case back
     case keyDown(usage: UInt32)
     case keyUp(usage: UInt32)
     case commitText(RedactedTextPayload)
@@ -702,6 +724,8 @@ public enum InputAction: Sendable, Equatable {
             return .hold
         case .home:
             return .home
+        case .back:
+            return .back
         case .keyDown, .keyUp:
             return .keyboard
         case .commitText:
@@ -713,7 +737,7 @@ public enum InputAction: Sendable, Equatable {
         switch self {
         case .touchDown(let p), .touchMove(let p), .touchUp(let p), .tap(let p), .hold(let p, _):
             return p
-        case .touchCancel, .home, .keyDown, .keyUp, .commitText:
+        case .touchCancel, .home, .back, .keyDown, .keyUp, .commitText:
             return nil
         }
     }

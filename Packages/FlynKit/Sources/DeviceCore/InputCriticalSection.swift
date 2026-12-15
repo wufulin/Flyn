@@ -94,6 +94,8 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         let owner: InputOwner
         let authorizationSequence: UInt64
         let binding: SurfaceBindingKey?
+        var lastProtocolPoint: NormalizedPoint?
+        var lastVideoPixelPoint: VideoPixelPoint?
     }
 
     private struct QueueState {
@@ -231,14 +233,24 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                    permitBeforeRevoke.controlState.isReady,
                    (!permitBeforeRevoke.requiresExplicitAuthorization ||
                     (permitBeforeRevoke.isInputAuthorized && permitBeforeRevoke.authorizationSequence == gesture.authorizationSequence)) {
+                    let fallbackPixel: VideoPixelPoint? = gesture.lastVideoPixelPoint ?? (
+                        permitBeforeRevoke.sourceSize.isValid
+                            ? VideoPixelPoint(
+                                x: 0,
+                                y: 0,
+                                videoWidth: permitBeforeRevoke.sourceSize.width,
+                                videoHeight: permitBeforeRevoke.sourceSize.height
+                            )
+                            : nil
+                    )
                     let cancelCommand = VerifiedInputCommand(
                         session: gesture.session,
                         geometryID: gesture.geometryID,
                         gestureID: gesture.gestureID,
                         sequence: sequence,
                         action: .touchCancel,
-                        protocolPoint: nil,
-                        videoPixelPoint: nil,
+                        protocolPoint: gesture.lastProtocolPoint,
+                        videoPixelPoint: fallbackPixel,
                         authorizationSequence: gesture.authorizationSequence,
                         binding: gesture.binding
                     )
@@ -338,14 +350,33 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                     return .rejected(.transportDisconnected)
                 }
 
+                let resolvedProtocolPoint: NormalizedPoint?
+                let resolvedVideoPixelPoint: VideoPixelPoint?
+                if intent.action == .touchCancel {
+                    resolvedProtocolPoint = mapped.protocolPoint ?? state.activeGesture?.lastProtocolPoint
+                    resolvedVideoPixelPoint = mapped.videoPixel
+                        ?? state.activeGesture?.lastVideoPixelPoint
+                        ?? (currentPermit.sourceSize.isValid
+                            ? VideoPixelPoint(
+                                x: 0,
+                                y: 0,
+                                videoWidth: currentPermit.sourceSize.width,
+                                videoHeight: currentPermit.sourceSize.height
+                            )
+                            : nil)
+                } else {
+                    resolvedProtocolPoint = mapped.protocolPoint
+                    resolvedVideoPixelPoint = mapped.videoPixel
+                }
+
                 let command = VerifiedInputCommand(
                     session: intent.session,
                     geometryID: intent.geometryID,
                     gestureID: intent.gestureID,
                     sequence: intent.sequence,
                     action: intent.action,
-                    protocolPoint: mapped.protocolPoint,
-                    videoPixelPoint: mapped.videoPixel,
+                    protocolPoint: resolvedProtocolPoint,
+                    videoPixelPoint: resolvedVideoPixelPoint,
                     authorizationSequence: currentPermit.authorizationSequence,
                     binding: currentPermit.activePresentation?.binding ?? intent.expectedBinding
                 )
@@ -353,7 +384,14 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                 do {
                     // 在同一临界区锁内同步写入传输层：发送完成后才释放锁，绝不出现校验后撤权仍写入的 TOCTOU。
                     try transport.send(command)
-                    commitGestureTransitionLocked(intent: intent, permit: currentPermit, dispatchedAt: now, state: &state)
+                    commitGestureTransitionLocked(
+                        intent: intent,
+                        permit: currentPermit,
+                        protocolPoint: mapped.protocolPoint,
+                        videoPixelPoint: mapped.videoPixel,
+                        dispatchedAt: now,
+                        state: &state
+                    )
                     return .dispatched(sequence: intent.sequence)
                 } catch {
                     if intent.gestureID == nil || state.activeGesture?.gestureID == intent.gestureID {
@@ -515,7 +553,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                 }
             }
             return .success(())
-        case .tap, .hold, .home, .keyDown, .keyUp, .commitText:
+        case .tap, .hold, .home, .back, .keyDown, .keyUp, .commitText:
             return .success(())
         }
     }
@@ -523,6 +561,8 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     private func commitGestureTransitionLocked(
         intent: InputIntent,
         permit: InputPermit,
+        protocolPoint: NormalizedPoint?,
+        videoPixelPoint: VideoPixelPoint?,
         dispatchedAt: UInt64,
         state: inout QueueState
     ) {
@@ -536,8 +576,16 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                     geometryID: intent.geometryID,
                     owner: intent.owner,
                     authorizationSequence: permit.authorizationSequence,
-                    binding: permit.activePresentation?.binding ?? intent.expectedBinding
+                    binding: permit.activePresentation?.binding ?? intent.expectedBinding,
+                    lastProtocolPoint: protocolPoint,
+                    lastVideoPixelPoint: videoPixelPoint
                 )
+            }
+        case .touchMove:
+            if var active = state.activeGesture, active.gestureID == intent.gestureID {
+                if let protocolPoint { active.lastProtocolPoint = protocolPoint }
+                if let videoPixelPoint { active.lastVideoPixelPoint = videoPixelPoint }
+                state.activeGesture = active
             }
         case .touchUp, .touchCancel:
             if state.activeGesture?.gestureID == intent.gestureID {

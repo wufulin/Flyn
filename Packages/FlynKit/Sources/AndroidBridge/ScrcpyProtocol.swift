@@ -265,16 +265,26 @@ public enum ScrcpyControlEncoder {
     public static let androidKeycodeHome: Int32 = 3
     public static let androidKeycodeBack: Int32 = 4
 
+    /// scrcpy 触控指针 ID：
+    /// - `pointerIDMouse` (`-1`)：映射为 Android `SOURCE_MOUSE`；
+    /// - `pointerIDGenericFinger` (`-2`)：映射为 Android `SOURCE_TOUCHSCREEN` / `TOOL_TYPE_FINGER`，
+    ///   用于单指点按、长按与滑动，避免在触控测试页或移动端应用中退化为桌面鼠标悬停/右键菜单。
+    public static let pointerIDMouse: UInt64 = UInt64(bitPattern: -1)
+    public static let pointerIDGenericFinger: UInt64 = UInt64(bitPattern: -2)
+
+    public static let touchEventPacketLength = 32
+    public static let keycodeEventPacketLength = 14
+
     /// 编码 scrcpy 触控事件（固定 32 字节大端格式）。
     public static func encodeTouchEvent(
         action: UInt8,
-        pointerID: UInt64 = UInt64(bitPattern: -1),
+        pointerID: UInt64 = pointerIDGenericFinger,
         point: VideoPixelPoint,
         pressure: UInt16 = 0xFFFF,
-        actionButton: UInt32 = 1,
-        buttons: UInt32 = 1
+        actionButton: UInt32 = 0,
+        buttons: UInt32 = 0
     ) -> Data {
-        var data = Data(capacity: 32)
+        var data = Data(capacity: touchEventPacketLength)
         data.append(messageTypeInjectTouchEvent)
         data.append(action)
         appendBigEndian(pointerID, to: &data)
@@ -295,7 +305,7 @@ public enum ScrcpyControlEncoder {
         repeatCount: UInt32 = 0,
         metaState: UInt32 = 0
     ) -> Data {
-        var data = Data(capacity: 14)
+        var data = Data(capacity: keycodeEventPacketLength)
         data.append(messageTypeInjectKeycode)
         data.append(action)
         appendBigEndian(keycode, to: &data)
@@ -305,30 +315,37 @@ public enum ScrcpyControlEncoder {
     }
 
     /// 将已通过临界区校验的 VerifiedInputCommand 转为一条或多条 scrcpy 控制帧。
+    /// 注：Android 长按由上层经手势生命周期（`touchDown` → 锁外等待 → `touchUp`）驱动，严禁在同步临界区内睡眠（ADR 0006）。
     public static func encode(command: VerifiedInputCommand) -> [Data] {
         switch command.action {
         case .touchDown:
             guard let pixel = command.videoPixelPoint else { return [] }
-            return [encodeTouchEvent(action: androidActionDown, point: pixel, pressure: 0xFFFF, actionButton: 1, buttons: 1)]
+            return [encodeTouchEvent(action: androidActionDown, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 0)]
         case .touchMove:
             guard let pixel = command.videoPixelPoint else { return [] }
-            return [encodeTouchEvent(action: androidActionMove, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 1)]
+            return [encodeTouchEvent(action: androidActionMove, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 0)]
         case .touchUp:
             guard let pixel = command.videoPixelPoint else { return [] }
-            return [encodeTouchEvent(action: androidActionUp, point: pixel, pressure: 0, actionButton: 1, buttons: 0)]
+            return [encodeTouchEvent(action: androidActionUp, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0, actionButton: 0, buttons: 0)]
         case .touchCancel:
             let fallback = command.videoPixelPoint ?? VideoPixelPoint(x: 0, y: 0, videoWidth: 1, videoHeight: 1)
-            return [encodeTouchEvent(action: androidActionCancel, point: fallback, pressure: 0, actionButton: 0, buttons: 0)]
+            return [encodeTouchEvent(action: androidActionCancel, pointerID: pointerIDGenericFinger, point: fallback, pressure: 0, actionButton: 0, buttons: 0)]
         case .tap:
             guard let pixel = command.videoPixelPoint else { return [] }
             return [
-                encodeTouchEvent(action: androidActionDown, point: pixel, pressure: 0xFFFF, actionButton: 1, buttons: 1),
-                encodeTouchEvent(action: androidActionUp, point: pixel, pressure: 0, actionButton: 1, buttons: 0)
+                encodeTouchEvent(action: androidActionDown, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 0),
+                encodeTouchEvent(action: androidActionUp, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0, actionButton: 0, buttons: 0)
             ]
         case .home:
             return [
                 encodeKeycodeEvent(action: androidActionDown, keycode: androidKeycodeHome),
                 encodeKeycodeEvent(action: androidActionUp, keycode: androidKeycodeHome)
+            ]
+        case .back:
+            // 使用标准 INJECT_KEYCODE(AKEYCODE_BACK=4)，显式不使用 BACK_OR_SCREEN_ON，避免意外唤醒锁屏设备。
+            return [
+                encodeKeycodeEvent(action: androidActionDown, keycode: androidKeycodeBack),
+                encodeKeycodeEvent(action: androidActionUp, keycode: androidKeycodeBack)
             ]
         case .keyDown(let usage):
             return [encodeKeycodeEvent(action: androidActionDown, keycode: Int32(bitPattern: usage))]
@@ -342,5 +359,113 @@ public enum ScrcpyControlEncoder {
     private static func appendBigEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var big = value.bigEndian
         withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    }
+}
+
+/// 解码后的 scrcpy 控制消息（供离线协议回放校验与回环断言使用）。
+public enum DecodedScrcpyControlMessage: Sendable, Equatable {
+    case injectTouch(
+        action: UInt8,
+        pointerID: UInt64,
+        point: VideoPixelPoint,
+        pressure: UInt16,
+        actionButton: UInt32,
+        buttons: UInt32
+    )
+    case injectKeycode(
+        action: UInt8,
+        keycode: Int32,
+        repeatCount: UInt32,
+        metaState: UInt32
+    )
+}
+
+public enum ScrcpyControlDecodeError: Error, Sendable, Equatable {
+    case unknownMessageType(UInt8)
+    case truncatedPacket(messageType: UInt8, expectedBytes: Int, actualBytes: Int)
+}
+
+/// scrcpy 5.0.1 控制消息二进制解码器，用于严格核验字节流中的触控坐标、视频尺寸与按键序列。
+public enum ScrcpyControlDecoder {
+    public static func decodeAll(_ data: Data) throws -> [DecodedScrcpyControlMessage] {
+        var offset = data.startIndex
+        var messages: [DecodedScrcpyControlMessage] = []
+
+        while offset < data.endIndex {
+            let msgType = data[offset]
+            switch msgType {
+            case ScrcpyControlEncoder.messageTypeInjectTouchEvent:
+                let remaining = data.endIndex - offset
+                guard remaining >= ScrcpyControlEncoder.touchEventPacketLength else {
+                    throw ScrcpyControlDecodeError.truncatedPacket(
+                        messageType: msgType,
+                        expectedBytes: ScrcpyControlEncoder.touchEventPacketLength,
+                        actualBytes: remaining
+                    )
+                }
+                let action = data[offset + 1]
+                let pointerID = readUInt64BE(data, at: offset + 2)
+                let x = Int(Int32(bitPattern: readUInt32BE(data, at: offset + 10)))
+                let y = Int(Int32(bitPattern: readUInt32BE(data, at: offset + 14)))
+                let width = Int(readUInt16BE(data, at: offset + 18))
+                let height = Int(readUInt16BE(data, at: offset + 20))
+                let pressure = readUInt16BE(data, at: offset + 22)
+                let actionButton = readUInt32BE(data, at: offset + 24)
+                let buttons = readUInt32BE(data, at: offset + 28)
+                messages.append(
+                    .injectTouch(
+                        action: action,
+                        pointerID: pointerID,
+                        point: VideoPixelPoint(x: x, y: y, videoWidth: width, videoHeight: height),
+                        pressure: pressure,
+                        actionButton: actionButton,
+                        buttons: buttons
+                    )
+                )
+                offset += ScrcpyControlEncoder.touchEventPacketLength
+
+            case ScrcpyControlEncoder.messageTypeInjectKeycode:
+                let remaining = data.endIndex - offset
+                guard remaining >= ScrcpyControlEncoder.keycodeEventPacketLength else {
+                    throw ScrcpyControlDecodeError.truncatedPacket(
+                        messageType: msgType,
+                        expectedBytes: ScrcpyControlEncoder.keycodeEventPacketLength,
+                        actualBytes: remaining
+                    )
+                }
+                let action = data[offset + 1]
+                let keycode = Int32(bitPattern: readUInt32BE(data, at: offset + 2))
+                let repeatCount = readUInt32BE(data, at: offset + 6)
+                let metaState = readUInt32BE(data, at: offset + 10)
+                messages.append(
+                    .injectKeycode(
+                        action: action,
+                        keycode: keycode,
+                        repeatCount: repeatCount,
+                        metaState: metaState
+                    )
+                )
+                offset += ScrcpyControlEncoder.keycodeEventPacketLength
+
+            default:
+                throw ScrcpyControlDecodeError.unknownMessageType(msgType)
+            }
+        }
+        return messages
+    }
+
+    private static func readUInt16BE(_ data: Data, at index: Int) -> UInt16 {
+        (UInt16(data[index]) << 8) | UInt16(data[index + 1])
+    }
+
+    private static func readUInt32BE(_ data: Data, at index: Int) -> UInt32 {
+        (UInt32(data[index]) << 24)
+            | (UInt32(data[index + 1]) << 16)
+            | (UInt32(data[index + 2]) << 8)
+            | UInt32(data[index + 3])
+    }
+
+    private static func readUInt64BE(_ data: Data, at index: Int) -> UInt64 {
+        (UInt64(readUInt32BE(data, at: index)) << 32) | UInt64(readUInt32BE(data, at: index + 4))
     }
 }
