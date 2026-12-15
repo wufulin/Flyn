@@ -208,6 +208,7 @@ struct ManagedDeviceEntry: Identifiable {
     let id: UUID
     let role: DemoDeviceRole
     let watermarkID: String
+    let shortName: String
     let session: DeviceSession
     let frameSlot: LatestFrameSlot
     let producer: LocalReplayProducer
@@ -220,6 +221,7 @@ struct ManagedDeviceEntry: Identifiable {
     var recoveryPhase: DeviceRecoveryPhase
     var surfaceRebindEpoch: UInt64
     var receivedTapCount: Int
+    var isWindowOpen: Bool
 
     var isSimulatedDisconnected: Bool {
         recoveryPhase.isFrozen
@@ -242,9 +244,13 @@ final class WorkspaceViewModel {
     var devices: [ManagedDeviceEntry] = []
     var hoveredDeviceID: UUID? = nil
     var globalInputTargetID: UUID? = nil
-    var activeWindowID: WorkspaceWindowID = .main
+    var activeWindowID: WorkspaceWindowID = .console
     var mainWindowState: WindowViewportState = WindowViewportState(windowID: .main)
     var secondaryWindowState: WindowViewportState = WindowViewportState(windowID: .secondary)
+    var workspaceLayoutMode: WorkspaceLayoutMode = .tile
+    var focusedDeviceID: UUID? = nil
+    var areCaptionsVisible: Bool = true
+    var pageCapacity: Int = 4
     var isConsoleCollapsed: Bool = false
     var isPrecisionPinned: Bool = false
     var isOptionPressed: Bool = false
@@ -256,15 +262,27 @@ final class WorkspaceViewModel {
     var screenshotsByWindow: [WorkspaceWindowID: CapturedScreenshotItem] = [:]
     var offlineBoundaryWindows: Set<WorkspaceWindowID> = []
 
+    /// 供 `DesktopWindowManager` 订阅的窗口排布、独立 HUD 与前移通知回调。
+    @ObservationIgnored var onWorkspaceWindowsNeedSync: (() -> Void)?
+    @ObservationIgnored var onPrecisionHUDNeedsSync: (() -> Void)?
+    @ObservationIgnored var onBringDeviceWindowToFront: ((UUID) -> Void)?
+
     private var screenshotImagesByID: [UUID: NSImage] = [:]
     private var snapshotTasks: [UUID: Task<Void, Never>] = [:]
     private var bannerClearTask: Task<Void, Never>?
     private var hasCompletedColdStartSecondaryOpen: Bool = false
-    /// ① 真实来源窗映射表：由 `WindowLifecycleObserver` 维护 `[NSWindow -> WorkspaceWindowID]`。
+    /// ① 真实来源窗映射表：由 `DesktopWindowManager` 维护 `[NSWindow -> WorkspaceWindowID]`。
     private var registeredWindowIDs: [ObjectIdentifier: WorkspaceWindowID] = [:]
 
     var runtimeMode: WorkspaceRuntimeMode { controller.runtimeMode }
     var sideEffectCounters: RealDeviceSideEffectCounters { controller.sideEffectGateway.counters }
+
+    var onlineCountSummaryText: String { controller.onlineCountSummaryText }
+    var closedDeviceWindowCount: Int { controller.closedDeviceWindowCount }
+
+    func isDeviceWindowOpen(_ deviceID: UUID) -> Bool {
+        controller.isDeviceWindowOpen(deviceID)
+    }
 
     func isOfflineBoundaryPresented(in windowID: WorkspaceWindowID) -> Bool {
         offlineBoundaryWindows.contains(windowID)
@@ -275,8 +293,7 @@ final class WorkspaceViewModel {
     }
 
     func isPrecisionActive(in windowID: WorkspaceWindowID) -> Bool {
-        let winPinned = (windowID == .main) ? mainWindowState.isPrecisionPinned : secondaryWindowState.isPrecisionPinned
-        return winPinned || (isOptionPressed && activeWindowID == windowID)
+        controller.isPrecisionActive(in: windowID)
     }
 
     func registerWindow(_ window: NSWindow, as windowID: WorkspaceWindowID) {
@@ -352,6 +369,7 @@ final class WorkspaceViewModel {
                     id: dev.id,
                     role: dev.role,
                     watermarkID: dev.watermarkID,
+                    shortName: dev.shortName,
                     session: dev.session,
                     frameSlot: slot,
                     producer: producer,
@@ -363,7 +381,8 @@ final class WorkspaceViewModel {
                     displayGroupID: dev.displayGroupID,
                     recoveryPhase: dev.recoveryPhase,
                     surfaceRebindEpoch: controller.surfaceRebindEpoch(for: dev.id),
-                    receivedTapCount: 0
+                    receivedTapCount: 0,
+                    isWindowOpen: controller.isDeviceWindowOpen(dev.id)
                 )
             )
         }
@@ -420,12 +439,19 @@ final class WorkspaceViewModel {
     }
 
     func devices(in windowID: WorkspaceWindowID) -> [ManagedDeviceEntry] {
-        let displayID = windowID.displayGroupID
-        return devices.filter { $0.displayGroupID == displayID }
+        switch windowID {
+        case .console:
+            return devices
+        case .device(let id):
+            return devices.filter { $0.id == id }
+        case .main, .secondary:
+            let displayID = windowID.displayGroupID
+            return devices.filter { $0.displayGroupID == displayID }
+        }
     }
 
     func windowState(for windowID: WorkspaceWindowID) -> WindowViewportState {
-        windowID == .main ? mainWindowState : secondaryWindowState
+        controller.windowState(for: windowID)
     }
 
     // MARK: - 画布初始化/重绑与真实呈现回执（P0-3）
@@ -584,6 +610,65 @@ final class WorkspaceViewModel {
         }
     }
 
+    func handleDeviceWindowClosed(_ deviceID: UUID) {
+        coordinator.dispatchCloseDeviceWindow(deviceID)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.coordinator.drainPendingEvents()
+            if let msg = self.controller.lastStatusMessage {
+                self.showBanner(msg)
+            }
+        }
+    }
+
+    func reopenDeviceWindow(_ deviceID: UUID) {
+        coordinator.dispatchReopenDeviceWindow(deviceID, isColdStart: false)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.coordinator.drainPendingEvents()
+            self.onBringDeviceWindowToFront?(deviceID)
+            if let msg = self.controller.lastStatusMessage {
+                self.showBanner(msg)
+            }
+        }
+    }
+
+    func restoreAllDeviceWindows() {
+        coordinator.dispatchRestoreAllDeviceWindows()
+    }
+
+    func notifyWindowMoved(deviceID: UUID) {
+        coordinator.dispatchWindowMoveOrResize(deviceID: deviceID, isResize: false, newScale: nil)
+    }
+
+    func notifyWindowResized(deviceID: UUID, newScale: Double) {
+        coordinator.dispatchWindowMoveOrResize(deviceID: deviceID, isResize: true, newScale: newScale)
+    }
+
+    func setWorkspaceLayoutMode(_ mode: WorkspaceLayoutMode) {
+        coordinator.dispatchWorkspaceLayoutMode(mode)
+    }
+
+    func toggleFocusMode(for deviceID: UUID? = nil) {
+        coordinator.dispatchToggleFocusMode(for: deviceID)
+    }
+
+    func escapeRestoreWorkspace() {
+        coordinator.dispatchEscapeRestoreWorkspace()
+    }
+
+    func toggleCaptionsVisible() {
+        coordinator.dispatchToggleCaptionsVisible()
+    }
+
+    func setPageCapacity(_ capacity: Int) {
+        coordinator.dispatchSetPageCapacity(capacity)
+    }
+
+    func togglePrecisionFromConsole() {
+        coordinator.dispatchShortcut(.togglePrecision, focus: .canvas, in: .console, requireActiveSourceWindow: false)
+    }
+
     // MARK: - 快捷键与显式工作区操作
 
     @discardableResult
@@ -603,7 +688,7 @@ final class WorkspaceViewModel {
                 break
             }
         }
-        if action == .toggleConsole && sourceWindowID != .main {
+        if action == .toggleConsole && sourceWindowID == .secondary {
             return false
         }
         // ① 强守卫真实来源窗：来源窗若非当前活动窗直接丢弃，绝不转交或以新活动窗替换原来源。
@@ -615,15 +700,27 @@ final class WorkspaceViewModel {
     }
 
     func setLayoutMode(_ mode: WorkspaceLayoutMode, in windowID: WorkspaceWindowID) {
-        coordinator.dispatchLayoutMode(mode, in: windowID)
+        if windowID == .console || windowID.isDeviceWindow {
+            coordinator.dispatchWorkspaceLayoutMode(mode)
+        } else {
+            coordinator.dispatchLayoutMode(mode, in: windowID)
+        }
     }
 
     func toggleSolo(in windowID: WorkspaceWindowID, deviceID: UUID? = nil) {
-        coordinator.dispatchToggleSolo(in: windowID, deviceID: deviceID)
+        if windowID == .console || windowID.isDeviceWindow {
+            coordinator.dispatchToggleFocusMode(for: deviceID ?? windowID.deviceID)
+        } else {
+            coordinator.dispatchToggleSolo(in: windowID, deviceID: deviceID)
+        }
     }
 
     func escapeRestore(in windowID: WorkspaceWindowID) {
-        coordinator.dispatchEscapeRestore(in: windowID)
+        if windowID == .console || windowID.isDeviceWindow {
+            coordinator.dispatchEscapeRestoreWorkspace()
+        } else {
+            coordinator.dispatchEscapeRestore(in: windowID)
+        }
     }
 
     func adjustZoom(delta: Double, in windowID: WorkspaceWindowID) {
@@ -635,14 +732,18 @@ final class WorkspaceViewModel {
     }
 
     func toggleConsoleCollapsed() {
-        coordinator.dispatchShortcut(.toggleConsole, focus: .canvas, in: .main)
+        coordinator.dispatchToggleConsoleCollapsed()
     }
 
     func selectDeviceFromConsole(_ deviceID: UUID) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
-        let targetWindow: WorkspaceWindowID = (entry.displayGroupID == WorkspaceWindowID.secondaryDisplayID) ? .secondary : .main
-        // R3 ①：明确传入发起窗 `.main` 与设备展示窗 `targetWindow`；控制台点副窗 C 时立即同步撤权主窗目标，绝不伪造副窗激活。
-        coordinator.dispatchSelectDevice(deviceID, in: targetWindow, from: .main)
+        if !isDeviceWindowOpen(deviceID) {
+            coordinator.dispatchReopenDeviceWindow(deviceID, isColdStart: false)
+        }
+        // R3 ①：明确传入发起窗 `.console` 与设备所属独立窗 `.device(deviceID)`；
+        // 点仅投屏 C 时立即同步撤权 A/B，绝不伪造其他窗口激活或授予 C 输入权。
+        coordinator.dispatchSelectDevice(deviceID, in: .device(deviceID), from: .console)
+        onBringDeviceWindowToFront?(deviceID)
         if entry.isPermanentlyViewOnly {
             showBanner("仅投屏模式已阻断输入")
         }
@@ -703,7 +804,7 @@ final class WorkspaceViewModel {
         }
     }
 
-    func captureScreenshot(of deviceID: UUID, in windowID: WorkspaceWindowID = .main) {
+    func captureScreenshot(of deviceID: UUID, in windowID: WorkspaceWindowID = .console) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
         guard entry.snapshot.canCaptureScreenshot,
               let token = coordinator.dispatchBeginScreenshotCapture(of: deviceID, in: windowID),
@@ -745,7 +846,7 @@ final class WorkspaceViewModel {
         coordinator.dispatchPrecisionHover(in: windowID, on: deviceID, viewPoint: viewPoint, viewport: viewport)
     }
 
-    func requestBlockedRealDeviceInfo(in windowID: WorkspaceWindowID = .main) {
+    func requestBlockedRealDeviceInfo(in windowID: WorkspaceWindowID = .console) {
         _ = controller.attemptRealDeviceDiscoveryGuarded()
         coordinator.dispatchPresentOfflineBoundaryInfo(in: windowID)
         showBanner("离线演示模式：已隔离真机发现、外部驱动与真实账本")
@@ -760,16 +861,21 @@ final class WorkspaceViewModel {
         activeWindowID = controller.activeWindowID
         mainWindowState = controller.windowState(for: .main)
         secondaryWindowState = controller.windowState(for: .secondary)
+        workspaceLayoutMode = controller.workspaceLayoutMode
+        focusedDeviceID = controller.focusedDeviceID
+        areCaptionsVisible = controller.areCaptionsVisible
+        pageCapacity = controller.pageCapacity
         isConsoleCollapsed = controller.isConsoleCollapsed
-        isPrecisionPinned = controller.isPrecisionPinned(in: .main)
+        isPrecisionPinned = controller.isPrecisionPinned(in: .console) || controller.isPrecisionPinned(in: activeWindowID)
         activeInspection = controller.activeInspection
         activePrecisionOverlay = controller.activePrecisionOverlay
 
         // R3 ②：按窗口同步 DeviceCore 托管的截图与离线边界弹层状态，并自动裁剪已失活的图像缓存。
+        let trackedWindows: [WorkspaceWindowID] = [.console, .main, .secondary] + controller.devices.map { .device($0.id) }
         var activeIDs: Set<UUID> = []
         var syncedScreenshots: [WorkspaceWindowID: CapturedScreenshotItem] = [:]
         var syncedOfflineBoundary: Set<WorkspaceWindowID> = []
-        for winID in WorkspaceWindowID.allCases {
+        for winID in trackedWindows {
             if controller.isOfflineBoundaryPresented(in: winID) {
                 syncedOfflineBoundary.insert(winID)
             }
@@ -793,7 +899,7 @@ final class WorkspaceViewModel {
         offlineBoundaryWindows = syncedOfflineBoundary
         screenshotImagesByID = screenshotImagesByID.filter { activeIDs.contains($0.key) }
 
-        // 同步设备顺序、恢复阶段与单设备重绑令牌（保持既有 producer/frameSlot，绝不重建 A/B）。
+        // 同步设备顺序、恢复阶段、窗口开闭与单设备重绑令牌（保持既有 producer/frameSlot，绝不重建 A/B）。
         var byID: [UUID: ManagedDeviceEntry] = [:]
         for entry in devices {
             byID[entry.id] = entry
@@ -807,10 +913,13 @@ final class WorkspaceViewModel {
                 existing.surfaceRebindEpoch = controller.surfaceRebindEpoch(for: dev.id)
                 existing.snapshot = dev.session.currentSnapshot
                 existing.receivedTapCount = dev.receivedTapCount
+                existing.isWindowOpen = controller.isDeviceWindowOpen(dev.id)
                 updated.append(existing)
             }
         }
         devices = updated
+        onWorkspaceWindowsNeedSync?()
+        onPrecisionHUDNeedsSync?()
     }
 
     func showBanner(_ message: String) {

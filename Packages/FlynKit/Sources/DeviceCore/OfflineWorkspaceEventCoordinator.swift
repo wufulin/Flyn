@@ -77,6 +77,12 @@ public final class OfflineWorkspaceEventCoordinator {
         case presentationReceipt(PresentationReceipt, (@MainActor (Bool) -> Void)?)
         case layoutMode(WorkspaceLayoutMode, WorkspaceWindowID)
         case toggleSolo(WorkspaceWindowID, UUID?)
+        case workspaceLayoutMode(WorkspaceLayoutMode)
+        case toggleFocusMode(UUID?)
+        case escapeRestoreWorkspace
+        case closeDeviceWindow(UUID)
+        case reopenDeviceWindow(UUID, isColdStart: Bool)
+        case restoreAllDeviceWindows
         case selectDevice(UUID?, WorkspaceWindowID, WorkspaceWindowID, InteractionScopeToken)
         case shortcut(WorkspaceShortcutAction, ShortcutFocusState, WorkspaceWindowID, InteractionScopeToken, Bool, (@MainActor (ShortcutDispatchOutcome) -> Void)?)
         case closeSecondaryWindow
@@ -283,6 +289,57 @@ public final class OfflineWorkspaceEventCoordinator {
         enqueue(.toggleSolo(windowID, deviceID))
     }
 
+    public func dispatchWorkspaceLayoutMode(_ mode: WorkspaceLayoutMode) {
+        controller.prepareWorkspaceLayoutModeSynchronously(mode)
+        onStateDidChange?()
+        enqueue(.workspaceLayoutMode(mode))
+    }
+
+    public func dispatchToggleFocusMode(for deviceID: UUID? = nil) {
+        controller.revokeGlobalInputTargetSynchronously(
+            reason: "聚焦模式切换（同步抢占撤权）",
+            endActiveGestureIfTrusted: true
+        )
+        onStateDidChange?()
+        enqueue(.toggleFocusMode(deviceID))
+    }
+
+    public func dispatchEscapeRestoreWorkspace() {
+        enqueue(.escapeRestoreWorkspace)
+    }
+
+    public func dispatchCloseDeviceWindow(_ deviceID: UUID) {
+        enqueue(.closeDeviceWindow(deviceID))
+    }
+
+    public func dispatchReopenDeviceWindow(_ deviceID: UUID, isColdStart: Bool = false) {
+        enqueue(.reopenDeviceWindow(deviceID, isColdStart: isColdStart))
+    }
+
+    public func dispatchRestoreAllDeviceWindows() {
+        enqueue(.restoreAllDeviceWindows)
+    }
+
+    public func dispatchWindowMoveOrResize(deviceID: UUID, isResize: Bool, newScale: Double? = nil) {
+        controller.notifyWindowMoveOrResize(deviceID: deviceID, isResize: isResize, newScale: newScale)
+        onStateDidChange?()
+    }
+
+    public func dispatchToggleCaptionsVisible() {
+        controller.toggleCaptionsVisible()
+        onStateDidChange?()
+    }
+
+    public func dispatchToggleConsoleCollapsed() {
+        controller.toggleConsoleCollapsed()
+        onStateDidChange?()
+    }
+
+    public func dispatchSetPageCapacity(_ capacity: Int) {
+        controller.setPageCapacity(capacity)
+        onStateDidChange?()
+    }
+
     /// 显式切换目标（R3 ①）：严格区分发起窗口 `sourceWindow` 与设备所属窗口 `deviceWindow`。
     /// 活动窗选择仅投屏/异窗目标或切离当前已授权目标时入队瞬间同步撤权并推进 `globalInteractionEpoch`；
     /// 非活动/失效来源窗发出的选择直接忽略，绝不污染当前活动目标。
@@ -468,6 +525,30 @@ public final class OfflineWorkspaceEventCoordinator {
 
             case .toggleSolo(let windowID, let deviceID):
                 await controller.toggleSolo(in: windowID, deviceID: deviceID)
+                onStateDidChange?()
+
+            case .workspaceLayoutMode(let mode):
+                await controller.setWorkspaceLayoutMode(mode)
+                onStateDidChange?()
+
+            case .toggleFocusMode(let deviceID):
+                await controller.toggleFocusMode(for: deviceID)
+                onStateDidChange?()
+
+            case .escapeRestoreWorkspace:
+                await controller.escapeRestoreWorkspace()
+                onStateDidChange?()
+
+            case .closeDeviceWindow(let deviceID):
+                await controller.closeDeviceWindow(deviceID)
+                onStateDidChange?()
+
+            case .reopenDeviceWindow(let deviceID, let isColdStart):
+                await controller.reopenDeviceWindow(deviceID, isColdStart: isColdStart)
+                onStateDidChange?()
+
+            case .restoreAllDeviceWindows:
+                await controller.restoreAllDeviceWindows()
                 onStateDidChange?()
 
             case .selectDevice(let deviceID, let deviceWindow, let originWindow, let scope):

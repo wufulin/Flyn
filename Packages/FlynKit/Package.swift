@@ -25,7 +25,8 @@ let package = Package(
             name: "Media",
             dependencies: ["DeviceCore"],
             resources: [
-                .process("Shaders")
+                .process("Shaders"),
+                .process("Resources")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)

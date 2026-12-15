@@ -15,6 +15,7 @@
 		9CF5505683A56FE801ED8ACA /* Flyn.icns in Resources */ = {isa = PBXBuildFile; fileRef = 4C4E79AAE6036FBAAE47DA56 /* Flyn.icns */; };
 		A77A9FBD742FE7FD297EA303 /* FlynMark.png in Resources */ = {isa = PBXBuildFile; fileRef = 61F9A28ED6B46522C3AA91BE /* FlynMark.png */; };
 		BA5AB940DFE8E12F1E12D518 /* FlynApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6717F9159DBB6428F2A47173 /* FlynApp.swift */; };
+		C102E9B8E26C7EFCB8E4DBF1 /* DesktopWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71749E5F3CA871B66E7A6DD2 /* DesktopWindowManager.swift */; };
 		C5168AE62736BB93F05B2959 /* Media in Frameworks */ = {isa = PBXBuildFile; productRef = D0F584A192667EF7038D5ECA /* Media */; };
 		CB9F24618C3C16EA8F14FC04 /* AddDeviceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE78F970244154F641E3867E /* AddDeviceSheet.swift */; };
 		FB09E5A1562CD80680DFA7F8 /* DeviceCore in Frameworks */ = {isa = PBXBuildFile; productRef = F715777F3873E5D2D5642974 /* DeviceCore */; };
@@ -26,6 +27,7 @@
 		4C4E79AAE6036FBAAE47DA56 /* Flyn.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Flyn.icns; sourceTree = "<group>"; };
 		61F9A28ED6B46522C3AA91BE /* FlynMark.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = FlynMark.png; sourceTree = "<group>"; };
 		6717F9159DBB6428F2A47173 /* FlynApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlynApp.swift; sourceTree = "<group>"; };
+		71749E5F3CA871B66E7A6DD2 /* DesktopWindowManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWindowManager.swift; sourceTree = "<group>"; };
 		84814F4D7A071D6FF00FF142 /* FlynKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = FlynKit; path = Packages/FlynKit; sourceTree = SOURCE_ROOT; };
 		B1DA2CB5655207406A18EBBE /* Flyn.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flyn.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BE78F970244154F641E3867E /* AddDeviceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddDeviceSheet.swift; sourceTree = "<group>"; };
@@ -68,6 +70,7 @@
 			isa = PBXGroup;
 			children = (
 				BE78F970244154F641E3867E /* AddDeviceSheet.swift */,
+				71749E5F3CA871B66E7A6DD2 /* DesktopWindowManager.swift */,
 				13418D1995F06EC29594380C /* DeviceMetalSurfaceView.swift */,
 				6717F9159DBB6428F2A47173 /* FlynApp.swift */,
 				38301C3210439068A9C6D525 /* WorkspaceView.swift */,
@@ -183,6 +186,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				CB9F24618C3C16EA8F14FC04 /* AddDeviceSheet.swift in Sources */,
+				C102E9B8E26C7EFCB8E4DBF1 /* DesktopWindowManager.swift in Sources */,
 				22C8FB9342796D3F75EC7BAC /* DeviceMetalSurfaceView.swift in Sources */,
 				BA5AB940DFE8E12F1E12D518 /* FlynApp.swift in Sources */,
 				2158A6E815319143F16215A3 /* WorkspaceView.swift in Sources */,

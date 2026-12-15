@@ -4,7 +4,7 @@
 
 ![Flyn 平铺视图，四台手机和右侧控制台](docs/prototype/Previews/01-Tile.png)
 
-**当前包含离线交互原型与原生 macOS 离线双窗口三路演示工程。** 离线原型用于单文件评审 32 台布局；原生工程位于 [App/Flyn](App/Flyn/) 与 [Packages/FlynKit](Packages/FlynKit/)，默认运行在严格隔离真机与外部驱动的离线演示模式（主窗 A/B 可控回放、副窗 C 常驻仅投屏）。桌面实窗验收、真机联调与签名分发尚未完成，详见[原生离线演示说明](docs/native-offline-demo.md)。
+**当前包含离线交互原型与原生 macOS 离线独立多窗口三路演示工程。** 离线原型用于单文件评审 32 台布局；原生工程位于 [App/Flyn](App/Flyn/) 与 [Packages/FlynKit](Packages/FlynKit/)，默认运行在严格隔离真机与外部驱动的离线演示模式（1 个独立浅色半透明控制台浮窗 + 每台设备 1 个独立顶层无边框原生 `NSWindow`，窗口间露出真实 macOS 桌面；A/B 可控回放、C 常驻仅投屏）。桌面实窗验收、真机联调与签名分发尚未完成，详见[原生离线演示说明](docs/native-offline-demo.md)。
 
 ## 体验原型
 
@@ -18,7 +18,7 @@
 
 ## 开发
 
-### 原生 macOS 客户端（离线双窗口三路演示）
+### 原生 macOS 客户端（离线独立多窗口三路演示）
 
 原生工程位于 [App/Flyn](App/Flyn/) 与本地 Swift Package [Packages/FlynKit](Packages/FlynKit/)，工程配置由 [project.yml](project.yml) 生成 [Flyn.xcodeproj](Flyn.xcodeproj)。当前基线为 Apple Silicon (`arm64`)、macOS 15.0（开发暂定）、Swift 6.0 严格并发模式，默认无 Team ID、不写入未定 entitlement、0 个内嵌第三方二进制。
 
@@ -30,20 +30,15 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit
 
-# 仅运行 FLYN-006 第四轮精准修复回归集（R4-A2 不重复推进代次、R4-B 不可变截图回调、R4-C1 普通 Sheet 按窗隔离）
+# 仅运行独立无边框多窗口与原图几何校准回归集（含 1881x826 / 1512x893 / 1920x1080 实测）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
-  swift test --package-path Packages/FlynKit --filter FLYN007Round4RegressionTests
+  swift test --package-path Packages/FlynKit --filter IndependentBorderlessWindowsTests
 
-# 仅运行 FLYN-006 第三轮精准修复回归集（列表撤权、按窗按 ID 截图弹层、应用级模态与主窗 M 图标）
+# 仅运行 FLYN-006/007 并发屏障、列表撤权、按窗不可变截图回调与弹层隔离回归集
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
-  swift test --package-path Packages/FlynKit --filter FLYN007Round3RegressionTests
-
-# 仅运行 FLYN-007 第二轮反例验证集（作用域队列失效、跨路隔离、布局零交集、双向 C 迁移、旋转旧帧与快照单调性）
-env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
-  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
-  swift test --package-path Packages/FlynKit --filter FLYN007Round2CounterexampleTests
+  swift test --package-path Packages/FlynKit --filter FLYN007
 
 # 无签名编译 macOS 原生 App
 xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \
