@@ -792,6 +792,8 @@ public final class OfflineWorkspaceController {
     public private(set) var pageCapacity: Int = 4
     /// 用户手动拖动或等比缩放后保留的设备窗实时工作区几何（③：开关 Option/显名/切焦点绝不重置，仅显式切布局模式或重排时清除）。
     public private(set) var manualDeviceFrames: [UUID: CGRect] = [:]
+    /// 显式布局重排版本号（仅由用户主动点击/快捷键触发平铺/聚焦/总览/恢复全部时递增，绝不由 Option、显名或普通状态刷新触发）。
+    public private(set) var explicitLayoutActionRevision: UInt64 = 0
     public private(set) var activeModalsByWindow: [WorkspaceWindowID: ActiveModalPresentation] = [:]
     public private(set) var windowModalSlots: [WorkspaceWindowID: WindowModalSlot] = [
         .console: WindowModalSlot(),
@@ -944,18 +946,18 @@ public final class OfflineWorkspaceController {
         return "输入：\(target.shortName) · #\(target.receivedTapCount)"
     }
 
-    /// 控制台真实在线/掉线设备计数摘要（绝不伪造多余设备或虚假在线数）。
+    /// 控制台真实就绪/掉线设备计数摘要（本地回放语义无歧义，绝不伪造多余设备或虚假在线数）。
     public var onlineCountSummaryText: String {
         let disconnected = devices.filter { $0.recoveryPhase == .disconnectedFrozen }.count
         let recovering = devices.filter {
             if case .recoveringAwaitingPresentation = $0.recoveryPhase { return true }
             return false
         }.count
-        let online = devices.count - disconnected - recovering
+        let ready = devices.count - disconnected - recovering
         if disconnected == 0 && recovering == 0 {
-            return "\(online) 在线"
+            return "\(ready) 台就绪"
         }
-        var parts: [String] = ["\(online) 在线"]
+        var parts: [String] = ["\(ready) 就绪"]
         if disconnected > 0 { parts.append("\(disconnected) 掉线") }
         if recovering > 0 { parts.append("\(recovering) 恢复中") }
         return parts.joined(separator: " · ")
@@ -985,7 +987,8 @@ public final class OfflineWorkspaceController {
         let specs: [(role: DemoDeviceRole, watermark: String, name: String, shortName: String, subtitle: String, platform: DevicePlatform, size: PixelSize, viewOnly: Bool, display: String)] = [
             (.deviceA, "WM-A", "iPhone 15 Pro", "iPhone 15 Pro", "可控回放 · 演示 A", .iOS, PixelSize(width: 590, height: 1278), false, DisplayGroup.mainDisplayID),
             (.deviceB, "WM-B", "Pixel 9 Pro", "Pixel 9 Pro", "可控回放 · 演示 B", .android, PixelSize(width: 640, height: 1428), false, DisplayGroup.mainDisplayID),
-            (.deviceC, "WM-C", "iPhone Air（仅投屏）", "iPhone Air", "常驻仅投屏 · 演示 C", .iOS, PixelSize(width: 540, height: 960), true, WorkspaceWindowID.secondaryDisplayID)
+            // ① 与原型 phones.js:6（iPhone Air 1260×2736）严格等比的半尺寸 630×1368，同宽下与 A 高差约 0.25%（≤ 2%）。
+            (.deviceC, "WM-C", "iPhone Air（仅投屏）", "iPhone Air", "常驻仅投屏 · 演示 C", .iOS, PixelSize(width: 630, height: 1368), true, WorkspaceWindowID.secondaryDisplayID)
         ]
 
         var created: [OfflineDemoDevice] = []
@@ -1685,9 +1688,24 @@ public final class OfflineWorkspaceController {
         }
     }
 
+    /// 生成当前生产级桌面重排签名（与 `DesktopWindowManager` 完全同源，便于无头回归覆盖真实重按平铺决策链）。
+    public func currentDesktopLayoutSignature(screenRect: CGRect) -> DesktopWindowLayoutSignature {
+        let openDevices = devices.filter { isDeviceWindowOpen($0.id) }
+        return DesktopWindowLayoutSignature(
+            mode: workspaceLayoutMode,
+            focusedDeviceID: focusedDeviceID,
+            isConsoleCollapsed: isConsoleCollapsed,
+            openDeviceIDs: openDevices.map(\.id),
+            orientations: openDevices.map { $0.orientation.rawValue },
+            screenRect: screenRect.integral,
+            explicitLayoutActionRevision: explicitLayoutActionRevision
+        )
+    }
+
     /// 恢复所有已关闭的独立设备窗口（控制台顶部按钮），并清除旧手动覆盖以重新规整排布。
     public func restoreAllDeviceWindows() async {
         clearManualDeviceFrames()
+        explicitLayoutActionRevision &+= 1
         for dev in devices where !isDeviceWindowOpen(dev.id) {
             await reopenDeviceWindow(dev.id, isColdStart: false)
         }
@@ -1736,6 +1754,7 @@ public final class OfflineWorkspaceController {
         globalInteractionEpoch &+= 1
         activePress = nil
         clearManualDeviceFrames()
+        explicitLayoutActionRevision &+= 1
         if mode == .overview {
             workspaceLayoutMode = .overview
             preFocusLayoutMode = nil
@@ -1747,6 +1766,7 @@ public final class OfflineWorkspaceController {
     /// 切换全局屏幕级窗口排布模式（驱动所有独立无边框设备窗的 `NSWindow.frame`）。
     public func setWorkspaceLayoutMode(_ mode: WorkspaceLayoutMode) async {
         clearManualDeviceFrames()
+        explicitLayoutActionRevision &+= 1
         let previous = workspaceLayoutMode
         workspaceLayoutMode = mode
         switch mode {

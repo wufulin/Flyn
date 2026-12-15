@@ -103,18 +103,7 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
     private(set) var precisionHUDWindow: PrecisionHUDWindow?
 
     private var consoleCustomOrigin: CGPoint?
-    private var lastAppliedLayoutSignature: LayoutSignature?
-
-    /// 仅包含应触发整批窗口重排的显式结构签名：
-    /// 刻意不包含 `showsCoordinateLine` 与 `captionsVisible`，确保开关 Option、悬停坐标或切换显名绝不重排手动拖离的设备窗。
-    private struct LayoutSignature: Equatable {
-        let mode: WorkspaceLayoutMode
-        let focusedDeviceID: UUID?
-        let isConsoleCollapsed: Bool
-        let openDeviceIDs: [UUID]
-        let orientations: [Int]
-        let screenRect: CGRect
-    }
+    private var lastAppliedLayoutSignature: DesktopWindowLayoutSignature?
 
     init(viewModel: WorkspaceViewModel) {
         self.viewModel = viewModel
@@ -393,16 +382,8 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
         return CGRect(x: 0, y: 0, width: 1512, height: 893)
     }
 
-    private func currentLayoutSignature(screenRect: CGRect) -> LayoutSignature {
-        let openDevices = viewModel.devices.filter { viewModel.isDeviceWindowOpen($0.id) }
-        return LayoutSignature(
-            mode: viewModel.workspaceLayoutMode,
-            focusedDeviceID: viewModel.focusedDeviceID,
-            isConsoleCollapsed: viewModel.isConsoleCollapsed,
-            openDeviceIDs: openDevices.map(\.id),
-            orientations: openDevices.map { $0.orientation.rawValue },
-            screenRect: screenRect.integral
-        )
+    private func currentLayoutSignature(screenRect: CGRect) -> DesktopWindowLayoutSignature {
+        viewModel.controller.currentDesktopLayoutSignature(screenRect: screenRect)
     }
 
     // MARK: - NSWindowDelegate

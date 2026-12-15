@@ -45,6 +45,38 @@ public struct DeviceWindowLayoutFrame: Sendable, Equatable {
     }
 }
 
+/// 触发桌面全量窗口重排的权威结构签名（生产 `DesktopWindowManager` 与无头回归共用）：
+/// - 刻意不包含 `showsCoordinateLine` / `captionsVisible`，确保开关 Option、悬停坐标或切换显名绝不触发重排；
+/// - 包含 `explicitLayoutActionRevision`（仅在用户显式点击 `平铺`/`聚焦`/`总览`、按键重排或恢复全部时递增），
+///   彻底修复「已处于平铺 → 手动拖离 → 再次点击平铺」因 `mode` 未变而跳过重排的缺陷。
+public struct DesktopWindowLayoutSignature: Sendable, Equatable {
+    public let mode: WorkspaceLayoutMode
+    public let focusedDeviceID: UUID?
+    public let isConsoleCollapsed: Bool
+    public let openDeviceIDs: [UUID]
+    public let orientations: [Int]
+    public let screenRect: CGRect
+    public let explicitLayoutActionRevision: UInt64
+
+    public init(
+        mode: WorkspaceLayoutMode,
+        focusedDeviceID: UUID?,
+        isConsoleCollapsed: Bool,
+        openDeviceIDs: [UUID],
+        orientations: [Int],
+        screenRect: CGRect,
+        explicitLayoutActionRevision: UInt64
+    ) {
+        self.mode = mode
+        self.focusedDeviceID = focusedDeviceID
+        self.isConsoleCollapsed = isConsoleCollapsed
+        self.openDeviceIDs = openDeviceIDs
+        self.orientations = orientations
+        self.screenRect = screenRect
+        self.explicitLayoutActionRevision = explicitLayoutActionRevision
+    }
+}
+
 /// 完整桌面多窗口排版结果：1 个独立浅色半透明控制台窗口 + N 个独立无边框设备窗口 + 可选外部独立 Option HUD 浮窗。
 public struct DesktopWindowLayout: Sendable, Equatable {
     public let screenVisibleRect: CGRect
