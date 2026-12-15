@@ -104,6 +104,22 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
         }
     }
 
+    /// 同一条底层视频流保持不断流时同步新的会话代次（例如切换仅投屏触发控制撤权递增代次），
+    /// 保留现有参数集与硬件解码会话，仅单调推进帧槽位代次水位线。
+    public func adoptSessionKey(_ newSession: SessionKey) {
+        decodeQueue.sync {
+            guard !isInvalidated, newSession.deviceID == deviceID, newSession.generation > sessionKey.generation else {
+                return
+            }
+            sessionKey = newSession
+            frameSlot.advanceWatermark(
+                sessionGeneration: newSession.generation,
+                formatGeneration: formatGeneration,
+                clearExistingFrame: false
+            )
+        }
+    }
+
     /// 更新当前帧的方向与有效裁剪区域（例如手机旋转或已知黑边元数据变化）。
     public func updateDisplayGeometry(
         orientation newOrientation: VideoOrientation,

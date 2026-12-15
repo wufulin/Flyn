@@ -751,4 +751,38 @@ struct MediaPipelineTests {
             #expect(presentedAt >= submittedAt)
         }
     }
+
+    @Test("LatestFrameSlot 高频 publish 后清空 onFrameAvailable 绝不发生重抽象 thunk 栈溢出")
+    func latestFrameSlotHighFrequencyPublishAndClearHandlerDoesNotOverflowStack() throws {
+        let deviceID = UUID()
+        let session = SessionKey(deviceID: deviceID, generation: 1)
+        let slot = LatestFrameSlot(deviceID: deviceID)
+        let pb = try #require(
+            SyntheticFrameGenerator.makeBGRAPixelBuffer(
+                state: .init(title: "Stress", subtitle: "Slot", sourceSize: PixelSize(width: 64, height: 64), frameIndex: 1)
+            )
+        )
+
+        let callbackCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        slot.setOnFrameAvailable { _ in
+            callbackCount.withLock { $0 += 1 }
+        }
+
+        // 连续发布 10,000 帧后解绑回调（真机 60fps 约 2.7 分钟规模）：若 OSAllocatedUnfairLock 直接存裸闭包会产生深层 thunk 链并在置 nil 时 SIGBUS。
+        for i in 1...10_000 {
+            let snap = FrameSnapshot(
+                session: session,
+                frameID: UInt64(i),
+                geometryID: 1,
+                sourceSize: PixelSize(width: 64, height: 64),
+                orientation: .portrait0,
+                receivedAtNanoseconds: UInt64(i) * 16_000_000
+            )
+            #expect(slot.publish(PresentedFrame(pixelBuffer: pb, snapshot: snap, formatGeneration: 1)))
+        }
+        #expect(callbackCount.withLock { $0 } == 10_000)
+
+        slot.setOnFrameAvailable(nil)
+        #expect(slot.statistics.accepted == 10_000)
+    }
 }

@@ -114,6 +114,7 @@ public final class ScrcpyInputTransport: SynchronousInputTransport, @unchecked S
 
     public func send(_ command: VerifiedInputCommand) throws {
         let packets = ScrcpyControlEncoder.encode(command: command)
+        guard !packets.isEmpty else { return }
         try fdLock.withLock { fd in
             guard fd >= 0 else {
                 throw ScrcpyDriverError.protocolFailure("scrcpy 控制通道未连接")
@@ -283,6 +284,8 @@ final class LoopbackScrcpyListener: @unchecked Sendable {
         _ = Darwin.setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var sendTimeout = timeval(tv_sec: 0, tv_usec: 200_000)
+        _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
         return clientFD
     }
 
@@ -413,9 +416,26 @@ public actor ScrcpySessionDriver {
     private var viewOnlyWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingInterruptionReason: String?
     private var activeRunID: UUID?
+    private var metadataSyncContinuation: AsyncStream<GeometryMetadataUpdate>.Continuation?
+    private var metadataSyncTask: Task<Void, Never>?
+
+    private struct GeometryMetadataUpdate: Sendable {
+        let session: SessionKey
+        let frameID: UInt64
+        let sourceSize: PixelSize
+        let orientation: VideoOrientation
+        let activeCrop: NormalizedRect
+        let receivedAtNanoseconds: UInt64?
+    }
+
+    private struct GeometrySyncState: Sendable {
+        var expectedStreamSize: PixelSize?
+        var lastSyncedSize: PixelSize?
+        var nextMetadataFrameID: UInt64 = 1
+    }
 
     private let activeStreamSessionLock: OSAllocatedUnfairLock<(runID: UUID?, sessionKey: SessionKey)>
-    private let metadataStateLock = OSAllocatedUnfairLock<(seq: UInt64, lastSize: PixelSize?)>(initialState: (0, nil))
+    private let geometrySyncLock = OSAllocatedUnfairLock<GeometrySyncState>(initialState: GeometrySyncState())
     private let videoIOQueue: DispatchQueue
     private let controlDrainQueue: DispatchQueue
 
@@ -433,7 +453,7 @@ public actor ScrcpySessionDriver {
         let transport = ScrcpyInputTransport()
         let initialCaps: Capabilities = isViewOnly
             ? .viewOnly(reason: "仅投屏模式已关闭 Android 控制")
-            : .touchOnly(
+            : .androidTouchOnly(
                 keyboardReason: "Android UHID 键盘待 W7 验证",
                 textReason: "Android 中文与组合文本输入待 P3 验收"
             )
@@ -502,7 +522,7 @@ public actor ScrcpySessionDriver {
         hasHandledUnexpectedInterruption = false
         pendingInterruptionReason = nil
         activeStreamSessionLock.withLock { $0 = (runID, currentSession) }
-        metadataStateLock.withLock { $0 = (0, nil) }
+        geometrySyncLock.withLock { $0 = GeometrySyncState() }
         // 若 start() 之前已通过 setViewOnly(true) 等路径推进过代次，同步对齐解码器代次防止永久拒帧。
         decoder.reset(for: currentSession)
 
@@ -640,7 +660,7 @@ public actor ScrcpySessionDriver {
                 if cFD >= 0 && !inputTransport.isConnected {
                     inputTransport.attach(fileDescriptor: cFD)
                 }
-                let caps = Capabilities.touchOnly(
+                let caps = Capabilities.androidTouchOnly(
                     keyboardReason: "Android UHID 键盘待 W7 验证",
                     textReason: "Android 中文与组合文本输入待 P3 验收"
                 )
@@ -673,7 +693,7 @@ public actor ScrcpySessionDriver {
         }
     }
 
-    /// 切换仅投屏（单飞行串行合并，彻底消除跨 Actor 乱序、代次倒退、漏重置解码器及过渡窗口吞断流）。
+    /// 切换仅投屏（单飞行串行合并，彻底消除跨 Actor 乱序、代次倒退、视频流冻屏及过渡窗口吞断流）。
     public func setViewOnly(_ viewOnly: Bool) async {
         if viewOnly {
             inputTransport.detach()
@@ -732,8 +752,8 @@ public actor ScrcpySessionDriver {
                 continue
             }
 
-            // 只要 DeviceSession 代次推进，无论本次目标为 true 还是 false，都必须同步推进 trackedKey 并重置解码器，
-            // 防止 setViewOnly(true) 紧跟 setViewOnly(false) 时漏调 decoder.reset 造成冻屏盲控。
+            // 只要 DeviceSession 代次推进，无论本次目标为 true 还是 false，都必须同步推进 trackedKey 与解码器水位线，
+            // 保留已建好的参数集与硬解会话，避免未重发 SPS/PPS 时冻屏。
             let generationAdvanced: Bool = activeStreamSessionLock.withLock { state in
                 guard state.runID == runID else { return false }
                 if updatedKey.generation > state.sessionKey.generation {
@@ -743,7 +763,7 @@ public actor ScrcpySessionDriver {
                 return false
             }
             if generationAdvanced {
-                decoder.reset(for: updatedKey)
+                decoder.adoptSessionKey(updatedKey)
             }
 
             if desiredViewOnly != nil {
@@ -756,7 +776,7 @@ public actor ScrcpySessionDriver {
                 inputTransport.attach(fileDescriptor: controlFD)
                 await session.updateControl(
                     state: .ready,
-                    capabilities: .touchOnly(
+                    capabilities: .androidTouchOnly(
                         keyboardReason: "Android UHID 键盘待 W7 验证",
                         textReason: "Android 中文与组合文本输入待 P3 验收"
                     )
@@ -797,6 +817,10 @@ public actor ScrcpySessionDriver {
         }
         inputTransport.detach()
         frameSlot.setOnFrameAvailable(nil)
+        metadataSyncContinuation?.finish()
+        metadataSyncContinuation = nil
+        metadataSyncTask?.cancel()
+        metadataSyncTask = nil
 
         if videoFD >= 0 {
             let fd = videoFD
@@ -899,33 +923,60 @@ public actor ScrcpySessionDriver {
         let sessionRef = self.session
         let slotRef = self.frameSlot
         let timelineRef = self.timeline
+        let clockRef = self.clock
         let devID = self.deviceID
         let queue = self.videoIOQueue
         let streamSessionLock = self.activeStreamSessionLock
-        let metaStateLock = self.metadataStateLock
+        let geometrySyncLock = self.geometrySyncLock
 
-        // VideoToolbox 解出真实像素尺寸变化时，与 sessionSizeChanged 共用同一把原子锁分配单调序号并去重，
-        // 彻底消除拆锁反序导致的旧尺寸覆盖新尺寸与后续跳过同步问题。
+        // 单一 FIFO 通道串行向 DeviceSession 投递几何变化，消除流中旋转时 Task 乱序导致旧尺寸倒灌的竞态。
+        metadataSyncContinuation?.finish()
+        metadataSyncTask?.cancel()
+        let (metadataStream, metadataContinuation) = AsyncStream.makeStream(of: GeometryMetadataUpdate.self)
+        self.metadataSyncContinuation = metadataContinuation
+        self.metadataSyncTask = Task {
+            for await update in metadataStream {
+                guard await sessionRef.currentSessionKey() == update.session else { continue }
+                _ = await sessionRef.acceptFrameMetadata(
+                    session: update.session,
+                    frameID: update.frameID,
+                    sourceSize: update.sourceSize,
+                    orientation: update.orientation,
+                    activeCrop: update.activeCrop,
+                    receivedAtNanoseconds: update.receivedAtNanoseconds
+                )
+            }
+        }
+
+        // VideoToolbox 解出真实目标尺寸的新帧时才向 DeviceSession 开放新几何与输入：
+        // - 拒绝与最新 .sessionSizeChanged 尺寸不符的旋转前在途旧帧；
+        // - 旋转过渡期间输入已在 permitBox 临界区内同步冻结，直到新方向帧真正解码进入 LatestFrameSlot 才恢复。
         slotRef.setOnFrameAvailable { snapshot in
             let streamState = streamSessionLock.withLock { $0 }
             guard streamState.runID == runID, streamState.sessionKey == snapshot.session else { return }
-            let monotonicFrameID: UInt64? = metaStateLock.withLock { state in
-                if state.lastSize == snapshot.sourceSize { return nil }
-                state.lastSize = snapshot.sourceSize
-                state.seq &+= 1
-                return state.seq
+            let assignedFrameID: UInt64? = geometrySyncLock.withLock { state in
+                if let expected = state.expectedStreamSize, snapshot.sourceSize != expected {
+                    return nil
+                }
+                if state.lastSyncedSize == snapshot.sourceSize {
+                    return nil
+                }
+                state.lastSyncedSize = snapshot.sourceSize
+                let assigned = max(state.nextMetadataFrameID, snapshot.frameID)
+                state.nextMetadataFrameID = assigned &+ 1
+                return assigned
             }
-            if let monotonicFrameID {
-                Task {
-                    _ = await sessionRef.acceptFrameMetadata(
+            if let assignedFrameID {
+                metadataContinuation.yield(
+                    GeometryMetadataUpdate(
                         session: snapshot.session,
-                        frameID: monotonicFrameID,
+                        frameID: assignedFrameID,
                         sourceSize: snapshot.sourceSize,
                         orientation: snapshot.orientation,
                         activeCrop: snapshot.activeCrop,
                         receivedAtNanoseconds: snapshot.receivedAtNanoseconds
                     )
-                }
+                )
             }
         }
 
@@ -943,6 +994,9 @@ public actor ScrcpySessionDriver {
             }
 
             queue.async { [weak self] in
+                defer {
+                    metadataContinuation.finish()
+                }
                 var demuxer = ScrcpyStreamDemuxer()
                 var readBuf = [UInt8](repeating: 0, count: 65536)
                 var headerDelivered = false
@@ -967,6 +1021,10 @@ public actor ScrcpySessionDriver {
                                 switch event {
                                 case .header(let header):
                                     headerDelivered = true
+                                    geometrySyncLock.withLock { state in
+                                        state.expectedStreamSize = header.initialSize
+                                        state.lastSyncedSize = header.initialSize
+                                    }
                                     if let pending = headerContLock.withLock({ c -> CheckedContinuation<ScrcpyStreamHeader, Error>? in
                                         let prev = c; c = nil; return prev
                                     }) {
@@ -976,19 +1034,60 @@ public actor ScrcpySessionDriver {
                                     let latestState = streamSessionLock.withLock { $0 }
                                     guard latestState.runID == runID else { continue }
                                     let expectedKey = latestState.sessionKey
-                                    let monotonicFrameID = metaStateLock.withLock { state -> UInt64 in
-                                        state.lastSize = newSize
-                                        state.seq &+= 1
-                                        return state.seq
-                                    }
-                                    Task {
-                                        guard await sessionRef.currentSessionKey() == expectedKey else { return }
-                                        _ = await sessionRef.acceptFrameMetadata(
-                                            session: expectedKey,
-                                            frameID: monotonicFrameID,
-                                            sourceSize: newSize,
-                                            orientation: .portrait0
+                                    // 流中旋转/尺寸变化：
+                                    // 1) 在 permitBox 同步临界区内原子完成：向旧方向安全结束在途手势（携旧尺寸 ACTION_CANCEL），
+                                    //    有控模式下立即将 videoReady 置 false 冻结旋转过渡窗口内的新点按/新手势；
+                                    // 2) 通知解码器等待新方向关键帧；
+                                    // 3) 仅投屏模式同步更新元数据尺寸供界面布局；有控模式等待新方向帧真正解码进入 LatestFrameSlot 后由 onFrameAvailable 开放新坐标系。
+                                    let isViewOnlyNow = sessionRef.currentSnapshot.isViewOnly
+                                    _ = sessionRef.inputExecutor.revokePermitAndDrain(endActiveGestureIfTrusted: true) { permit in
+                                        guard !permit.isViewOnly else { return }
+                                        permit = InputPermit(
+                                            session: permit.session,
+                                            platform: permit.platform,
+                                            isViewOnly: permit.isViewOnly,
+                                            videoReady: false,
+                                            controlState: permit.controlState,
+                                            geometryID: permit.geometryID,
+                                            sourceSize: permit.sourceSize,
+                                            orientation: permit.orientation,
+                                            activeCrop: permit.activeCrop,
+                                            capabilities: permit.capabilities,
+                                            bindingRequired: permit.bindingRequired,
+                                            bindingProof: permit.bindingProof,
+                                            activeOwner: permit.activeOwner,
+                                            requiresExplicitAuthorization: permit.requiresExplicitAuthorization,
+                                            isInputAuthorized: permit.isInputAuthorized,
+                                            authorizationSequence: permit.authorizationSequence,
+                                            requiresPresentationEvidence: permit.requiresPresentationEvidence,
+                                            expectedSurfaceBinding: permit.expectedSurfaceBinding,
+                                            activePresentation: nil
                                         )
+                                    }
+                                    decoderRef.markStreamInterrupted()
+                                    if isViewOnlyNow {
+                                        let assignedFrameID = geometrySyncLock.withLock { state -> UInt64 in
+                                            state.expectedStreamSize = newSize
+                                            state.lastSyncedSize = newSize
+                                            let assigned = state.nextMetadataFrameID
+                                            state.nextMetadataFrameID = assigned &+ 1
+                                            return assigned
+                                        }
+                                        metadataContinuation.yield(
+                                            GeometryMetadataUpdate(
+                                                session: expectedKey,
+                                                frameID: assignedFrameID,
+                                                sourceSize: newSize,
+                                                orientation: .portrait0,
+                                                activeCrop: .full,
+                                                receivedAtNanoseconds: clockRef.nowNanoseconds()
+                                            )
+                                        )
+                                    } else {
+                                        geometrySyncLock.withLock { state in
+                                            state.expectedStreamSize = newSize
+                                            state.lastSyncedSize = nil
+                                        }
                                     }
                                 case .unit(let unit):
                                     let latestState = streamSessionLock.withLock { $0 }

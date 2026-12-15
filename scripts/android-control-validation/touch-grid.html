@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Flyn Android 控制与 5×5 精度测试页（无敏感内容）</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      touch-action: none;
+      overscroll-behavior: none;
+      background: #10141c;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none;
+    }
+    .grid-dot {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      margin-left: -7px;
+      margin-top: -7px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(125, 211, 252, 0.72);
+      background: rgba(56, 189, 248, 0.14);
+      pointer-events: none;
+    }
+    .grid-dot.edge {
+      border-color: rgba(251, 191, 36, 0.78);
+      background: rgba(251, 191, 36, 0.16);
+    }
+    .grid-dot::after {
+      content: attr(data-label);
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 9px;
+      color: rgba(226, 232, 240, 0.7);
+      white-space: nowrap;
+    }
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      pointer-events: none;
+      font-size: 12px;
+      line-height: 1.35;
+    }
+    #swatch {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      flex: 0 0 auto;
+    }
+    #cursor {
+      position: fixed;
+      width: 22px;
+      height: 22px;
+      margin-left: -11px;
+      margin-top: -11px;
+      border-radius: 50%;
+      border: 2px solid #34d399;
+      background: rgba(52, 211, 153, 0.28);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 120ms ease;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="cursor"></div>
+  <div id="hud">
+    <div>
+      <div><strong>FLYN-ANDROID-TEST</strong> · <span id="orientation">--</span> · <span id="dims">--</span></div>
+      <div id="lastEvent">等待输入事件（无敏感数据）</div>
+    </div>
+    <div id="swatch" style="background:#38bdf8"></div>
+  </div>
+
+  <script>
+    (() => {
+      const COLORS = ['#38bdf8', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#fb7185'];
+      const GRID_COORDS = [0.10, 0.30, 0.50, 0.70, 0.90];
+      const stage = document.getElementById('stage');
+      const cursor = document.getElementById('cursor');
+      const orientationEl = document.getElementById('orientation');
+      const dimsEl = document.getElementById('dims');
+      const lastEventEl = document.getElementById('lastEvent');
+      const swatchEl = document.getElementById('swatch');
+
+      let eventSeq = 0;
+      const activePointers = new Map();
+
+      function renderGrid() {
+        stage.innerHTML = '';
+        for (let r = 0; r < GRID_COORDS.length; r++) {
+          for (let c = 0; c < GRID_COORDS.length; c++) {
+            const dot = document.createElement('div');
+            const isEdge = r === 0 || r === GRID_COORDS.length - 1 || c === 0 || c === GRID_COORDS.length - 1;
+            dot.className = isEdge ? 'grid-dot edge' : 'grid-dot';
+            dot.style.left = `${(GRID_COORDS[c] * 100).toFixed(1)}%`;
+            dot.style.top = `${(GRID_COORDS[r] * 100).toFixed(1)}%`;
+            dot.dataset.label = `R${r + 1}C${c + 1}`;
+            stage.appendChild(dot);
+          }
+        }
+      }
+
+      function currentOrientation() {
+        return window.innerWidth >= window.innerHeight ? 'landscape' : 'portrait';
+      }
+
+      function viewportMetrics() {
+        const w = Math.max(1, window.innerWidth);
+        const h = Math.max(1, window.innerHeight);
+        const vv = window.visualViewport;
+        const so = window.screen && window.screen.orientation;
+        return {
+          innerWidth: w,
+          innerHeight: h,
+          outerWidth: window.outerWidth || w,
+          outerHeight: window.outerHeight || h,
+          screenWidth: window.screen ? window.screen.width : w,
+          screenHeight: window.screen ? window.screen.height : h,
+          devicePixelRatio: window.devicePixelRatio || 1,
+          visualWidth: vv ? vv.width : w,
+          visualHeight: vv ? vv.height : h,
+          visualOffsetTop: vv ? vv.offsetTop : 0,
+          visualOffsetLeft: vv ? vv.offsetLeft : 0,
+          orientation: currentOrientation(),
+          orientationAngle: so ? so.angle : 0,
+          fullscreen: Boolean(document.fullscreenElement || document.webkitFullscreenElement),
+          visible: document.visibilityState === 'visible'
+        };
+      }
+
+      function updateHud(summary) {
+        const m = viewportMetrics();
+        orientationEl.textContent = m.orientation;
+        dimsEl.textContent = `${m.innerWidth}×${m.innerHeight} @${m.devicePixelRatio}x`;
+        if (summary) {
+          lastEventEl.textContent = summary;
+          swatchEl.style.background = COLORS[eventSeq % COLORS.length];
+        }
+      }
+
+      function postEvent(kind, payload) {
+        eventSeq += 1;
+        const body = {
+          seq: eventSeq,
+          kind,
+          tsMs: Date.now(),
+          perfMs: Math.round(performance.now() * 100) / 100,
+          viewport: viewportMetrics(),
+          ...payload
+        };
+        try {
+          fetch('/api/event', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          }).catch(() => {});
+        } catch (_) {}
+        return body;
+      }
+
+      function sendHeartbeat() {
+        try {
+          fetch('/api/heartbeat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              tsMs: Date.now(),
+              pageTag: 'FLYN-ANDROID-CONTROL-TEST-V1',
+              viewport: viewportMetrics()
+            })
+          }).catch(() => {});
+        } catch (_) {}
+      }
+
+      // 防止返回键关闭标签页：启动时压入双层哨兵历史状态，触发 popstate 时同步补压，避免连续 Back 退出标签页。
+      function armBackGuard(depth = 1) {
+        try {
+          for (let i = 0; i < depth; i += 1) {
+            history.pushState({ flynBackGuard: true, guardSeq: Date.now() + i }, '', '#flyn-back-guard');
+          }
+        } catch (_) {}
+      }
+
+      window.addEventListener('contextmenu', (e) => e.preventDefault());
+      window.addEventListener('selectstart', (e) => e.preventDefault());
+
+      window.addEventListener('popstate', () => {
+        armBackGuard(1);
+        const rec = postEvent('back', { source: 'popstate' });
+        updateHud(`#${rec.seq} BACK (popstate)`);
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        const state = document.visibilityState;
+        const rec = postEvent('visibility', { visibilityState: state });
+        updateHud(`#${rec.seq} VISIBILITY=${state}`);
+        sendHeartbeat();
+      });
+
+      window.addEventListener('resize', () => {
+        const rec = postEvent('resize', {});
+        updateHud(`#${rec.seq} RESIZE ${rec.viewport.orientation}`);
+        sendHeartbeat();
+      });
+
+      const autoFullscreen = new URLSearchParams(window.location.search).get('autofullscreen') === '1';
+
+      stage.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        if (autoFullscreen && !document.fullscreenElement && !document.webkitFullscreenElement) {
+          const el = document.documentElement;
+          try {
+            const p = (el.requestFullscreen && el.requestFullscreen({ navigationUI: 'hide' }))
+              || (el.webkitRequestFullscreen && el.webkitRequestFullscreen());
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) {}
+        }
+        const m = viewportMetrics();
+        const u = e.clientX / m.innerWidth;
+        const v = e.clientY / m.innerHeight;
+        activePointers.set(e.pointerId, {
+          startX: e.clientX,
+          startY: e.clientY,
+          startU: u,
+          startV: v,
+          startPerf: performance.now(),
+          moveCount: 0,
+          maxDistPx: 0,
+          pointerType: e.pointerType || 'unknown'
+        });
+        cursor.style.left = `${e.clientX}px`;
+        cursor.style.top = `${e.clientY}px`;
+        cursor.style.opacity = '1';
+        const rec = postEvent('pointerdown', {
+          pointerId: e.pointerId,
+          pointerType: e.pointerType || 'unknown',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          u,
+          v
+        });
+        updateHud(`#${rec.seq} DOWN (${u.toFixed(3)}, ${v.toFixed(3)}) [${e.pointerType}]`);
+      }, { passive: false });
+
+      stage.addEventListener('pointermove', (e) => {
+        const track = activePointers.get(e.pointerId);
+        if (!track) return;
+        e.preventDefault();
+        const dist = Math.hypot(e.clientX - track.startX, e.clientY - track.startY);
+        track.moveCount += 1;
+        if (dist > track.maxDistPx) track.maxDistPx = dist;
+        cursor.style.left = `${e.clientX}px`;
+        cursor.style.top = `${e.clientY}px`;
+      }, { passive: false });
+
+      function finishPointer(e, kind) {
+        const track = activePointers.get(e.pointerId);
+        activePointers.delete(e.pointerId);
+        cursor.style.opacity = '0';
+        const m = viewportMetrics();
+        const u = e.clientX / m.innerWidth;
+        const v = e.clientY / m.innerHeight;
+        const durationMs = track ? Math.round((performance.now() - track.startPerf) * 100) / 100 : 0;
+        const distPx = track ? Math.round(Math.hypot(e.clientX - track.startX, e.clientY - track.startY) * 100) / 100 : 0;
+        const rec = postEvent(kind, {
+          pointerId: e.pointerId,
+          pointerType: (track && track.pointerType) || e.pointerType || 'unknown',
+          clientX: e.clientX,
+          clientY: e.clientY,
+          u,
+          v,
+          startU: track ? track.startU : u,
+          startV: track ? track.startV : v,
+          durationMs,
+          displacementPx: distPx,
+          maxDisplacementPx: track ? Math.round(track.maxDistPx * 100) / 100 : distPx,
+          moveCount: track ? track.moveCount : 0
+        });
+        updateHud(`#${rec.seq} ${kind.toUpperCase()} ${durationMs.toFixed(0)}ms Δ=${distPx.toFixed(1)}px`);
+      }
+
+      stage.addEventListener('pointerup', (e) => {
+        e.preventDefault();
+        armBackGuard(1);
+        finishPointer(e, 'pointerup');
+      }, { passive: false });
+
+      stage.addEventListener('pointercancel', (e) => {
+        finishPointer(e, 'pointercancel');
+      }, { passive: false });
+
+      renderGrid();
+      armBackGuard(2);
+      updateHud('页面就绪，等待用户授权后运行');
+      sendHeartbeat();
+      setInterval(sendHeartbeat, 1000);
+    })();
+  </script>
+</body>
+</html>

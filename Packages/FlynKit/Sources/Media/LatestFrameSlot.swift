@@ -43,19 +43,29 @@ public final class LatestFrameSlot: @unchecked Sendable {
         var lastAcceptedPresentationKey: UniquePresentationKey?
     }
 
+    private struct FrameAvailableHandlerBox: Sendable {
+        var handler: (@Sendable (FrameSnapshot) -> Void)?
+    }
+
     public let deviceID: UUID
     private let lock: OSAllocatedUnfairLock<SlotState>
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    private let onFrameAvailableLock: OSAllocatedUnfairLock<(@Sendable (FrameSnapshot) -> Void)?>
+    /// 必须用具体值类型包装闭包，避免 `OSAllocatedUnfairLock<Closure?>` 在高频 `withLock` 中层层叠加 Swift 函数重抽象 thunk 导致释放时栈溢出。
+    private let onFrameAvailableLock: OSAllocatedUnfairLock<FrameAvailableHandlerBox>
 
     public init(deviceID: UUID) {
         self.deviceID = deviceID
         self.lock = OSAllocatedUnfairLock(initialState: SlotState())
-        self.onFrameAvailableLock = OSAllocatedUnfairLock(initialState: nil)
+        self.onFrameAvailableLock = OSAllocatedUnfairLock(initialState: FrameAvailableHandlerBox())
     }
 
     public func setOnFrameAvailable(_ handler: (@Sendable (FrameSnapshot) -> Void)?) {
-        onFrameAvailableLock.withLock { $0 = handler }
+        let previous = onFrameAvailableLock.withLock { box -> (@Sendable (FrameSnapshot) -> Void)? in
+            let old = box.handler
+            box.handler = handler
+            return old
+        }
+        _ = previous
     }
 
     /// 切换会话或重建解码器时推进代次水位线，旧回调将无法再覆盖槽位。
@@ -111,7 +121,7 @@ public final class LatestFrameSlot: @unchecked Sendable {
             return true
         }
 
-        if accepted, let handler = onFrameAvailableLock.withLock({ $0 }) {
+        if accepted, let handler = onFrameAvailableLock.withLock({ $0.handler }) {
             handler(frame.snapshot)
         }
         return accepted

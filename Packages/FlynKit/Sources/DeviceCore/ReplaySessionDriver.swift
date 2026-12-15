@@ -94,6 +94,8 @@ public final class ReplayInputTransport: SynchronousInputTransport, @unchecked S
             } else if case .home = command.action {
                 state.homePressCount += 1
                 state.activeColorIndex = (state.activeColorIndex + 1) % 6
+            } else if case .back = command.action {
+                state.activeColorIndex = (state.activeColorIndex + 1) % 6
             }
             return true
         }

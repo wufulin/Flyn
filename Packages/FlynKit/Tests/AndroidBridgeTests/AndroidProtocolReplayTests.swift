@@ -798,27 +798,28 @@ struct AndroidProtocolReplayTests {
             )
         }
 
-        // touchDown 精确大端字节校验
+        // touchDown 精确大端字节校验（使用通用手指 pointerIDGenericFinger = -2，actionButton/buttons = 0）
         let downFrames = ScrcpyControlEncoder.encode(command: makeCommand(.touchDown(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
         #expect(downFrames.count == 1)
         let down = downFrames[0]
         #expect(down.count == 32)
         #expect(down[0] == ScrcpyControlEncoder.messageTypeInjectTouchEvent)
         #expect(down[1] == ScrcpyControlEncoder.androidActionDown)
-        #expect(ReplayStreamHelpers.readUInt64BE(down, offset: 2) == UInt64(bitPattern: -1))
+        #expect(ReplayStreamHelpers.readUInt64BE(down, offset: 2) == ScrcpyControlEncoder.pointerIDGenericFinger)
         #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 10) == 540)
         #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 14) == 1170)
         #expect(ReplayStreamHelpers.readUInt16BE(down, offset: 18) == 1080)
         #expect(ReplayStreamHelpers.readUInt16BE(down, offset: 20) == 2340)
         #expect(ReplayStreamHelpers.readUInt16BE(down, offset: 22) == 0xFFFF)
-        #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 24) == 1)
-        #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 28) == 1)
+        #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 24) == 0)
+        #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 28) == 0)
 
         // touchMove / touchUp / touchCancel（含无点位兜底）
         let moveFrames = ScrcpyControlEncoder.encode(command: makeCommand(.touchMove(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
         #expect(moveFrames.count == 1 && moveFrames[0][1] == ScrcpyControlEncoder.androidActionMove)
+        #expect(ReplayStreamHelpers.readUInt64BE(moveFrames[0], offset: 2) == ScrcpyControlEncoder.pointerIDGenericFinger)
         #expect(ReplayStreamHelpers.readUInt32BE(moveFrames[0], offset: 24) == 0)
-        #expect(ReplayStreamHelpers.readUInt32BE(moveFrames[0], offset: 28) == 1)
+        #expect(ReplayStreamHelpers.readUInt32BE(moveFrames[0], offset: 28) == 0)
 
         let upFrames = ScrcpyControlEncoder.encode(command: makeCommand(.touchUp(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
         #expect(upFrames.count == 1 && upFrames[0][1] == ScrcpyControlEncoder.androidActionUp)
