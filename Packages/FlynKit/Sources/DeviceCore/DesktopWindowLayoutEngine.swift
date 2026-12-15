@@ -144,6 +144,8 @@ public enum DesktopWindowLayoutEngine {
     }
 
     /// 计算 1 个独立浮窗控制台 + N 个独立无边框设备窗口 + 可选外部 Option HUD 在屏幕工作区中的真实 `frame`。
+    /// - Parameter manualDeviceFrames: 用户手动拖动或等比缩放后的设备窗实时工作区坐标；若存在则优先保留其自定义位置与尺寸，
+    ///   且外部 Option HUD 严格基于合并后的实时设备窗与控制台坐标计算避让位置。
     public static func computeLayout(
         screenVisibleRect: CGRect,
         layoutMode: WorkspaceLayoutMode,
@@ -152,7 +154,8 @@ public enum DesktopWindowLayoutEngine {
         isConsoleCollapsed: Bool,
         captionsVisible: Bool,
         precisionOverlayDeviceID: UUID? = nil,
-        consoleCustomOrigin: CGPoint? = nil
+        consoleCustomOrigin: CGPoint? = nil,
+        manualDeviceFrames: [UUID: CGRect] = [:]
     ) -> DesktopWindowLayout {
         let screenW = max(640, screenVisibleRect.width)
         let screenH = max(480, screenVisibleRect.height)
@@ -228,12 +231,12 @@ public enum DesktopWindowLayoutEngine {
             return openDevices[0].id
         }()
 
-        let frames: [DeviceWindowLayoutFrame]
+        let computedFrames: [DeviceWindowLayoutFrame]
         let actualGap: CGFloat
         switch layoutMode {
         case .tile:
             actualGap = baseGap
-            frames = layoutTiled(
+            computedFrames = layoutTiled(
                 openDevices: openDevices,
                 in: workRect,
                 gapX: actualGap,
@@ -241,7 +244,7 @@ public enum DesktopWindowLayoutEngine {
             )
         case .focus:
             actualGap = min(baseGap, 24)
-            frames = layoutFocused(
+            computedFrames = layoutFocused(
                 openDevices: openDevices,
                 focusedID: resolvedFocusID,
                 in: workRect,
@@ -250,7 +253,7 @@ public enum DesktopWindowLayoutEngine {
             )
         case .overview:
             actualGap = clamp(workRect.width * 0.016, min: 12, max: 24).rounded()
-            frames = layoutOverview(
+            computedFrames = layoutOverview(
                 openDevices: openDevices,
                 in: workRect,
                 gap: actualGap,
@@ -258,12 +261,39 @@ public enum DesktopWindowLayoutEngine {
             )
         }
 
-        // 3. 外部独立 Option 浮窗 HUD：仅开启 Option/M 时计算，绝不改写任何设备窗 frame（0 pt 位移）且与全部设备窗/控制台 0 交集。
+        // 合并用户手动拖动/缩放后的自定义设备窗几何（③：开关 Option、切换显名或刷新时绝不重置手动位置与尺寸）。
+        let frames: [DeviceWindowLayoutFrame] = computedFrames.map { item in
+            guard let manual = manualDeviceFrames[item.deviceID] else {
+                return item
+            }
+            let clampedOriginX = min(
+                max(screenVisibleRect.minX, manual.minX),
+                max(screenVisibleRect.minX, screenVisibleRect.maxX - manual.width)
+            )
+            let clampedOriginY = min(
+                max(screenVisibleRect.minY, manual.minY),
+                max(screenVisibleRect.minY, screenVisibleRect.maxY - manual.height)
+            )
+            let preserved = CGRect(
+                x: clampedOriginX.rounded(),
+                y: clampedOriginY.rounded(),
+                width: manual.width.rounded(),
+                height: manual.height.rounded()
+            )
+            return makeDeviceWindowFrame(
+                deviceID: item.deviceID,
+                windowFrame: preserved,
+                isFocused: item.isFocused,
+                captionOpacity: item.captionOpacity
+            )
+        }
+
+        // 3. 外部独立 Option 浮窗 HUD：仅开启 Option/M 时按实时设备窗与控制台坐标计算避让，绝不改写设备窗 frame（0 pt 位移）。
         let hudFrame: CGRect? = precisionOverlayDeviceID.flatMap { _ in
             computeExternalPrecisionHUDFrame(
                 screenVisibleRect: screenVisibleRect,
                 consoleFrame: consoleFrame,
-                deviceWindows: frames,
+                deviceWindowFrames: frames.map(\.windowFrame),
                 isConsoleCollapsed: isConsoleCollapsed
             )
         }
@@ -498,49 +528,89 @@ public enum DesktopWindowLayoutEngine {
         return frames
     }
 
-    /// 计算外部独立 Option HUD 浮窗位置：优先停靠控制台正下方（展开时）或屏幕左下/右上安全空槽，
-    /// 保证与所有设备窗口及控制台严格 0 交集且不占用设备窗内透明区。
-    private static func computeExternalPrecisionHUDFrame(
+    /// 计算外部独立 Option HUD 浮窗位置（③ 实窗实时坐标避让）：
+    /// 基于当前所有可见设备窗与控制台的实时 `frame`，在多组候选安全槽与边缘扫描中优先选取与所有窗口严格 0 交集的位置；
+    /// 若整个屏幕被完全铺满则退回最小重叠面积候选，确保不遮挡被手动拖到任意位置的设备窗与控制台。
+    public static func computeExternalPrecisionHUDFrame(
         screenVisibleRect: CGRect,
         consoleFrame: CGRect,
-        deviceWindows: [DeviceWindowLayoutFrame],
+        deviceWindowFrames: [CGRect],
         isConsoleCollapsed: Bool
     ) -> CGRect {
-        let hudW = min(consoleFrame.width, precisionHUDSize.width)
+        let hudW = min(max(220, consoleFrame.width), precisionHUDSize.width)
         let hudH = precisionHUDSize.height
-        let candidates: [CGRect] = [
-            // 首选：控制台正下方（展开态右侧垂直居中，上下均有充裕空间且与所有设备窗天然隔离）
-            CGRect(
-                x: consoleFrame.maxX - hudW,
-                y: consoleFrame.maxY + 12,
-                width: hudW,
-                height: hudH
-            ),
-            // 备选 1：控制台正上方
-            CGRect(
-                x: consoleFrame.maxX - hudW,
-                y: consoleFrame.minY - hudH - 12,
-                width: hudW,
-                height: hudH
-            ),
-            // 备选 2：收起态顶部左侧安全区（与收起态 consoleFrame 同高行左侧，绝不与工作区下方设备窗相交）
-            CGRect(
-                x: screenVisibleRect.minX + 24,
-                y: screenVisibleRect.minY + 14,
-                width: min(precisionHUDSize.width, max(180, consoleFrame.minX - screenVisibleRect.minX - 40)),
-                height: isConsoleCollapsed ? min(hudH, consoleFrame.height) : hudH
-            )
+        let pad: CGFloat = 12
+
+        var candidates: [CGRect] = [
+            // 1. 控制台正下方
+            CGRect(x: consoleFrame.maxX - hudW, y: consoleFrame.maxY + pad, width: hudW, height: hudH),
+            // 2. 控制台正上方
+            CGRect(x: consoleFrame.maxX - hudW, y: consoleFrame.minY - hudH - pad, width: hudW, height: hudH),
+            // 3. 屏幕左上安全区
+            CGRect(x: screenVisibleRect.minX + 20, y: screenVisibleRect.minY + pad, width: hudW, height: hudH),
+            // 4. 屏幕左下安全区
+            CGRect(x: screenVisibleRect.minX + 20, y: screenVisibleRect.maxY - hudH - pad, width: hudW, height: hudH),
+            // 5. 屏幕顶部居中
+            CGRect(x: (screenVisibleRect.midX - hudW * 0.5).rounded(), y: screenVisibleRect.minY + pad, width: hudW, height: hudH),
+            // 6. 屏幕底部居中
+            CGRect(x: (screenVisibleRect.midX - hudW * 0.5).rounded(), y: screenVisibleRect.maxY - hudH - pad, width: hudW, height: hudH),
+            // 7. 屏幕右上 / 右下安全区
+            CGRect(x: screenVisibleRect.maxX - hudW - 20, y: screenVisibleRect.minY + pad, width: hudW, height: hudH),
+            CGRect(x: screenVisibleRect.maxX - hudW - 20, y: screenVisibleRect.maxY - hudH - pad, width: hudW, height: hudH),
+            // 8. 控制台左侧上下角
+            CGRect(x: consoleFrame.minX - hudW - pad, y: consoleFrame.minY, width: hudW, height: hudH),
+            CGRect(x: consoleFrame.minX - hudW - pad, y: consoleFrame.maxY - hudH, width: hudW, height: hudH)
         ]
+
+        if isConsoleCollapsed {
+            let collapsedSafeW = min(precisionHUDSize.width, max(180, consoleFrame.minX - screenVisibleRect.minX - 40))
+            candidates.insert(
+                CGRect(x: screenVisibleRect.minX + 24, y: screenVisibleRect.minY + 14, width: collapsedSafeW, height: min(hudH, consoleFrame.height)),
+                at: 2
+            )
+        }
+
+        // 9. 补充沿屏幕四边与中轴的确定性网格扫描候选，处理设备窗拖至任意位置的情况
+        let xs: [CGFloat] = [
+            screenVisibleRect.minX + 16,
+            (screenVisibleRect.minX + screenVisibleRect.width * 0.25 - hudW * 0.5).rounded(),
+            (screenVisibleRect.midX - hudW * 0.5).rounded(),
+            (screenVisibleRect.minX + screenVisibleRect.width * 0.75 - hudW * 0.5).rounded(),
+            screenVisibleRect.maxX - hudW - 16
+        ]
+        let ys: [CGFloat] = [
+            screenVisibleRect.minY + 12,
+            screenVisibleRect.maxY - hudH - 12,
+            (screenVisibleRect.midY - hudH * 0.5).rounded()
+        ]
+        for y in ys {
+            for x in xs {
+                candidates.append(CGRect(x: x, y: y, width: hudW, height: hudH))
+            }
+        }
+
+        let obstacles = [consoleFrame] + deviceWindowFrames
+        var bestFallback = candidates[0]
+        var bestOverlapArea = CGFloat.greatestFiniteMagnitude
 
         for cand in candidates {
             guard screenVisibleRect.contains(cand) else { continue }
-            let hitsConsole = !cand.intersection(consoleFrame).isEmpty
-            let hitsAnyDevice = deviceWindows.contains { !cand.intersection($0.windowFrame).isEmpty }
-            if !hitsConsole && !hitsAnyDevice {
+            var overlapArea: CGFloat = 0
+            for obs in obstacles {
+                let inter = cand.intersection(obs)
+                if !inter.isNull && !inter.isEmpty {
+                    overlapArea += inter.width * inter.height
+                }
+            }
+            if overlapArea == 0 {
                 return cand
             }
+            if overlapArea < bestOverlapArea {
+                bestOverlapArea = overlapArea
+                bestFallback = cand
+            }
         }
-        return candidates.last!
+        return bestFallback
     }
 
     private static func fittedWindowSize(

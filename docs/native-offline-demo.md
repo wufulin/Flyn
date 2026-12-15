@@ -13,7 +13,8 @@
   - 首轮默认运行真实三路离线回放：可控演示 A（`iPhone 15 Pro`，水印 `WM-A`）、可控演示 B（`Pixel 9 Pro`，水印 `WM-B`）、常驻仅投屏演示 C（`iPhone Air`，水印 `WM-C`，常驻锁图标与「仅投屏」标识且无可控入口）；排版引擎同时完整支持 1/2/3/4/N 台独立窗口排布。
   - 窗口之间露出真实 macOS 桌面，按设备分辨率比例呈现圆角与柔和阴影，视频四角严格 `0` 徽标与 `0` 调试浮字遮挡；重写 `canBecomeKey = true` / `canBecomeMain = true` 确保无边框窗口真实收发焦点与快捷键。
   - **画外底部 `30 pt` 拖窗与短签区**：在视频正下方 `6 pt` 处放置高 `24 pt` 的深底白字机型短签（合计 `30 pt`），仅该画外区调用 `window.performDrag(with:)` 拖窗，画内 100% 保留给手机触控手势；单窗支持独立移动、等比缩放（`aspectLockedWindowSize`）、单独关闭与从控制台恢复，拖窗/缩放/导航严格 `0` 控制写入、绝不联动其他设备窗，关闭或重开任意设备窗绝不重置任何设备的会话代次与累计计数。
-  - **外部非激活 Option HUD（0 窗内透明占位）**：Option 关闭时设备窗内绝不保留额外 `44 pt` 透明占位区；开启 Option / M 时通过独立非激活 `PrecisionHUDWindow`（`ignoresMouseEvents = true`）与控制台读数行展示视频像素坐标，显名显隐与 Option 开关对视频矩形的位移严格为 `0 pt`。
+  - **窗口几何与内容缩放彻底分离、手动位置持久化与冷启防重入**：拖边等比缩放仅更新该设备窗自身几何尺寸与 `manualDeviceFrames` 覆盖，绝不改写内容 `zoomScale`（默认 `1.0` 始终精确铺满新视口，消除 80% 二次缩小与 105% 边缘裁切）；主动按键缩放（`=`/`-`/`0`）独立控制内容缩放且不改变外窗尺寸。手动拖动或缩放后的设备窗位置与尺寸在开关 Option、切换显名、切焦点或状态刷新期间严格保留（仅显式切换布局模式或点击恢复全部时重排）。`DesktopWindowManager` 经 `DeviceCore.DesktopWindowLifecycleGate` 实施登记先行、`delegate` 后置、嵌套程序变更隔离与单通道防重入同步，消除冷启 `setContentViewController:` 同步回流 `windowDidResize:` 的递归风险。
+  - **外部非激活 Option HUD（0 窗内透明占位 + 实窗坐标避让 + 无冲突集合行为）**：Option 关闭时设备窗内绝不保留额外 `44 pt` 透明占位区；`PrecisionHUDWindow` 仅保留 `[.transient, .ignoresCycle]`（移除 `.managed` 互斥冲突）并延迟至首次实际展示时按需创建，按各可见设备窗与控制台的**当前实时 `frame`**计算避让定位，显名显隐与 Option 开关对视频矩形的位移严格为 `0 pt`。
 - **自然手机画面素材与可诊断回显**：
   - 复用 `docs/prototype` 同源壁纸与示例图（作为独立副本打包至 `FlynKit_Media.bundle`，`docs/prototype/` 保持只读 0 改动），`SyntheticFrameGenerator` 默认 `.realisticPhone` 渲染自然手机界面与动态时钟/进度运动，同时保留真实点按波纹回显与断线冻结卡片（可选 `.diagnosticGrid` 用于离线调试）。
 - **零副作用硬隔离**：
@@ -51,7 +52,7 @@
 | 类别 | 当前状态 | 覆盖范围与说明 |
 | --- | --- | --- |
 | **静态与构建检查** | 已通过（同 SHA 自动执行） | Swift 6 严格并发编译、无签名 `xcodebuild`（含 `FlynKit_Media.bundle` 资源打包）、`node scripts/check-prototype.cjs`、`docs/prototype/` 与 `docs/validation/` 相对 `origin/main` 0 改动、PR #14 双 CI 检查 |
-| **离屏无头回归已验证** | 已通过（同 SHA 自动执行） | `Packages/FlynKit` 全量 90 项单元测试（含 `DesktopWindowLayoutEngine` 多屏几何校准与 `0 pt` 位移断言、独立多窗生命周期/拖窗缩放 0 发送/总览 0 控制、FLYN-007 第一至第四轮全部并发屏障与反例回归、`Media` 自然手机帧与三时间戳/唯一帧去重、零副作用边界） |
+| **离屏无头回归已验证** | 已通过（同 SHA 自动执行） | `Packages/FlynKit` 全量 93 项单元测试（含 `DesktopWindowLifecycleGate` 冷启防重入与零伪缩放、80%/100%/105% 缩窗零二次缩放与组合内容缩放精度、手动拖窗保留与 HUD 实窗避让、`DesktopWindowLayoutEngine` 多屏几何校准与 `0 pt` 位移断言、独立多窗生命周期/拖窗缩放 0 发送/总览 0 控制、FLYN-007 第一至第四轮全部并发屏障与反例回归、`Media` 自然手机帧与三时间戳/唯一帧去重、零副作用边界） |
 | **真实桌面实窗待验收** | **未测（本阶段禁止启动桌面窗）** | 真实 macOS 桌面独立无边框窗与浅色半透明控制台目视验收（`1512×893` / `1920×1080`、窗间真实桌面透出、高对比可读性、单窗拖窗/等比缩放/关重开手感、外部 Option HUD 实窗表现、5 分钟连续运行稳定性基线、真实显示器 `MTLDrawable.presentedTime` 上屏延迟与 VoiceOver 朗读） |
 | **真机与分发阶段未授权** | **未授权（硬隔离 0 调用）** | 真实 Android/iPhone 连接、ADB/CoreDevice/scrcpy/AirPlay 实机联调、真机多机并发与长稳、代码签名、公证、App Sandbox / entitlements 与对外分发 |
 
@@ -65,7 +66,12 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit
 
-# 2. 单独运行独立无边框多窗口与原图几何校准回归集（含 1881x826 / 1512x893 / 1920x1080 实测）
+# 2. 单独运行 FLYN-006 阶段 B 回归集（P0 冷启防重入 / ① 消除二次缩放 / ③ 手动位置保留与 HUD 实窗避让）
+env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
+  FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
+  swift test --package-path Packages/FlynKit --filter FLYN006Round6RegressionTests
+
+# 3. 单独运行独立无边框多窗口与原图几何校准回归集（含 1881x826 / 1512x893 / 1920x1080 实测）
 env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter IndependentBorderlessWindowsTests

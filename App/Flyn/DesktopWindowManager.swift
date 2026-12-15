@@ -5,7 +5,8 @@ import SwiftUI
 /// 单台设备的独立顶层无边框原生窗口：
 /// - 彻底无系统标题栏与共享画布容器，窗口之间露出真实 macOS 桌面；
 /// - 重写 `canBecomeKey` / `canBecomeMain` 以保证无边框窗口真实接收焦点、失焦与快捷键；
-/// - `isMovableByWindowBackground = false`，保证画面内手势 100% 保留给手机触控，拖窗仅由画外底部 ~30 pt 拖窗区触发。
+/// - `isMovableByWindowBackground = false`，保证画面内手势 100% 保留给手机触控，拖窗仅由画外底部 ~30 pt 拖窗区触发；
+/// - `collectionBehavior` 仅指定 `.managed` 与 `.participatesInCycle`（无互斥标志冲突）。
 final class BorderlessDeviceWindow: NSWindow {
     let deviceID: UUID
 
@@ -36,7 +37,8 @@ final class BorderlessDeviceWindow: NSWindow {
 
 /// 独立浅色半透明紧凑控制台浮窗（1 个）：
 /// - 独立于所有手机屏幕窗口，可自由移动、折叠与恢复；
-/// - 支持背景拖动并保持高对比浅色外观。
+/// - 支持背景拖动并保持高对比浅色外观；
+/// - `collectionBehavior` 仅指定 `.managed`、`.participatesInCycle` 与 `.moveToActiveSpace`（无互斥标志冲突）。
 final class FloatingConsoleWindow: NSWindow {
     init(contentRect: NSRect) {
         super.init(
@@ -60,7 +62,9 @@ final class FloatingConsoleWindow: NSWindow {
 }
 
 /// 独立非激活 Option / M 精准像素读数浮层窗：
-/// - 仅在 Option/M 激活且产生悬停坐标时展示，关闭时完全隐藏；
+/// - 仅在 Option/M 激活且产生悬停坐标时按需延迟创建并展示，关闭时完全隐藏；
+/// - 严格遵守 `NSWindow.h:104`（`.managed` / `.transient` / `.stationary` 三选一互斥）：
+///   仅保留 `[.transient, .ignoresCycle]`，彻底消除互斥标志冲突；
 /// - 避免在每屏设备窗内常驻额外 44 pt 透明占位，不拦截真实桌面点击，且开关时视频区位移严格为 0 pt。
 final class PrecisionHUDWindow: NSWindow {
     init(contentRect: NSRect) {
@@ -75,7 +79,7 @@ final class PrecisionHUDWindow: NSWindow {
         self.hasShadow = false
         self.level = .floating
         self.ignoresMouseEvents = true
-        self.collectionBehavior = [.managed, .transient, .ignoresCycle]
+        self.collectionBehavior = [.transient, .ignoresCycle]
         self.isReleasedWhenClosed = false
     }
 
@@ -84,27 +88,29 @@ final class PrecisionHUDWindow: NSWindow {
 }
 
 /// 原生 AppKit 多窗口管理器：
-/// - 管理 1 个独立浅色控制台浮窗 + 每台在线设备 1 个独立顶层无边框 `NSWindow` + 1 个外部非激活精准坐标 HUD 窗；
-/// - 使用 `DeviceCore.DesktopWindowLayoutEngine` 计算屏幕级排布（平铺 / 聚焦 / 总览）；
-/// - 拖动或等比缩放单台设备窗时仅影响该窗口自身，严禁向回放发送控制命令，也绝不联动其他设备窗。
+/// - 管理 1 个独立浅色控制台浮窗 + 每台在线设备 1 个独立顶层无边框 `NSWindow` + 1 个按需创建的外部非激活 Option HUD 窗；
+/// - 使用 `DeviceCore.DesktopWindowLifecycleGate` 实施登记先行、delegate 后置、嵌套程序化隔离与单通道防重入同步，
+///   彻底消除冷启 `setContentViewController:` 触发同步 `windowDidResize:` 引起的栈溢出递归崩溃（P0）；
+/// - 窗口几何缩放与用户内容缩放彻底分离（①），并持久化每个设备窗的手动拖动/缩放位置，开关 Option/显名绝不回位，
+///   HUD 严格基于各实窗当前实时 `frame` 计算避让（③）。
 @MainActor
 final class DesktopWindowManager: NSObject, NSWindowDelegate {
     let viewModel: WorkspaceViewModel
+    let lifecycleGate = DesktopWindowLifecycleGate()
 
     private(set) var consoleWindow: FloatingConsoleWindow?
     private(set) var deviceWindows: [UUID: BorderlessDeviceWindow] = [:]
     private(set) var precisionHUDWindow: PrecisionHUDWindow?
 
     private var consoleCustomOrigin: CGPoint?
-    private var isApplyingProgrammaticLayout: Bool = false
     private var lastAppliedLayoutSignature: LayoutSignature?
-    private var lastBaseScreenWidthByDevice: [UUID: CGFloat] = [:]
 
+    /// 仅包含应触发整批窗口重排的显式结构签名：
+    /// 刻意不包含 `showsCoordinateLine` 与 `captionsVisible`，确保开关 Option、悬停坐标或切换显名绝不重排手动拖离的设备窗。
     private struct LayoutSignature: Equatable {
         let mode: WorkspaceLayoutMode
         let focusedDeviceID: UUID?
         let isConsoleCollapsed: Bool
-        let showsCoordinateLine: Bool
         let openDeviceIDs: [UUID]
         let orientations: [Int]
         let screenRect: CGRect
@@ -126,72 +132,74 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
     }
 
     func launchWorkspace() {
-        let screenRect = currentVisibleScreenRect()
-        let layout = computeCurrentLayout(screenRect: screenRect)
+        lifecycleGate.runSerializedSyncPass {
+            lifecycleGate.withProgrammaticMutation {
+                let screenRect = currentVisibleScreenRect()
+                let layout = computeCurrentLayout(screenRect: screenRect)
 
-        // 1. 创建独立浅色半透明控制台浮窗
-        let consoleAppKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
-            layout.consoleFrame,
-            in: screenRect
-        )
-        let console = FloatingConsoleWindow(contentRect: consoleAppKitFrame)
-        console.title = "Flyn · 控制台（离线演示）"
-        console.delegate = self
-        console.contentViewController = NSHostingController(
-            rootView: FloatingConsoleContentView(viewModel: viewModel)
-        )
-        self.consoleWindow = console
-        viewModel.registerWindow(console, as: .console)
+                // 1. 先登记、后挂载内容视图、最后挂接 delegate 创建独立浅色半透明控制台浮窗
+                ensureConsoleWindowCreated(initialLayout: layout, screenRect: screenRect)
 
-        // 2. 为每台离线设备创建独立顶层无边框原生 NSWindow
-        for entry in viewModel.devices {
-            ensureDeviceWindowCreated(for: entry, initialLayout: layout, screenRect: screenRect)
+                // 2. 为每台离线设备创建独立顶层无边框原生 NSWindow（A / B / C 共 3 个，各自严格创建 1 次）
+                for entry in viewModel.devices {
+                    ensureDeviceWindowCreated(for: entry, initialLayout: layout, screenRect: screenRect)
+                }
+
+                // 3. 外部 Option HUD 窗按需延迟至首次实际展示时创建（不在冷启路径提前分配）
+                applyLayoutFrames(layout, screenRect: screenRect, animated: false)
+                lastAppliedLayoutSignature = currentLayoutSignature(screenRect: screenRect)
+
+                // 依次呈现各独立无边框设备窗，并将焦点置于控制台（起始全局输入目标保持为空）。
+                for entry in viewModel.devices where viewModel.isDeviceWindowOpen(entry.id) {
+                    deviceWindows[entry.id]?.orderFront(nil)
+                }
+                consoleWindow?.makeKeyAndOrderFront(nil)
+            }
         }
-
-        // 3. 创建外部非激活 Option 精准坐标 HUD 窗（初始隐藏，0 占位）
-        let initialHUDTopLeft = layout.precisionHUDFrame
-            ?? CGRect(
-                x: screenRect.minX + 24,
-                y: screenRect.minY + 24,
-                width: DesktopWindowLayoutEngine.precisionHUDSize.width,
-                height: DesktopWindowLayoutEngine.precisionHUDSize.height
-            )
-        let hudFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
-            initialHUDTopLeft,
-            in: screenRect
-        )
-        let hud = PrecisionHUDWindow(contentRect: hudFrame)
-        hud.contentViewController = NSHostingController(
-            rootView: PrecisionHUDContentView(viewModel: viewModel)
-        )
-        self.precisionHUDWindow = hud
-
-        applyLayoutFrames(layout, screenRect: screenRect, animated: false)
-        lastAppliedLayoutSignature = currentLayoutSignature(screenRect: screenRect)
-
-        // 依次呈现各独立无边框设备窗，并将焦点置于控制台（起始全局输入目标保持为空）。
-        for entry in viewModel.devices where viewModel.isDeviceWindowOpen(entry.id) {
-            deviceWindows[entry.id]?.orderFront(nil)
-        }
-        console.makeKeyAndOrderFront(nil)
         viewModel.handleWindowActivated(.console)
     }
 
     func shutdown() {
-        if let consoleWindow {
-            viewModel.unregisterWindow(consoleWindow)
-            consoleWindow.delegate = nil
-            consoleWindow.orderOut(nil)
+        lifecycleGate.withProgrammaticMutation {
+            if let consoleWindow {
+                viewModel.unregisterWindow(consoleWindow)
+                consoleWindow.delegate = nil
+                consoleWindow.orderOut(nil)
+            }
+            for (_, win) in deviceWindows {
+                viewModel.unregisterWindow(win)
+                win.delegate = nil
+                win.orderOut(nil)
+            }
+            precisionHUDWindow?.orderOut(nil)
+            deviceWindows.removeAll()
+            consoleWindow = nil
+            precisionHUDWindow = nil
+            lifecycleGate.resetAll()
         }
-        for (_, win) in deviceWindows {
-            viewModel.unregisterWindow(win)
-            win.delegate = nil
-            win.orderOut(nil)
+    }
+
+    private func ensureConsoleWindowCreated(
+        initialLayout: DesktopWindowLayout,
+        screenRect: CGRect
+    ) {
+        guard consoleWindow == nil else { return }
+        lifecycleGate.ensureConsoleWindowOnce {
+            let consoleAppKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
+                initialLayout.consoleFrame,
+                in: screenRect
+            )
+            let console = FloatingConsoleWindow(contentRect: consoleAppKitFrame)
+            console.title = "Flyn · 控制台（离线演示）"
+            // P0：登记先行，绝不在未登记前挂接 delegate 或装载 contentViewController。
+            self.consoleWindow = console
+            viewModel.registerWindow(console, as: .console)
+            console.contentViewController = NSHostingController(
+                rootView: FloatingConsoleContentView(viewModel: viewModel)
+            )
+            console.setFrame(consoleAppKitFrame, display: false, animate: false)
+            console.delegate = self
         }
-        precisionHUDWindow?.orderOut(nil)
-        deviceWindows.removeAll()
-        consoleWindow = nil
-        precisionHUDWindow = nil
     }
 
     private func ensureDeviceWindowCreated(
@@ -200,79 +208,117 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
         screenRect: CGRect
     ) {
         guard deviceWindows[entry.id] == nil else { return }
-        let targetTopLeft = initialLayout.deviceWindows.first(where: { $0.deviceID == entry.id })?.windowFrame
-            ?? CGRect(x: 120, y: 120, width: 332, height: 740)
-        let appKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
-            targetTopLeft,
-            in: screenRect
-        )
-        let win = BorderlessDeviceWindow(deviceID: entry.id, contentRect: appKitFrame)
-        win.title = "Flyn · \(entry.shortName)"
-        win.delegate = self
-        win.contentViewController = NSHostingController(
-            rootView: BorderlessDeviceWindowContentView(
-                viewModel: viewModel,
-                deviceID: entry.id
+        lifecycleGate.ensureDeviceWindowOnce(deviceID: entry.id) {
+            let targetTopLeft = initialLayout.deviceWindows.first(where: { $0.deviceID == entry.id })?.windowFrame
+                ?? CGRect(x: 120, y: 120, width: 332, height: 740)
+            let appKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
+                targetTopLeft,
+                in: screenRect
             )
-        )
-        deviceWindows[entry.id] = win
-        viewModel.registerWindow(win, as: .device(entry.id))
+            let win = BorderlessDeviceWindow(deviceID: entry.id, contentRect: appKitFrame)
+            win.title = "Flyn · \(entry.shortName)"
+            // P0：先写入 deviceWindows 并注册窗口身份，再装载 NSHostingController，最后才挂载 delegate。
+            self.deviceWindows[entry.id] = win
+            viewModel.registerWindow(win, as: .device(entry.id))
+            win.contentViewController = NSHostingController(
+                rootView: BorderlessDeviceWindowContentView(
+                    viewModel: viewModel,
+                    deviceID: entry.id
+                )
+            )
+            win.setFrame(appKitFrame, display: false, animate: false)
+            win.delegate = self
+        }
+    }
+
+    private func ensurePrecisionHUDWindowCreated(initialAppKitFrame: CGRect) -> PrecisionHUDWindow {
+        if let existing = precisionHUDWindow {
+            return existing
+        }
+        return lifecycleGate.withProgrammaticMutation {
+            let hud = PrecisionHUDWindow(contentRect: initialAppKitFrame)
+            self.precisionHUDWindow = hud
+            hud.contentViewController = NSHostingController(
+                rootView: PrecisionHUDContentView(viewModel: viewModel)
+            )
+            hud.setFrame(initialAppKitFrame, display: false, animate: false)
+            return hud
+        }
     }
 
     func syncWindowsAndLayout(force: Bool) {
-        let screenRect = currentVisibleScreenRect()
-        let signature = currentLayoutSignature(screenRect: screenRect)
+        lifecycleGate.runSerializedSyncPass {
+            let screenRect = currentVisibleScreenRect()
+            let signature = currentLayoutSignature(screenRect: screenRect)
+            let layout = computeCurrentLayout(screenRect: screenRect)
 
-        // 先同步各独立设备窗的可见性（关闭 / 恢复），不重置任何会话与计数。
-        let layout = computeCurrentLayout(screenRect: screenRect)
-        for entry in viewModel.devices {
-            let shouldBeOpen = viewModel.isDeviceWindowOpen(entry.id)
-            if shouldBeOpen {
-                ensureDeviceWindowCreated(for: entry, initialLayout: layout, screenRect: screenRect)
-                if let win = deviceWindows[entry.id], !win.isVisible {
-                    win.orderFront(nil)
+            // 先同步各独立设备窗的创建与可见性（关闭 / 恢复），不重置任何会话与计数。
+            lifecycleGate.withProgrammaticMutation {
+                ensureConsoleWindowCreated(initialLayout: layout, screenRect: screenRect)
+                for entry in viewModel.devices {
+                    let shouldBeOpen = viewModel.isDeviceWindowOpen(entry.id)
+                    if shouldBeOpen {
+                        ensureDeviceWindowCreated(for: entry, initialLayout: layout, screenRect: screenRect)
+                        if let win = deviceWindows[entry.id], !win.isVisible {
+                            win.orderFront(nil)
+                        }
+                    } else if let win = deviceWindows[entry.id], win.isVisible {
+                        win.orderOut(nil)
+                    }
                 }
-            } else if let win = deviceWindows[entry.id], win.isVisible {
-                win.orderOut(nil)
             }
-        }
 
-        // 仅当布局模式、聚焦设备、折叠状态、开闭集合或设备旋转方向发生变化时才重新排布所有窗口；
-        // 拖动或缩放单个设备窗时不会触发此处，确保其他设备窗绝不跟随移动。
-        if force || signature != lastAppliedLayoutSignature {
-            let shouldAnimate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !force
-            applyLayoutFrames(layout, screenRect: screenRect, animated: shouldAnimate)
-            lastAppliedLayoutSignature = signature
-        } else {
-            // 仍保持控制台自适应高度与外部 HUD 同步。
-            syncConsoleSizeOnly(layout: layout, screenRect: screenRect)
+            // 仅当显式布局结构签名变化（模式/聚焦/折叠/开闭集合/旋转/屏幕尺寸）或强制刷新时才应用排版；
+            // 开关 Option、悬停坐标或切换显名绝不会命中此处，只通过 syncConsoleSizeOnly 微调控制台自身高度。
+            if force || signature != lastAppliedLayoutSignature {
+                let shouldAnimate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !force
+                applyLayoutFrames(layout, screenRect: screenRect, animated: shouldAnimate)
+                lastAppliedLayoutSignature = signature
+            } else {
+                syncConsoleSizeOnly(layout: layout, screenRect: screenRect)
+            }
+            syncPrecisionHUD()
         }
-        syncPrecisionHUD()
     }
 
     func syncPrecisionHUD() {
-        guard let hud = precisionHUDWindow else { return }
         guard viewModel.activePrecisionOverlay != nil else {
-            if hud.isVisible {
+            if let hud = precisionHUDWindow, hud.isVisible {
                 hud.orderOut(nil)
             }
             return
         }
         let screenRect = currentVisibleScreenRect()
-        let layout = computeCurrentLayout(screenRect: screenRect)
-        guard let hudTopLeft = layout.precisionHUDFrame else {
-            if hud.isVisible {
-                hud.orderOut(nil)
+
+        // ③ 实时采集当前控制台与所有可见设备窗的真实屏幕坐标（含手动拖动与缩放后的最新 frame）计算避让位置。
+        let liveConsoleTopLeft: CGRect = {
+            if let consoleWindow {
+                return DesktopWindowLayoutEngine.fromAppKitScreenFrame(consoleWindow.frame, in: screenRect)
             }
-            return
+            return computeCurrentLayout(screenRect: screenRect).consoleFrame
+        }()
+        let liveDeviceFrames: [CGRect] = viewModel.devices.compactMap { entry in
+            guard viewModel.isDeviceWindowOpen(entry.id),
+                  let win = deviceWindows[entry.id] else { return nil }
+            return DesktopWindowLayoutEngine.fromAppKitScreenFrame(win.frame, in: screenRect)
         }
+
+        let hudTopLeft = DesktopWindowLayoutEngine.computeExternalPrecisionHUDFrame(
+            screenVisibleRect: screenRect,
+            consoleFrame: liveConsoleTopLeft,
+            deviceWindowFrames: liveDeviceFrames,
+            isConsoleCollapsed: viewModel.isConsoleCollapsed
+        )
         let hudAppKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
             hudTopLeft,
             in: screenRect
         )
-        hud.setFrame(hudAppKitFrame, display: true)
-        if !hud.isVisible {
-            hud.orderFront(nil)
+        let hud = ensurePrecisionHUDWindowCreated(initialAppKitFrame: hudAppKitFrame)
+        lifecycleGate.withProgrammaticMutation {
+            hud.setFrame(hudAppKitFrame, display: true)
+            if !hud.isVisible {
+                hud.orderFront(nil)
+            }
         }
     }
 
@@ -283,15 +329,22 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
 
     private func syncConsoleSizeOnly(layout: DesktopWindowLayout, screenRect: CGRect) {
         guard let consoleWindow else { return }
-        let targetFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
-            layout.consoleFrame,
+        let currentTopLeft = DesktopWindowLayoutEngine.fromAppKitScreenFrame(
+            consoleWindow.frame,
             in: screenRect
         )
-        if abs(consoleWindow.frame.width - targetFrame.width) > 0.5
-            || abs(consoleWindow.frame.height - targetFrame.height) > 0.5 {
-            isApplyingProgrammaticLayout = true
-            defer { isApplyingProgrammaticLayout = false }
-            consoleWindow.setFrame(targetFrame, display: true, animate: false)
+        let targetWidth = layout.consoleFrame.width
+        let targetHeight = layout.consoleFrame.height
+        if abs(currentTopLeft.width - targetWidth) > 0.5
+            || abs(currentTopLeft.height - targetHeight) > 0.5 {
+            // 仅调整控制台自身尺寸并保持其当前自定义位置，绝不触碰任何设备窗。
+            let clampedX = min(max(screenRect.minX + 8, currentTopLeft.minX), max(screenRect.minX + 8, screenRect.maxX - targetWidth - 8))
+            let clampedY = min(max(screenRect.minY + 8, currentTopLeft.minY), max(screenRect.minY + 8, screenRect.maxY - targetHeight - 8))
+            let resizedTopLeft = CGRect(x: clampedX.rounded(), y: clampedY.rounded(), width: targetWidth, height: targetHeight)
+            let targetFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(resizedTopLeft, in: screenRect)
+            lifecycleGate.withProgrammaticMutation {
+                consoleWindow.setFrame(targetFrame, display: true, animate: false)
+            }
         }
     }
 
@@ -300,26 +353,29 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
         screenRect: CGRect,
         animated: Bool
     ) {
-        isApplyingProgrammaticLayout = true
-        defer { isApplyingProgrammaticLayout = false }
+        lifecycleGate.withProgrammaticMutation {
+            if let consoleWindow {
+                let consoleFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
+                    layout.consoleFrame,
+                    in: screenRect
+                )
+                consoleWindow.setFrame(consoleFrame, display: true, animate: animated)
+            }
 
-        if let consoleWindow {
-            let consoleFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
-                layout.consoleFrame,
-                in: screenRect
-            )
-            consoleWindow.setFrame(consoleFrame, display: true, animate: animated)
-        }
-
-        for item in layout.deviceWindows {
-            lastBaseScreenWidthByDevice[item.deviceID] = item.videoRectInWindow.width
-            guard let win = deviceWindows[item.deviceID],
-                  viewModel.isDeviceWindowOpen(item.deviceID) else { continue }
-            let appKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
-                item.windowFrame,
-                in: screenRect
-            )
-            win.setFrame(appKitFrame, display: true, animate: animated)
+            for item in layout.deviceWindows {
+                guard let win = deviceWindows[item.deviceID],
+                      viewModel.isDeviceWindowOpen(item.deviceID) else { continue }
+                let appKitFrame = DesktopWindowLayoutEngine.toAppKitScreenFrame(
+                    item.windowFrame,
+                    in: screenRect
+                )
+                if abs(win.frame.minX - appKitFrame.minX) > 0.5
+                    || abs(win.frame.minY - appKitFrame.minY) > 0.5
+                    || abs(win.frame.width - appKitFrame.width) > 0.5
+                    || abs(win.frame.height - appKitFrame.height) > 0.5 {
+                    win.setFrame(appKitFrame, display: true, animate: animated)
+                }
+            }
         }
     }
 
@@ -343,7 +399,6 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
             mode: viewModel.workspaceLayoutMode,
             focusedDeviceID: viewModel.focusedDeviceID,
             isConsoleCollapsed: viewModel.isConsoleCollapsed,
-            showsCoordinateLine: viewModel.activePrecisionOverlay != nil || viewModel.isPrecisionActive(in: .console),
             openDeviceIDs: openDevices.map(\.id),
             orientations: openDevices.map { $0.orientation.rawValue },
             screenRect: screenRect.integral
@@ -364,17 +419,23 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
-        guard !isApplyingProgrammaticLayout else { return }
+        guard lifecycleGate.shouldForwardUserWindowGeometryEvent() else { return }
+        let screenRect = currentVisibleScreenRect()
         if let devWindow = notification.object as? BorderlessDeviceWindow {
-            // 仅通知该设备窗自身移动，0 控制发送，绝不联动其他设备窗。
-            viewModel.notifyWindowMoved(deviceID: devWindow.deviceID)
+            let topLeft = DesktopWindowLayoutEngine.fromAppKitScreenFrame(
+                devWindow.frame,
+                in: screenRect
+            )
+            // ③ 持久化手动拖窗坐标，0 控制发送，绝不联动其他设备窗；并即时更新 HUD 避让。
+            viewModel.notifyWindowMoved(deviceID: devWindow.deviceID, manualFrame: topLeft)
+            syncPrecisionHUD()
         } else if let console = notification.object as? FloatingConsoleWindow {
-            let screenRect = currentVisibleScreenRect()
             let topLeft = DesktopWindowLayoutEngine.fromAppKitScreenFrame(
                 console.frame,
                 in: screenRect
             )
             consoleCustomOrigin = topLeft.origin
+            syncPrecisionHUD()
         }
     }
 
@@ -396,11 +457,15 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
     }
 
     func windowDidResize(_ notification: Notification) {
-        guard !isApplyingProgrammaticLayout,
+        guard lifecycleGate.shouldForwardUserWindowGeometryEvent(),
               let devWindow = notification.object as? BorderlessDeviceWindow else { return }
-        let baseW = lastBaseScreenWidthByDevice[devWindow.deviceID] ?? devWindow.frame.width
-        let newScale = baseW > 1 ? Double(devWindow.frame.width / baseW) : 1.0
-        // 仅通知该设备窗自身缩放，0 控制发送，绝不联动其他设备窗。
-        viewModel.notifyWindowResized(deviceID: devWindow.deviceID, newScale: newScale)
+        let screenRect = currentVisibleScreenRect()
+        let topLeft = DesktopWindowLayoutEngine.fromAppKitScreenFrame(
+            devWindow.frame,
+            in: screenRect
+        )
+        // ① & ③ 仅持久化手动缩放后的窗口几何，0 控制发送、绝不改写内容 zoomScale、绝不联动他窗；并即时更新 HUD 避让。
+        viewModel.notifyWindowResized(deviceID: devWindow.deviceID, manualFrame: topLeft)
+        syncPrecisionHUD()
     }
 }
