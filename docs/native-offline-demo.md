@@ -8,7 +8,7 @@
 
 - **1 个独立浅色半透明控制台浮窗（`FloatingConsoleWindow`）**：
   - 独立于所有设备屏幕，默认停靠于屏幕右侧垂直居中，宽 `clamp(screenW × 18.8%, 248, 306) pt`、圆角 `23 pt`、内边距 `12 pt`，高度随设备行数自适应；收起后切换为右上角紧凑浮条（`246 × 44 pt`），随时可恢复。
-  - 强浅色高对比外观（Aqua 毛玻璃 + 高对比文字/浅蓝胶囊选中行 `#C9E2FE` 与清晰蓝字 `#0057C7`），顶部复用打包资源 `FlynMark.png` 叠翼品牌图标、标题、`本地回放` 标签及「恢复已关闭设备窗 / 离线隔离审计」入口；分段切换 `平铺 | 聚焦 | 总览`；展示真实就绪/掉线计数（`3 台就绪` / `2 就绪 · 1 掉线` / `2 就绪 · 1 恢复中`，避免「离线 + 在线」歧义，绝不伪造多余设备）与 `4 台 / 页` 排布容量菜单；底部 6 个单色图标全部绑定真实可用功能（旋转 90°、模拟 B 掉线/恢复、Option/M 精准像素坐标、内存截图、显隐画外名签、收起控制台）。
+  - 强浅色高对比外观（Aqua 毛玻璃 + 高对比文字/浅蓝胶囊选中行 `#C9E2FE` 与清晰蓝字 `#0057C7`），顶部复用打包资源 `FlynMark.png` 叠翼品牌图标、标题、`本地回放` 标签及「恢复已关闭设备窗 / 离线隔离审计」入口；分段切换 `平铺 | 聚焦 | 总览`；展示真实就绪/掉线计数（`3 台就绪` / `2 就绪 · 1 掉线` / `2 就绪 · 1 恢复中`，避免「离线 + 在线」歧义，绝不伪造多余设备）与常驻右侧 `4 台 / 页` 排布容量菜单；瞬态反馈仅原位替换固定 `24 pt` 状态槽左侧状态文本（保留右侧 `3/4 台 / 页` 菜单入口与完整 `.help`/无障碍值，经 `ConsoleStatusBannerState` 单调序号防止恢复后残留旧关闭提示或被迟到回调/旧定时器误覆写与误清），布局公式核算三路紧凑控制台恒定 `296 pt`、`0 pt` 高度差与 `0 pt` 工具行位移；底部 6 个单色图标全部绑定真实可用功能（旋转 90°、模拟 B 掉线/恢复、Option/M 精准像素坐标、内存截图、显隐画外名签、收起控制台）。
 - **每台显示设备 1 个独立顶层无边框原生窗口（`BorderlessDeviceWindow`）**：
   - 首轮默认运行真实三路离线回放：可控演示 A（`iPhone 15 Pro`，`590×1278`，水印 `WM-A`）、可控演示 B（`Pixel 9 Pro`，`640×1428`，水印 `WM-B`）、常驻仅投屏演示 C（`iPhone Air`，`630×1368`，对齐原型 `1260×2736` 半尺寸，同宽下与 A 高差 `≤ 2%`，水印 `WM-C`，常驻 `lock.fill` 与「仅投屏」标识且无可控入口）；排版引擎同时完整支持 1/2/3/4/N 台独立窗口排布。
   - 窗口之间露出真实 macOS 桌面，按设备分辨率比例呈现圆角与柔和阴影，视频四角严格 `0` 徽标与 `0` 调试浮字遮挡；重写 `canBecomeKey = true` / `canBecomeMain = true` 确保无边框窗口真实收发焦点与快捷键。
@@ -52,7 +52,7 @@
 | 类别 | 当前状态 | 覆盖范围与说明 |
 | --- | --- | --- |
 | **静态与构建检查** | 已通过（同 SHA 自动执行） | Swift 6 严格并发编译、无签名 `xcodebuild`（含 `FlynKit_Media.bundle` 资源打包）、`node scripts/check-prototype.cjs`、`docs/prototype/` 与 `docs/validation/` 相对 `origin/main` 0 改动、PR #14 双 CI 检查 |
-| **离屏无头回归已验证** | 已通过（同 SHA 自动执行） | `Packages/FlynKit` 全量 97 项单元测试（95 项离线通过 + 2 项真机烟雾显式跳过；新增 `FLYN006Round7PolishTests` 与 `SyntheticFramePolishTests`：C `630×1368` 与 A 高差 `≤ 2%`、生产 `DesktopWindowLayoutSignature` 重按平铺决策链、`cursorarrow`/`lock.fill` 符号校验、去歧义就绪文案与三路矢量手机画面离屏渲染验证；保留全部 `FLYN006Round6RegressionTests`、`IndependentBorderlessWindowsTests`、FLYN-007 并发与反例回归、`Media` 三时间戳/去重与零副作用边界） |
+| **离屏无头回归已验证** | 已通过（同 SHA 自动执行） | `Packages/FlynKit` 全量 99 项单元测试（97 项离线通过 + 2 项真机烟雾显式跳过；新增 `FLYN006ConsoleBannerAndHeightTests` 验证恢复全部/单机重开即时清除旧关闭提示、单调序号拒绝迟到回调与过期定时器，以及纯逻辑布局公式核算下仅替换 24 pt 状态槽左侧文本并常驻右侧每页台数 Menu 时保持三路 `296 pt`、`0 pt` 高度差与 `0 pt` 工具行位移；注：真实 AppKit 窗口内 `NSHostingController` 实窗高度仍属实窗待验收项；保留全部 `FLYN006Round7PolishTests`、`SyntheticFramePolishTests`、`FLYN006Round6RegressionTests`、`IndependentBorderlessWindowsTests`、FLYN-007 并发与反例回归、`Media` 三时间戳/去重与零副作用边界） |
 | **真实桌面实窗待验收** | **未测（本阶段禁止启动桌面窗）** | 真实 macOS 桌面独立无边框窗与浅色半透明控制台目视验收（`1512×893` / `1920×1080`、窗间真实桌面透出、高对比可读性、单窗拖窗/等比缩放/关重开手感、外部 Option HUD 实窗表现、5 分钟连续运行稳定性基线、真实显示器 `MTLDrawable.presentedTime` 上屏延迟与 VoiceOver 朗读） |
 | **真机与分发阶段未授权** | **未授权（硬隔离 0 调用）** | 真实 Android/iPhone 连接、ADB/CoreDevice/scrcpy/AirPlay 实机联调、真机多机并发与长稳、代码签名、公证、App Sandbox / entitlements 与对外分发 |
 

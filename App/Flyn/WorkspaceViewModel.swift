@@ -256,6 +256,7 @@ final class WorkspaceViewModel {
     var isOptionPressed: Bool = false
     var isShiftPressed: Bool = false
     var statusBanner: String? = nil
+    private var syncedBannerRevision: UInt64 = 0
     var activeInspection: PrecisionInspection? = nil
     var activePrecisionOverlay: ActivePrecisionOverlay? = nil
     /// R3 ②：按窗口独立托管的截图预览（状态权威在 `DeviceCore.windowModalSlots`，此处仅附带按 `presentationID` 索引的图像）。
@@ -586,39 +587,16 @@ final class WorkspaceViewModel {
     func handleSecondaryWindowClosed() {
         // R3 ②：由 DeviceCore.closeSecondaryWindow 统一推进副窗会话代次并仅清理 `.secondary` 弹层/截图槽位，绝不触碰 `.main`。
         coordinator.dispatchCloseSecondaryWindow()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.coordinator.drainPendingEvents()
-            if let msg = self.controller.lastStatusMessage {
-                self.showBanner(msg)
-            }
-        }
     }
 
     func handleSecondaryWindowOpened() {
         let isColdStart = !hasCompletedColdStartSecondaryOpen
         hasCompletedColdStartSecondaryOpen = true
         coordinator.dispatchReopenSecondaryWindow(isColdStart: isColdStart)
-        if !isColdStart {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.coordinator.drainPendingEvents()
-                if let msg = self.controller.lastStatusMessage {
-                    self.showBanner(msg)
-                }
-            }
-        }
     }
 
     func handleDeviceWindowClosed(_ deviceID: UUID) {
         coordinator.dispatchCloseDeviceWindow(deviceID)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.coordinator.drainPendingEvents()
-            if let msg = self.controller.lastStatusMessage {
-                self.showBanner(msg)
-            }
-        }
     }
 
     func reopenDeviceWindow(_ deviceID: UUID) {
@@ -627,14 +605,12 @@ final class WorkspaceViewModel {
             guard let self else { return }
             await self.coordinator.drainPendingEvents()
             self.onBringDeviceWindowToFront?(deviceID)
-            if let msg = self.controller.lastStatusMessage {
-                self.showBanner(msg)
-            }
         }
     }
 
     func restoreAllDeviceWindows() {
         coordinator.dispatchRestoreAllDeviceWindows()
+        syncPublishedStateFromController()
     }
 
     func notifyWindowMoved(deviceID: UUID, manualFrame: CGRect? = nil) {
@@ -755,9 +731,6 @@ final class WorkspaceViewModel {
         // 点仅投屏 C 时立即同步撤权 A/B，绝不伪造其他窗口激活或授予 C 输入权。
         coordinator.dispatchSelectDevice(deviceID, in: .device(deviceID), from: .console)
         onBringDeviceWindowToFront?(deviceID)
-        if entry.isPermanentlyViewOnly {
-            showBanner("仅投屏模式已阻断输入")
-        }
     }
 
     func rotateDevice(_ deviceID: UUID) {
@@ -775,9 +748,6 @@ final class WorkspaceViewModel {
                 )
             }
             self.syncPublishedStateFromController()
-            if let msg = self.controller.lastStatusMessage {
-                self.showBanner(msg)
-            }
         }
     }
 
@@ -798,9 +768,6 @@ final class WorkspaceViewModel {
                     renderImmediately: true
                 )
                 self.syncPublishedStateFromController()
-                if let msg = self.controller.lastStatusMessage {
-                    self.showBanner(msg)
-                }
             }
         case .live:
             entry.frameSlot.setFrozenForDisconnect(true)
@@ -808,9 +775,6 @@ final class WorkspaceViewModel {
             coordinator.dispatchSimulateDisconnect(deviceID: deviceID) { [weak self] in
                 guard let self else { return }
                 self.syncPublishedStateFromController()
-                if let msg = self.controller.lastStatusMessage {
-                    self.showBanner(msg)
-                }
             }
         }
     }
@@ -881,6 +845,14 @@ final class WorkspaceViewModel {
         activeInspection = controller.activeInspection
         activePrecisionOverlay = controller.activePrecisionOverlay
 
+        // 单调序号同步控制台瞬态提示：杜绝旧回调覆写与旧定时器误清。
+        let latestBanner = controller.consoleStatusBanner
+        if latestBanner.revision != syncedBannerRevision {
+            syncedBannerRevision = latestBanner.revision
+            statusBanner = latestBanner.message
+            scheduleBannerAutoClear(for: latestBanner)
+        }
+
         // R3 ②：按窗口同步 DeviceCore 托管的截图与离线边界弹层状态，并自动裁剪已失活的图像缓存。
         let trackedWindows: [WorkspaceWindowID] = [.console, .main, .secondary] + controller.devices.map { .device($0.id) }
         var activeIDs: Set<UUID> = []
@@ -933,15 +905,25 @@ final class WorkspaceViewModel {
         onPrecisionHUDNeedsSync?()
     }
 
-    func showBanner(_ message: String) {
-        statusBanner = message
+    func showBanner(_ message: String, expectedRevision: UInt64? = nil) {
+        guard controller.publishConsoleStatusBanner(message, expectedRevision: expectedRevision) != nil else {
+            return
+        }
+        syncPublishedStateFromController()
+    }
+
+    private func scheduleBannerAutoClear(for state: ConsoleStatusBannerState) {
         bannerClearTask?.cancel()
+        bannerClearTask = nil
+        guard state.message != nil else { return }
+        let targetRevision = state.revision
         bannerClearTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.2))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if self?.statusBanner == message {
-                    self?.statusBanner = nil
+                guard let self else { return }
+                if self.controller.clearConsoleStatusBanner(ifMatchingRevision: targetRevision) {
+                    self.syncPublishedStateFromController()
                 }
             }
         }
