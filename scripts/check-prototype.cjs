@@ -20,9 +20,23 @@ try {
   assert(preview.equals(fs.readFileSync(path.join(prototype, 'Flyn.html'))),
     'Stale Flyn.html. Run node docs/prototype/Source/build.cjs');
   assert.doesNotMatch(preview.toString(), /@(MARK|LAKE)@|\/\*(STYLE|SCRIPTS)\*\/|<script[^>]+src=/i);
-  const decisions = fs.readdirSync(path.join(root, 'docs/decisions'))
-    .filter(name => name.endsWith('.md')).map(name => 'docs/decisions/' + name);
-  for (const file of ['README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/glossary.md', 'docs/prototype/使用说明.md', ...decisions]) {
+  const collectMarkdown = dir => {
+    const full = path.join(root, dir);
+    if (!fs.existsSync(full)) return [];
+    const results = [];
+    for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        results.push(...collectMarkdown(rel));
+      } else if (entry.name.endsWith('.md')) {
+        results.push(rel);
+      }
+    }
+    return results;
+  };
+  const decisions = collectMarkdown('docs/decisions');
+  const execPlans = collectMarkdown('docs/exec-plans');
+  for (const file of ['README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/glossary.md', 'docs/prototype/使用说明.md', ...decisions, ...execPlans]) {
     const doc = path.join(root, file);
     for (const [, href] of fs.readFileSync(doc, 'utf8').matchAll(/\]\(([^)]+)\)/g)) {
       if (/^(https?:|#)/.test(href)) continue;

@@ -17,6 +17,7 @@
 | 长期架构边界、模块职责、会话与输入安全不变量 | [docs/architecture.md](docs/architecture.md) | 原生工程建立后为关键不变量配对应测试 |
 | 影响骨架、交付形态或安全边界的决定 | [docs/decisions/](docs/decisions/README.md) | 决策转为「已接受」后再写入架构说明和默认配置 |
 | 阶段目标、排期、实验计划、验收口径与历次实测索引 | [docs/macos-development-plan.md](docs/macos-development-plan.md) | 无 |
+| 正在推进的跨 PR 阶段任务、验收命令与中途记录 | [docs/exec-plans/active/](docs/exec-plans/README.md) | 阶段完成后移入 `completed/`；涉及架构或硬边界变化时回写架构说明或 ADR |
 | 各项真机能力的当前状态、风险与最新证据 | [docs/validation/README.md](docs/validation/README.md) | 脱敏实测放同目录，并在开发方案的「验证进度」追加一行 |
 | 易混概念与代码命名口径 | [docs/glossary.md](docs/glossary.md) | 无 |
 | 开发规矩与人工确认边界 | [AGENTS.md](AGENTS.md)（[CLAUDE.md](CLAUDE.md) 引用它） | 无 |
@@ -29,6 +30,13 @@
 - 引入、升级或内嵌第三方二进制与外部工具（如 `adb`、`scrcpy-server`、`UxPlay`、`pymobiledevice3`），尤其是涉及 GPLv3 等许可边界时；
 - 放宽输入安全边界（只读阻断、同机核对、锁屏停发、过期代次丢弃）或修改架构分层规则；
 - 清除或改写已有真机配对记录、重启或卸载共享 `adb server`，以及启动会打开桌面窗口、抢占焦点或注入系统键鼠的自动化操作。
+
+## 执行与协作
+
+- **执行计划与及时归档**：跨多个 PR 的阶段工作在 [docs/exec-plans/active/](docs/exec-plans/README.md) 维护执行计划，作为跨会话接力的唯一施工单。同一时间活跃计划控制在 1–2 份，阶段完成后立即移入 `completed/`；单 PR 可完成的小改动不建计划。
+- **小 PR 与任务隔离**：一任务一分支/worktree，每个 PR 保持边界单一、可一次审完，并附明确验收命令。不要把无关重构、视觉精修与底层协议改动堆进同一个超大 PR。
+- **高风险独立上下文复核**：涉及输入路由、同机核对、只读阻断、锁屏停发、会话代次淘汰、进程与转发清理、第三方依赖许可或架构分层规则的改动，合并前另开全新上下文的 agent 做独立反例复核，再由人审。
+- **真机与共享资源不并行**：worktree 只隔离代码文件，不隔离物理手机、共享 `adb server`、AirPlay 端口和系统配对状态。多会话并行仅限离线构建、回放与单元测试；真机实验与共享端口调试必须串行独占。
 
 ## 验证记录
 
