@@ -2,9 +2,33 @@
 
 ## 开始前
 
-- 先读 [README](README.md) 和[架构说明](docs/architecture.md)。区分原型行为、原生方案与已验证的真机能力。
-- 文档和面向用户的默认文案使用中文。代码标识符、命令与平台 API 保留原名。
+- 先读 [README](README.md)、[架构说明](docs/architecture.md)和[术语表](docs/glossary.md)。区分原型行为、原生方案与已验证的真机能力。
+- 文档和面向用户的默认文案使用中文，术语统一按[术语表](docs/glossary.md)执行。代码标识符、命令与平台 API 保留原名。
+- **文档与代码或最新实测对不上时**，以代码、协议定义和最新脱敏实测为准，先指出差异并与人确认，不要默默照着旧文档改代码。
 - 按任务范围修改。原生工程尚未创建。开始原生任务后再选定 Xcode 版本、最低 macOS、签名和依赖，并把可复现的构建与测试命令写回 README。
+
+## 每件事写在哪
+
+同一类事实只在一处维护完整口径，别处放链接、不重复抄写：
+
+| 内容 | 唯一来源 | 另外要同步 |
+| --- | --- | --- |
+| 项目定位、原型入口、运行与检查命令 | [README.md](README.md) | 无 |
+| 长期架构边界、模块职责、会话与输入安全不变量 | [docs/architecture.md](docs/architecture.md) | 原生工程建立后为关键不变量配对应测试 |
+| 影响骨架、交付形态或安全边界的决定 | [docs/decisions/](docs/decisions/README.md) | 决策转为「已接受」后再写入架构说明和默认配置 |
+| 阶段目标、排期、实验计划、验收口径与历次实测索引 | [docs/macos-development-plan.md](docs/macos-development-plan.md) | 无 |
+| 各项真机能力的当前状态、风险与最新证据 | [docs/validation/README.md](docs/validation/README.md) | 脱敏实测放同目录，并在开发方案的「验证进度」追加一行 |
+| 易混概念与代码命名口径 | [docs/glossary.md](docs/glossary.md) | 无 |
+| 开发规矩与人工确认边界 | [AGENTS.md](AGENTS.md)（[CLAUDE.md](CLAUDE.md) 引用它） | 无 |
+
+## 需要先问人
+
+以下改动或操作涉及安全、许可、设备状态或不可逆配置，执行前先确认：
+
+- 选定或变更 Xcode 版本、最低 macOS、签名团队、App Sandbox、本地网络权限或开源分发许可；
+- 引入、升级或内嵌第三方二进制与外部工具（如 `adb`、`scrcpy-server`、`UxPlay`、`pymobiledevice3`），尤其是涉及 GPLv3 等许可边界时；
+- 放宽输入安全边界（只读阻断、同机核对、锁屏停发、过期代次丢弃）或修改架构分层规则；
+- 清除或改写已有真机配对记录、重启或卸载共享 `adb server`，以及启动会打开桌面窗口、抢占焦点或注入系统键鼠的自动化操作。
 
 ## 验证记录
 

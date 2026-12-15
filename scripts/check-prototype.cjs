@@ -22,7 +22,7 @@ try {
   assert.doesNotMatch(preview.toString(), /@(MARK|LAKE)@|\/\*(STYLE|SCRIPTS)\*\/|<script[^>]+src=/i);
   const decisions = fs.readdirSync(path.join(root, 'docs/decisions'))
     .filter(name => name.endsWith('.md')).map(name => 'docs/decisions/' + name);
-  for (const file of ['README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/prototype/使用说明.md', ...decisions]) {
+  for (const file of ['README.md', 'AGENTS.md', 'docs/architecture.md', 'docs/glossary.md', 'docs/prototype/使用说明.md', ...decisions]) {
     const doc = path.join(root, file);
     for (const [, href] of fs.readFileSync(doc, 'utf8').matchAll(/\]\(([^)]+)\)/g)) {
       if (/^(https?:|#)/.test(href)) continue;
