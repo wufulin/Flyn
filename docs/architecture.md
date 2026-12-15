@@ -20,6 +20,36 @@
 
 独立浅色控制台与各独立无边框设备窗口共享同一份会话状态，各设备窗独立维护位置、等比缩放与开闭生命周期，同一时刻全应用仅允许一个明确的输入目标。窗口不直接启动外部进程。
 
+### 模块分层与依赖方向约束
+
+原生工程由 `Packages/FlynKit` 内的四个 Swift 6 库目标与顶层 macOS 应用 `App/Flyn` 组成，依赖方向严格自上而下无环（由 [Package.swift](../Packages/FlynKit/Package.swift) 与离线守卫测试 `DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests` 共同校验）：
+
+```mermaid
+flowchart TD
+    App["App/Flyn（SwiftUI / AppKit 组合层）"]
+    Android["AndroidBridge"]
+    Apple["AppleBridge"]
+    Media["Media"]
+    Core["DeviceCore（纯领域与安全核心）"]
+    App --> Android
+    App --> Apple
+    App --> Media
+    App --> Core
+    Android --> Media
+    Android --> Core
+    Apple --> Media
+    Apple --> Core
+    Media --> Core
+```
+
+| 层级 | 允许依赖的内部模块 | 禁止依赖 / 硬边界 | 当前实测与说明 |
+| --- | --- | --- | --- |
+| `DeviceCore` | 无（仅限 `Foundation` / `CoreGraphics` / `os` / `Darwin`） | 禁止导入 `Media`、`AndroidBridge`、`AppleBridge`、`AppKit`、`SwiftUI` 及音视频/渲染框架 | 已由 `packageManifestEnforcesLayeredTargetDependencies` 与 `sourceImportsComplyWithModuleLayeringBoundaries` 离线校验；`InputCriticalSection.swift` 与 `InputRouter.swift` 由 `hotPathFilesContainZeroAwaitSuspension` 校验零 `await` / 非 GCD `async` / `Task` 派生 |
+| `Media` | `DeviceCore` | 禁止导入 `AndroidBridge`、`AppleBridge`、`AppKit`、`SwiftUI` | `LatestFrameSlot.swift`、`VideoToolboxDecoder.swift`、`MetalVideoRenderer.swift` 同步校验零 `await` 挂起与零 `Task` 派生（仅保留 GCD `.async` 非阻塞派发） |
+| `AndroidBridge` | `DeviceCore`、`Media` | 禁止导入 `AppleBridge`、`AppKit`、`SwiftUI` | 长驻 `scrcpy-server` 子进程经 `ProcessSupervisor` 监管；短生命周期探测/转发命令（`AdbDeviceDiscovery`、`ScrcpySessionDriver` 的 `adb` 单次调用）目前仍直接使用 `Foundation.Process`，后续统一收口前须显式留意 |
+| `AppleBridge` | `DeviceCore`、`Media` | 禁止导入 `AndroidBridge`、`AppKit`、`SwiftUI` | 长驻 `flyn_iphone_bridge.py` 经 `ProcessSupervisor` 监管；短生命周期设备枚举（`CoreDeviceDiscovery` 的 `xcrun devicectl`）目前直接使用 `Foundation.Process` |
+| `App/Flyn` | `DeviceCore`、`Media`、`AndroidBridge`、`AppleBridge`（顶层组合层） | 禁止直接启动外部子进程（`Process` / `NSTask` / `NSUserUnixTask` / `posix_spawn` / `popen` / `openApplication` 等），禁止被任何 `FlynKit` 模块反向依赖 | 零外部子进程调用已由 `sourceImportsComplyWithModuleLayeringBoundaries` 离线校验；[project.yml](../project.yml) 已链接四个库产物，当前离线演示代码仅导入 `DeviceCore` 与 `Media`（现状事实，未锁定禁止未来真机接入时按顶层组合层权限引入桥接模块） |
+
 ## 两条接入路径
 
 ### Android
@@ -53,6 +83,24 @@
 1. 根据窗口实际视频矩形去除留白，将指针转换为归一化坐标，再结合旋转与设备尺寸映射到平台坐标。落在留白区的事件直接丢弃。
 2. 手势开始时固定目标与会话代次。方向、连接或目标变化时结束原手势并清空旧队列，不向新设备重放。
 3. 视频丢失时暂停输入。控制断线时仍可查看画面。恢复连接后重新核对身份与能力，不自动补发结果未知的操作。
+
+### 核心不变量与守卫测试映射
+
+> **测试框架口径说明**：[Packages/FlynKit/Tests](../Packages/FlynKit/Tests/) 当前全部离线测试采用 **Swift Testing**（`import Testing`、`@Suite` / `@Test`，通过 `swift test --package-path Packages/FlynKit` 运行），尚未引入独立 `XCTestCase` 或 `App/Flyn` UI 自动化测试目标。下表严格按当前代码与测试实况登记；未落地或未自动化的红线显式标出，不以离线测试替代桌面实窗或真机验收。
+
+| 核心不变量 / 安全红线 | 当前落地与覆盖状态 | 守卫测试定位（`Target / Suite.func`） | 未自动化项与当前限制 |
+| --- | --- | --- | --- |
+| **只读阻断**（仅投屏在分发层阻断全部输入，保留画面与本地截图） | **已落地 · 离线已自动化** | `DeviceCoreTests / DeviceSessionAndIsolationTests.viewOnlyBlocksAllInputButAllowsCapture`<br>`DeviceCoreTests / DeviceSessionAndIsolationTests.tapAndDoubleClickPolicyMatchesADR0009`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.fullMuseMouseKeyboardAndReadOnlySequence`<br>`AppleBridgeTests / AppleBridgeTests.routeBUnifiedBindingAndViewOnlyCapabilities`<br>`AppleBridgeTests / CoreDeviceDriverTests.coreDeviceDriverEndToEndWithMockBridge`<br>`AndroidBridgeTests / AndroidBridgeTests.scrcpySessionDriverEndToEndOffline` | 桌面实窗 `AppKit` 事件到 `OfflineWorkspaceEventCoordinator` 的真实窗体点击接线未自动化（属实窗待验收） |
+| **同机核对 / 同机绑定**（[ADR 0002](decisions/0002-iphone-route.md) 路线 A′ 唯一性、过期与换源失效；路线 B 身份核对；禁止按同名合并） | **判定层已落地 · 离线已自动化；真机双机待测** | `AppleBridgeTests / AppleBridgeTests.swappingVideoSourcesOrAmbiguousFramesSendsZeroTouches`<br>`AppleBridgeTests / AppleBridgeTests.routeABindingExpiresAndInvalidatesOnConnectionChange`<br>`AppleBridgeTests / AppleBridgeTests.routeBUnifiedBindingAndViewOnlyCapabilities`<br>`DeviceCoreTests / DeviceSessionAndIsolationTests.registryNeverMergesSameNameWithoutIdentityAndMigratesDisplays` | **未自动化 / 待验证**：缺第二台物理 iPhone，双真机错配与换源联调未测；路线 A 真实 UxPlay AirPlay 接收端与感知指纹/挑战图案端到端核对尚未接入 |
+| **锁屏停发**（手动锁屏/保活帧立即阻断输入，唤醒仅点亮不绕过解锁） | **未落地 · 未自动化** | 无（当前 `DeviceSession`、`InputCriticalSection`、`AppleBridge`、`AndroidBridge` 与 `flyn_iphone_bridge.py` 均尚未实现锁屏/保活帧状态机及锁屏拒发路径） | **显式缺口**：当前仅有[独立工具息屏实测](validation/2026-12-15-iphone-sleep-camera.md)结论，客户端接入真机阶段须在 `DeviceCore` 与平台桥接层补齐锁屏状态检测、阻断原因与离线/真机守卫测试 |
+| **会话代次淘汰与同步临界区防 TOCTOU**（旧代次帧与输入全部丢弃，校验/写入/撤权同锁串行，快照单调不倒退） | **已落地 · 离线已自动化** | `DeviceCoreTests / DeviceSessionAndIsolationTests.rejectsStaleFramesAndStaleInputs`<br>`DeviceCoreTests / DeviceSessionAndIsolationTests.criticalSectionRejectsWhenGenerationChangesRightBeforeCheck`<br>`DeviceCoreTests / DeviceSessionAndIsolationTests.concurrentStressYieldsZeroStaleDispatches`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.flny005CriticalSectionBarrierInterleavingsTenRounds`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.bDisconnectAndRecoverTenRoundsPreservesAAndCumulativeCounts`<br>`DeviceCoreTests / FLYN007ReworkCounterexampleTests.p0_2_sharedCoordinatorOrderedDownUpAndNoResurrectionAcrossRevocation`<br>`DeviceCoreTests / FLYN007ReworkCounterexampleTests.p1_2_concurrentGrantVsRevokeAndBidirectionalTenRoundBarrier`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_traceProbe1_p0_r2_1_queuedPointersInvalidatedAcrossAllPreemptions`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_traceProbe3_p1_r2_3_inFlightOldOrientationFrameAfterRotationMustNotLockGeometryID`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_traceProbe4_p2_r2_4_snapshotMonotonicityAgainstConcurrentSyncRevoke`<br>`AppleBridgeTests / AppleBridgeTests.bridgePipeCodecAndToolVerification`<br>`AndroidBridgeTests / AndroidBridgeTests.adbGlobalRestartInvalidatesAllAndroidSessionsOnly` | 真机 USB/Wi-Fi 切换与高频断网重连下的端到端代次淘汰尚待客户端真机集成验收 |
+| **画面外拒点与坐标/方向/Retina 映射**（留白/黑边拒点、四角边界钳位、旋转与未知方向拒发、AppKit 原点翻转与跨 Retina 逻辑点一致） | **已落地 · 离线已自动化** | `DeviceCoreTests / CoordinateMapperTests.matchesDocumentedExample`<br>`DeviceCoreTests / CoordinateMapperTests.cornersCenterAndMaxPixelClamping`<br>`DeviceCoreTests / CoordinateMapperTests.rejectsLetterboxAndPillarboxClicks`<br>`DeviceCoreTests / CoordinateMapperTests.rotationMappingAndUnknownOrientationRefusal`<br>`DeviceCoreTests / CoordinateMapperTests.appKitOriginFlipZoomPanAndRetinaInvariance`<br>`DeviceCoreTests / CoordinateMapperTests.restoresKnownActiveCrop`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.fiveByFiveGridCornersAndLetterboxPortraitAndLandscape`<br>`DeviceCoreTests / FLYN006Round6RegressionTests.aspectLockedResizeZeroDoubleScalingAndCombinedContentZoomAccuracy` | 真实跨 Retina（1x/2x）外接显示器实窗拖窗与点击命中精度的桌面验收未自动化 |
+| **跨设备隔离、单输入目标与手势不串控**（切换目标在原设备安全结束手势、跨窗/跨设备故障与弹层零串扰、选只读 C 同步撤权原目标且不授输入权） | **离线多会话已自动化；双真机待测** | `DeviceCoreTests / DeviceSessionAndIsolationTests.targetSwitchEndsGestureOnOriginalDeviceWithoutLeakingToNewDevice`<br>`DeviceCoreTests / DeviceSessionAndIsolationTests.concurrentStressYieldsZeroStaleDispatches`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.hundredTapsPerControllableDeviceAndHundredCrossWindowSwitches`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.secondaryWindowCloseAndReopenTenRoundsPreservesABAndReadOnlyC`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_group1_pendingSecondaryActivationThenRightArrowMustNotArmBackgroundB`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_group2a_bDisconnectRecoverRotateMustNotInterruptArmedA`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_group4_windowScopeAndBRecoveryIdempotency`<br>`DeviceCoreTests / FLYN007Round3RegressionTests.r3_item1_mainConsoleClickSecondaryC_revokesSynchronouslyAndKeepsMainActive`<br>`DeviceCoreTests / FLYN007Round3RegressionTests.r3_item2_dualWindowScreenshots_forwardReverseDismiss_andMultiModalCoexistence`<br>`DeviceCoreTests / FLYN007Round3RegressionTests.r3_item3_applicationModalGlobalRevokeAndNoAutoReauth_vsWindowSheet`<br>`DeviceCoreTests / FLYN007Round4RegressionTests.r4_a2_selectCAndClearSelection_noDoubleEpochBumpAndNoSwallowedImmediateReselect`<br>`DeviceCoreTests / FLYN007Round4RegressionTests.r4_c1_secondaryNormalSheetPreservesActiveMainA_whileGlobalPreemptionsStillRevoke`<br>`DeviceCoreTests / IndependentBorderlessWindowsTests.multiWindowLifecycleAndSafetyInvariants`<br>`AndroidBridgeTests / AndroidBridgeTests.adbGlobalRestartInvalidatesAllAndroidSessionsOnly` | 双台物理设备并发隔离及 AppKit 真实多窗口焦点切换未自动化 |
+| **视频/控制状态分离与重连新画面核对**（视频丢失暂停输入；控制断线保留画面与截图；重连核对新画面与绑定前禁控且不补发排队操作） | **已落地 · 离线已自动化** | `DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.videoInterruptionPausesInputWhileControlFaultPreservesVideoAndCapture`<br>`DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.reconnectRequiresFreshFrameAndDoesNotReplayQueuedOperations`<br>`DeviceCoreTests / DeviceSessionAndIsolationTests.reconnectBackoffAndImmediateManualFallback` | 路线 B 相机/麦克风互斥（`code 9022`）的客户端暂停/降级策略尚未在原生驱动中实现与自动化 |
+| **真实呈现门禁**（拒绝 `presentedAt == nil` 与异窗/旧绑定/倒退回执，旋转或重绑后待新帧真实呈现才开放输入） | **已落地 · 离线已自动化；真实上屏回调待实窗验收** | `DeviceCoreTests / OfflineDualWindowRegressionTests.delayedBPresentationForeignReceiptsAndHoldAcrossFirstFrameTenRounds`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.rotationTenRoundsClearsPresentationAndRequiresFreshPresentedFrame`<br>`DeviceCoreTests / FLYN007ReworkCounterexampleTests.p0_3_sharedCoordinatorBindSurfaceSynchronouslyInvalidatesBeforeRendererRebind`<br>`DeviceCoreTests / FLYN007ReworkCounterexampleTests.p1_1_deduplicateSameFrameAndBRecoveryStaysFrozenUntilPresented`<br>`DeviceCoreTests / FLYN007ReworkCounterexampleTests.p1_1_threeTimestampsMissingPresentedAtRejectedAndFrozenZeroInflation`<br>`DeviceCoreTests / FLYN007Round2CounterexampleTests.r2_group2b_rapidABACoalescedSameSlotRebindMustRebindAndRejectStaleReceipt`<br>`MediaTests / MediaPipelineTests.frameSlotSeparatesGenerationAndPresentationMetrics`<br>`MediaTests / MediaPipelineTests.metalRendererThreeTimestampsDeduplicationAndFrozenSuppression` | 真实显示器 `MTLDrawable.addPresentedHandler` 上屏时序与延迟分布属桌面实窗待验收项 |
+| **人工接管与单项能力独立判定**（人工接管先撤旧持有者再开放；触控/截图/Home/键盘/文本独立放行） | **已落地 · 离线已自动化** | `DeviceCoreTests / DeviceSessionAndIsolationTests.humanTakeoverRevokesPreviousOwnerBeforeGrantingNewOwner`<br>`DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.perCapabilityGatingBlocksUnavailableActionsIndependently` | 真实 iPhone/Android 键盘与中文组合输入能力探测尚未在真机验收 |
+| **进程/转发清理、日志脱敏与离线零副作用隔离**（孤儿进程与 PID 复用保护、重启限流、单会话 `reverse` 清理、日志脱敏、离线模式零真机/账本副作用） | **已落地 · 离线已自动化** | `DeviceCoreTests / ProcessSupervisorTests.crashRecoveryProtectsReusedPIDAndCleansMatchingOrphan`<br>`DeviceCoreTests / ProcessSupervisorTests.handlesCorruptLedgerGracefully`<br>`DeviceCoreTests / ProcessSupervisorTests.enforcesPerDeviceRestartRateLimit`<br>`DeviceCoreTests / ProcessSupervisorTests.redactsSensitiveIdentifiersPairingCodesAndTextPayloads`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.offlineBoundaryGuaranteesZeroRealSideEffects`<br>`DeviceCoreTests / OfflineDualWindowRegressionTests.timelineLogsGesturesAndGenerationsWithoutPrivateData`<br>`AndroidBridgeTests / AndroidBridgeTests.scrcpySessionDriverEndToEndOffline`<br>`AppleBridgeTests / CoreDeviceDriverTests.coreDeviceDriverEndToEndWithMockBridge` | 真机强杀（`SIGKILL`）后的 `adb reverse` 与 `DisplayService` 会话回收仅在离线模拟或独立工具侧验证，客户端真机集成仍待实测（两条 `FLYN_LIVE_*_SMOKE` 入口默认跳过） |
+| **模块分层边界与热路径零 `await`**（`Package.swift` DAG、源码级 `import` 方向、`App/Flyn` 零直接起进程、[ADR 0006（提议）](decisions/0006-concurrency-model.md) 热路径零 `await` 与零 `Task` 派生） | **已落地 · 离线已自动化** | `DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.boundaryParserDetectsHiddenImportsAndIgnoresComments`<br>`DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.packageManifestEnforcesLayeredTargetDependencies`<br>`DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.sourceImportsComplyWithModuleLayeringBoundaries`<br>`DeviceCoreTests / ArchitectureBoundaryAndInvariantGuardTests.hotPathFilesContainZeroAwaitSuspension` | 基于源码词法剥离与 `Package.swift` 平衡栈解析校验，未接入 SwiftSyntax AST 级或 Xcode 工程 `pbxproj` 自动校验；`project.yml` 的产物链接变更仍需人工复核 |
 
 ## 分阶段验收
 
