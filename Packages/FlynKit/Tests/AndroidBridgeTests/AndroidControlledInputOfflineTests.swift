@@ -1165,8 +1165,10 @@ struct AndroidControlledInputOfflineTests {
         #expect(oobSwipe.downResult.wasDispatched)
         #expect(!oobSwipe.wasFullyDispatched)
         #expect(driver.session.inputExecutor.hasActiveGesture == false)
-        let oobSwipeBytes = await mockServer.waitForControlBytes(atLeast: 64)
+        // 第一步仍在画面内，第二步越界。等齐 DOWN、MOVE、CANCEL，避免只读到前两包。
+        let oobSwipeBytes = await mockServer.waitForControlBytes(atLeast: 3 * ScrcpyControlEncoder.touchEventPacketLength)
         let oobSwipeMsgs = try ScrcpyControlDecoder.decodeAll(oobSwipeBytes)
+        #expect(oobSwipeMsgs.count == 3)
         if case .injectTouch(let lastAct, _, let lastPt, _, _, _) = oobSwipeMsgs.last {
             #expect(lastAct == ScrcpyControlEncoder.androidActionCancel)
             #expect(lastPt.videoWidth == 496 && lastPt.videoHeight == 1080)
