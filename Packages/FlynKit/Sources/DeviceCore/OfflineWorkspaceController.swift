@@ -1992,6 +1992,7 @@ public final class OfflineWorkspaceController {
             isConsoleCollapsed: isConsoleCollapsed,
             openDeviceIDs: openDevices.map(\.id),
             orientations: openDevices.map { $0.orientation.rawValue },
+            displaySizes: openDevices.map { $0.session.currentSnapshot.latestFrame?.displayContentPixelSize ?? $0.nativeSize },
             screenRect: screenRect.integral,
             explicitLayoutActionRevision: explicitLayoutActionRevision
         )

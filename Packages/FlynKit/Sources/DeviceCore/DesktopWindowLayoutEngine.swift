@@ -55,6 +55,7 @@ public struct DesktopWindowLayoutSignature: Sendable, Equatable {
     public let isConsoleCollapsed: Bool
     public let openDeviceIDs: [UUID]
     public let orientations: [Int]
+    public let displaySizes: [PixelSize]
     public let screenRect: CGRect
     public let explicitLayoutActionRevision: UInt64
 
@@ -64,6 +65,7 @@ public struct DesktopWindowLayoutSignature: Sendable, Equatable {
         isConsoleCollapsed: Bool,
         openDeviceIDs: [UUID],
         orientations: [Int],
+        displaySizes: [PixelSize] = [],
         screenRect: CGRect,
         explicitLayoutActionRevision: UInt64
     ) {
@@ -72,6 +74,7 @@ public struct DesktopWindowLayoutSignature: Sendable, Equatable {
         self.isConsoleCollapsed = isConsoleCollapsed
         self.openDeviceIDs = openDeviceIDs
         self.orientations = orientations
+        self.displaySizes = displaySizes
         self.screenRect = screenRect
         self.explicitLayoutActionRevision = explicitLayoutActionRevision
     }

@@ -1,3 +1,4 @@
+import AndroidBridge
 import AppKit
 import CoreGraphics
 import DeviceCore
@@ -241,6 +242,7 @@ struct ManagedDeviceEntry: Identifiable {
 final class WorkspaceViewModel {
     let controller: OfflineWorkspaceController
     let coordinator: OfflineWorkspaceEventCoordinator
+    let androidUsbCoordinator: AndroidUsbCastingCoordinator
 
     var devices: [ManagedDeviceEntry] = []
     var hoveredDeviceID: UUID? = nil
@@ -341,14 +343,53 @@ final class WorkspaceViewModel {
         controller: OfflineWorkspaceController = OfflineWorkspaceController(
             runtimeMode: .offlineDemo,
             sideEffectGateway: OfflineZeroSideEffectGateway()
-        )
+        ),
+        androidUsbCoordinator: AndroidUsbCastingCoordinator? = nil
     ) {
         self.controller = controller
         self.coordinator = OfflineWorkspaceEventCoordinator(controller: controller)
+        self.androidUsbCoordinator = androidUsbCoordinator ?? AndroidUsbCastingCoordinator(
+            timeline: controller.timeline,
+            clock: controller.clock
+        )
         self.coordinator.onStateDidChange = { [weak self] in
             self?.syncPublishedStateFromController()
         }
         bootstrapOfflineEntries()
+    }
+
+    // MARK: - Android USB 离线回放与原生视图接入（FLY-005，默认零真机副作用）
+
+    var discoveredAndroidUsbDevices: [AndroidUsbDiscoveredDevice] {
+        androidUsbCoordinator.discoveredDevices
+    }
+
+    @discardableResult
+    func ingestOfflineAndroidUsbDiscoveryChunk(
+        _ chunk: Data,
+        autoStartAuthorized: Bool = false
+    ) async throws -> [AndroidUsbDiscoveredDevice] {
+        try await androidUsbCoordinator.ingestAdbTrackDevicesWireChunk(
+            chunk,
+            autoStartAuthorized: autoStartAuthorized
+        )
+    }
+
+    @discardableResult
+    func startAndroidUsbCasting(for deviceID: UUID) async throws -> AndroidUsbStartOutcome {
+        try await androidUsbCoordinator.startCasting(for: deviceID)
+    }
+
+    @discardableResult
+    func stopAndroidUsbCasting(for deviceID: UUID) async -> [AndroidResourceReleaseCall] {
+        await androidUsbCoordinator.stopCasting(for: deviceID)
+    }
+
+    func androidUsbNativeView(
+        for deviceID: UUID,
+        viewportSize: CGSize = CGSize(width: 360, height: 640)
+    ) -> NativeVideoSurfaceView {
+        androidUsbCoordinator.nativeView(for: deviceID, viewportSize: viewportSize)
     }
 
     private func bootstrapOfflineEntries() {

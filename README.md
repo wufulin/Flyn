@@ -67,6 +67,9 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
 # 仅运行 FLY-004 原生窗口显示/缩放、设备切换、断线提示与关闭重开离线回归集
 make test-flynkit FILTER=FLY004NativeWindowOfflineRegressionTests
 
+# 仅运行 FLY-005 Android USB 投屏原生接入离线验收套件（发现授权分流、首帧/旋转离屏渲染、重连迟到帧丢弃与资源释放）
+make test-flynkit FILTER=AndroidUsbNativeIntegrationOfflineTests
+
 # 无签名编译 macOS 原生 App
 xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \
   -destination 'platform=macOS,arch=arm64' \
