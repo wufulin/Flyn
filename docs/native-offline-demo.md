@@ -53,7 +53,7 @@
 | --- | --- | --- |
 | **静态与构建检查** | 已通过（同 SHA 自动执行） | Swift 6 严格并发编译、无签名 `xcodebuild`（含 `FlynKit_Media.bundle` 资源打包）、`node scripts/check-prototype.cjs`、`docs/prototype/` 与 `docs/validation/` 相对 `origin/main` 0 改动、PR #14 双 CI 检查 |
 | **离屏无头回归已验证** | 已通过（同 SHA 自动执行） | `Packages/FlynKit` 全量 99 项单元测试（97 项离线通过 + 2 项真机烟雾显式跳过；新增 `FLYN006ConsoleBannerAndHeightTests` 验证恢复全部/单机重开即时清除旧关闭提示、单调序号拒绝迟到回调与过期定时器，以及纯逻辑布局公式核算下仅替换 24 pt 状态槽左侧文本并常驻右侧每页台数 Menu 时保持三路 `296 pt`、`0 pt` 高度差与 `0 pt` 工具行位移；注：真实 AppKit 窗口内 `NSHostingController` 实窗高度仍属实窗待验收项；保留全部 `FLYN006Round7PolishTests`、`SyntheticFramePolishTests`、`FLYN006Round6RegressionTests`、`IndependentBorderlessWindowsTests`、FLYN-007 并发与反例回归、`Media` 三时间戳/去重与零副作用边界） |
-| **真实桌面实窗待验收** | **未测（本阶段禁止启动桌面窗）** | 真实 macOS 桌面独立无边框窗与浅色半透明控制台目视验收（`1512×893` / `1920×1080`、窗间真实桌面透出、高对比可读性、单窗拖窗/等比缩放/关重开手感、外部 Option HUD 实窗表现、5 分钟连续运行稳定性基线、真实显示器 `MTLDrawable.presentedTime` 上屏延迟与 VoiceOver 朗读） |
+| **真实桌面实窗待验收** | **未测（本阶段禁止启动桌面窗）** | 真实 macOS 桌面独立无边框窗与浅色半透明控制台目视验收（含 [FLY-004 四项待执行桌面实窗观察用例](validation/2026-12-28-native-window-offline-regression.md#3-必须在桌面观察的实窗验收用例ac-06--全部待执行)：显示与缩放、设备切换、断线、关闭重开，以及 `1512×893` / `1920×1080`、窗间真实桌面透出、高对比可读性、外部 Option HUD 实窗表现、5 分钟连续运行稳定性基线、真实显示器 `MTLDrawable.presentedTime` 上屏延迟与 VoiceOver 朗读） |
 | **真机与分发阶段未授权** | **未授权（硬隔离 0 调用）** | 真实 Android/iPhone 连接、ADB/CoreDevice/scrcpy/AirPlay 实机联调、真机多机并发与长稳、代码签名、公证、App Sandbox / entitlements 与对外分发 |
 
 ## 5. 构建与无头回归入口（供独立验收复核）

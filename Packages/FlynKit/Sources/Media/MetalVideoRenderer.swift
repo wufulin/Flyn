@@ -39,6 +39,30 @@ public enum MetalRendererError: Error, Sendable {
     case textureCacheCreationFailed(CVReturn)
 }
 
+/// 生产 Metal 渲染管线在无窗口内存纹理上的单次绘制结果（供无头离线回归核对实际画面矩形、像素与画面来源，0 NSWindow）。
+public struct OffscreenRenderedFrame: @unchecked Sendable {
+    public let texture: MTLTexture
+    public let viewportSize: CGSize
+    public let boundDeviceID: UUID?
+    public let drawnSnapshot: FrameSnapshot?
+    public let contentRect: CGRect?
+
+    /// 读取指定像素坐标处的 BGRA 通道值（左上原点，范围 0..<width × 0..<height）。
+    public func readBGRA(x: Int, y: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8)? {
+        guard x >= 0, y >= 0, x < texture.width, y < texture.height else {
+            return nil
+        }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        texture.getBytes(
+            &pixel,
+            bytesPerRow: 4,
+            from: MTLRegionMake2D(x, y, 1, 1),
+            mipmapLevel: 0
+        )
+        return (b: pixel[0], g: pixel[1], r: pixel[2], a: pixel[3])
+    }
+}
+
 private final class RetainedGPUResources: @unchecked Sendable {
     let objects: [AnyObject]
     init(_ objects: [AnyObject]) { self.objects = objects }
@@ -250,41 +274,48 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
-    public func draw(in view: MTKView) {
+    /// 查询当前绑定槽位与绑定键下可由渲染器立即绘制的帧快照（若槽位为空、已暂停或设备不匹配则返回 nil）。
+    public var currentRenderableSnapshot: FrameSnapshot? {
         let current = stateLock.withLock { state in
-            (
-                slot: state.frameSlot,
-                bindingKey: state.bindingKey,
-                onPresented: state.onPresented,
-                zoomScale: state.zoomScale,
-                panOffset: state.panOffset
-            )
+            (slot: state.frameSlot, bindingKey: state.bindingKey)
         }
-        guard !current.slot.isRenderingPaused else { return }
-        guard let drawable = view.currentDrawable,
-              let renderPassDescriptor = view.currentRenderPassDescriptor else {
-            return
+        guard !current.slot.isRenderingPaused,
+              let presented = current.slot.readLatest(),
+              presented.snapshot.session.deviceID == current.slot.deviceID,
+              (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) else {
+            return nil
         }
+        return presented.snapshot
+    }
 
+    private func encodeVideoPass(
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        commandBuffer: MTLCommandBuffer,
+        viewportSize: CGSize,
+        slot: LatestFrameSlot,
+        bindingKey: SurfaceBindingKey?,
+        zoomScale: Double,
+        panOffset: CGPoint
+    ) -> (drawnSnapshot: FrameSnapshot?, contentRect: CGRect?, retainedObjects: [AnyObject])? {
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
         renderPassDescriptor.colorAttachments[0].storeAction = .store
 
-        guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            return
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            return nil
         }
 
         var retainedObjects: [AnyObject] = []
         var drawnSnapshot: FrameSnapshot? = nil
+        var resolvedContentRect: CGRect? = nil
 
-        if let presented = current.slot.readLatest(),
-           presented.snapshot.session.deviceID == current.slot.deviceID,
-           (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) {
+        if let presented = slot.readLatest(),
+           presented.snapshot.session.deviceID == slot.deviceID,
+           (bindingKey == nil || bindingKey?.deviceID == presented.snapshot.session.deviceID) {
             let viewport = SurfaceViewport(
-                boundsSize: view.bounds.size,
-                zoomScale: current.zoomScale,
-                panOffset: current.panOffset,
+                boundsSize: viewportSize,
+                zoomScale: zoomScale,
+                panOffset: panOffset,
                 isTopLeftOrigin: true
             )
 
@@ -322,6 +353,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
 
                 if didEncodeDraw {
                     drawnSnapshot = presented.snapshot
+                    resolvedContentRect = CoordinateMapper.transformedContentRect(in: viewport, frame: presented.snapshot)
                     stateLock.withLock { state in
                         state.lastPresentedFrameID = presented.snapshot.frameID
                         state.renderedDrawCount &+= 1
@@ -331,6 +363,91 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         }
 
         encoder.endEncoding()
+        return (drawnSnapshot, resolvedContentRect, retainedObjects)
+    }
+
+    /// 使用与原生窗口完全相同的生产 Metal 着色器与坐标管线，在纯内存共享纹理上执行一次渲染（不创建任何 NSWindow）。
+    public func renderOffscreen(viewportSize: CGSize) -> OffscreenRenderedFrame? {
+        let current = stateLock.withLock { state in
+            (
+                slot: state.frameSlot,
+                bindingKey: state.bindingKey,
+                zoomScale: state.zoomScale,
+                panOffset: state.panOffset
+            )
+        }
+        guard !current.slot.isRenderingPaused else { return nil }
+        let texW = max(1, Int(viewportSize.width.rounded(.toNearestOrAwayFromZero)))
+        let texH = max(1, Int(viewportSize.height.rounded(.toNearestOrAwayFromZero)))
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: texW,
+            height: texH,
+            mipmapped: false
+        )
+        texDesc.storageMode = .shared
+        texDesc.usage = [.renderTarget, .shaderRead]
+        guard let targetTexture = device.makeTexture(descriptor: texDesc),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = targetTexture
+        guard let encoded = encodeVideoPass(
+            renderPassDescriptor: passDesc,
+            commandBuffer: commandBuffer,
+            viewportSize: viewportSize,
+            slot: current.slot,
+            bindingKey: current.bindingKey,
+            zoomScale: current.zoomScale,
+            panOffset: current.panOffset
+        ) else {
+            return nil
+        }
+
+        let holdUntilComplete = RetainedGPUResources(encoded.retainedObjects)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        withExtendedLifetime(holdUntilComplete) {}
+
+        return OffscreenRenderedFrame(
+            texture: targetTexture,
+            viewportSize: viewportSize,
+            boundDeviceID: current.bindingKey?.deviceID ?? current.slot.deviceID,
+            drawnSnapshot: encoded.drawnSnapshot,
+            contentRect: encoded.contentRect
+        )
+    }
+
+    public func draw(in view: MTKView) {
+        let current = stateLock.withLock { state in
+            (
+                slot: state.frameSlot,
+                bindingKey: state.bindingKey,
+                onPresented: state.onPresented,
+                zoomScale: state.zoomScale,
+                panOffset: state.panOffset
+            )
+        }
+        guard !current.slot.isRenderingPaused else { return }
+        guard let drawable = view.currentDrawable,
+              let renderPassDescriptor = view.currentRenderPassDescriptor,
+              let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoded = encodeVideoPass(
+                  renderPassDescriptor: renderPassDescriptor,
+                  commandBuffer: commandBuffer,
+                  viewportSize: view.bounds.size,
+                  slot: current.slot,
+                  bindingKey: current.bindingKey,
+                  zoomScale: current.zoomScale,
+                  panOffset: current.panOffset
+              ) else {
+            return
+        }
+
+        let drawnSnapshot = encoded.drawnSnapshot
+        let retainedObjects = encoded.retainedObjects
 
         // 仅在非冻结态且为唯一新帧 `(session.generation, binding, frameID)` 时提交并监听真实上屏回调：
         // - `submittedAt` 在 `commandBuffer.present(drawable)` 前写入；

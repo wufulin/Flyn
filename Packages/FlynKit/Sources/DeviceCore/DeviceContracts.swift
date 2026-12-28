@@ -376,6 +376,7 @@ public struct FrameSnapshot: Sendable, Equatable {
     public let sourceSize: PixelSize
     public let orientation: VideoOrientation
     public let activeCrop: NormalizedRect
+    public let frameTag: String?
     public let receivedAtNanoseconds: UInt64
     public let submittedAtNanoseconds: UInt64?
     public let presentedAtNanoseconds: UInt64?
@@ -389,6 +390,7 @@ public struct FrameSnapshot: Sendable, Equatable {
         sourceSize: PixelSize,
         orientation: VideoOrientation = .portrait0,
         activeCrop: NormalizedRect = .full,
+        frameTag: String? = nil,
         receivedAtNanoseconds: UInt64,
         submittedAtNanoseconds: UInt64? = nil,
         presentedAtNanoseconds: UInt64? = nil
@@ -399,6 +401,7 @@ public struct FrameSnapshot: Sendable, Equatable {
         self.sourceSize = sourceSize
         self.orientation = orientation
         self.activeCrop = activeCrop
+        self.frameTag = frameTag
         self.receivedAtNanoseconds = receivedAtNanoseconds
         self.submittedAtNanoseconds = submittedAtNanoseconds
         self.presentedAtNanoseconds = presentedAtNanoseconds
@@ -427,6 +430,7 @@ public struct FrameSnapshot: Sendable, Equatable {
             sourceSize: sourceSize,
             orientation: orientation,
             activeCrop: activeCrop,
+            frameTag: frameTag,
             receivedAtNanoseconds: receivedAtNanoseconds,
             submittedAtNanoseconds: submittedAtNanoseconds ?? self.submittedAtNanoseconds,
             presentedAtNanoseconds: presentedAtNanoseconds ?? self.presentedAtNanoseconds

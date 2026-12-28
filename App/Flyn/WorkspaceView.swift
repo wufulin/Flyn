@@ -735,7 +735,8 @@ struct BorderlessDeviceWindowContentView: View {
     var body: some View {
         Group {
             if let entry {
-                let isTarget = (viewModel.globalInputTargetID == entry.id) && !entry.isPermanentlyViewOnly
+                let presentation = viewModel.windowPresentationState(for: entry.id)
+                let isTarget = presentation?.isInputTarget ?? ((viewModel.globalInputTargetID == entry.id) && !entry.isPermanentlyViewOnly)
                 let isFocusedWindow = (viewModel.activeWindowID == windowID)
                 let winState = viewModel.windowState(for: windowID)
 
@@ -809,6 +810,46 @@ struct BorderlessDeviceWindowContentView: View {
                             }
                         )
                         .frame(width: videoWidth, height: videoHeight)
+                        .overlay {
+                            if let presentation,
+                               presentation.showsDisconnectedOverlay,
+                               let title = presentation.disconnectOverlayTitle {
+                                ZStack {
+                                    Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.54)
+                                    VStack(spacing: 6) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "wifi.exclamationmark")
+                                                .font(.system(size: 13, weight: .bold))
+                                                .foregroundStyle(Color(red: 1.0, green: 0.52, blue: 0.52))
+                                            Text(title)
+                                                .font(.system(size: 13, weight: .bold))
+                                                .foregroundStyle(Color.white)
+                                                .lineLimit(1)
+                                        }
+                                        if let detail = presentation.disconnectOverlayDetail {
+                                            Text(detail)
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.84))
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.center)
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .frame(maxWidth: min(videoWidth - 28, 250))
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(Color(red: 0.10, green: 0.13, blue: 0.20).opacity(0.92))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(Color(red: 1.0, green: 0.44, blue: 0.44).opacity(0.82), lineWidth: 1.2)
+                                    )
+                                }
+                                .allowsHitTesting(false)
+                                .accessibilityIdentifier("flyn.device.disconnectedOverlay.\(entry.watermarkID)")
+                            }
+                        }
                         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -827,7 +868,7 @@ struct BorderlessDeviceWindowContentView: View {
                         )
 
                         // 2. 画外底部整片 30 pt 拖窗与短签区（含 6 pt 顶留白 + 24 pt 短签，整片 30 pt 均可平稳拖窗且 0 控制发送）
-                        outerCaptionDragStrip(entry: entry, isTarget: isTarget)
+                        outerCaptionDragStrip(entry: entry, presentation: presentation, isTarget: isTarget)
                             .frame(width: videoWidth, height: DesktopWindowLayoutEngine.bottomDragStripHeight)
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
@@ -846,12 +887,17 @@ struct BorderlessDeviceWindowContentView: View {
     }
 
     @ViewBuilder
-    private func outerCaptionDragStrip(entry: ManagedDeviceEntry, isTarget: Bool) -> some View {
-        let shouldShowFullPill = viewModel.areCaptionsVisible
+    private func outerCaptionDragStrip(
+        entry: ManagedDeviceEntry,
+        presentation: DeviceWindowPresentationState?,
+        isTarget: Bool
+    ) -> some View {
+        let isDisconnected = (presentation?.connectionState == .disconnected) || entry.isSimulatedDisconnected
+        let shouldShowFullPill = (presentation?.isCaptionPillForcedVisible ?? viewModel.areCaptionsVisible)
             || isHoveringWindow
             || isTarget
             || entry.isPermanentlyViewOnly
-            || entry.isSimulatedDisconnected
+            || isDisconnected
             || viewModel.isConsoleCollapsed
             || viewModel.isShiftPressed
 
@@ -870,7 +916,7 @@ struct BorderlessDeviceWindowContentView: View {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(Color(red: 1.0, green: 0.80, blue: 0.32))
-                } else if entry.isSimulatedDisconnected {
+                } else if isDisconnected {
                     Circle()
                         .fill(Color(red: 0.98, green: 0.36, blue: 0.36))
                         .frame(width: 6, height: 6)
@@ -881,20 +927,13 @@ struct BorderlessDeviceWindowContentView: View {
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
 
-                if entry.isPermanentlyViewOnly {
-                    Text("仅投屏")
+                if let badgeText = presentation?.statusBadgeText {
+                    let badgeColor: Color = (presentation?.connectionState == .disconnected)
+                        ? Color(red: 1.0, green: 0.72, blue: 0.72)
+                        : Color(red: 1.0, green: 0.86, blue: 0.48)
+                    Text(badgeText)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.48))
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if case .disconnectedFrozen = entry.recoveryPhase {
-                    Text("已掉线")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.72))
-                        .fixedSize(horizontal: true, vertical: false)
-                } else if case .recoveringAwaitingPresentation = entry.recoveryPhase {
-                    Text("恢复中")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.48))
+                        .foregroundStyle(badgeColor)
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
@@ -927,8 +966,8 @@ struct BorderlessDeviceWindowContentView: View {
             Button("旋转 90°") {
                 viewModel.rotateDevice(entry.id)
             }
-            if entry.role == .deviceB {
-                Button(entry.isSimulatedDisconnected ? "恢复模拟流" : "模拟掉线冻结") {
+            if !entry.isPermanentlyViewOnly {
+                Button(entry.isSimulatedDisconnected ? "恢复模拟流" : "模拟断线") {
                     viewModel.toggleSimulatedDisconnect(for: entry.id)
                 }
             }
@@ -942,7 +981,10 @@ struct BorderlessDeviceWindowContentView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(entry.shortName) 拖窗与状态区")
-        .accessibilityValue(entry.isPermanentlyViewOnly ? "仅投屏" : "已接收 \(entry.receivedTapCount) 次点击")
+        .accessibilityValue(
+            presentation?.accessibilityStatusValue
+                ?? (entry.isPermanentlyViewOnly ? "仅投屏" : "已接收 \(entry.receivedTapCount) 次点击")
+        )
         .accessibilityIdentifier("flyn.device.caption.\(entry.watermarkID)")
     }
 }

@@ -602,6 +602,7 @@ public actor DeviceSession {
         sourceSize: PixelSize,
         orientation: VideoOrientation,
         activeCrop: NormalizedRect = .full,
+        frameTag: String? = nil,
         expectedGeometryID: UInt64? = nil,
         receivedAtNanoseconds: UInt64? = nil
     ) -> FrameSnapshot? {
@@ -648,6 +649,7 @@ public actor DeviceSession {
             sourceSize: sourceSize,
             orientation: orientation,
             activeCrop: activeCrop,
+            frameTag: frameTag,
             receivedAtNanoseconds: timestamp,
             presentedAtNanoseconds: nil
         )
