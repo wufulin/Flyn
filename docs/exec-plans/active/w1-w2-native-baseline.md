@@ -2,9 +2,8 @@
 
 - **对应里程碑**：[开发方案 W1–W2](../../macos-development-plan.md#6-开发排期)（原生工程骨架、回放窗口、Android USB 首屏、iPhone 路线评审）
 - **开始日期**：2026-12-15
-- **当前基线**：
-  - `main` 当前仍为离线原型与独立工具真机验证文档（[技术验证进度表](../../validation/README.md) 已完成 iPhone 15 单机有线/无线 P0、P4、S1–S7 与相机互斥等独立实测）。
-  - 首批原生工程骨架与四窗离线演示已在 Open PR #14（分支 `codex/feat/native-dual-window-offline-demo-20261214173116`）中实现，包含 `Flyn.xcodeproj`、`project.yml`、`App/Flyn/`、`Packages/FlynKit/` 与 `.github/workflows/native.yml`。
+- **当前基线（2026-12-22·FLY-003·`origin/main`）**：`6ced1534a36674b414250cfc50a34c708313c8ba`（`6ced153`，PR #24）；[project.yml](../../../project.yml)/[Info.plist](../../../App/Flyn/Resources/Info.plist)：`app.flyn.desktop` `1.0(1)`/`arm64`/macOS `15.0`暂定/Swift `6.0`严格并发、无Team ID/Hardened Runtime/Sandbox/本地网络权限、0内嵌二进制；[App/Flyn](../../../App/Flyn/)仅导`DeviceCore`+`Media`（`.offlineDemo`），未接双平台库；[FlynKit](../../../Packages/FlynKit/) `make check`全绿（20 Suite/142项：136通过+6门控跳过）。
+- **历史起点（2026-12-15立项快照，已由`6ced153`取代）**：立项时`main`仅原型与独立工具文档（[验证进度](../../validation/README.md)），首批骨架在当时Open PR #14（已合入）。
 
 ## 阶段目标
 
@@ -38,13 +37,67 @@
    - 范围：真机串行项。按[技术验证进度表](../../validation/README.md)补齐阻塞路线决策的关键项：路线 A（UxPlay AirPlay 仅投屏与同机绑定）、路线 B 有线 30 分钟共存复测与 S4 无干预 30 分钟复测、相机冲突的客户端暂停策略评估；汇总输出 W2 路线评审结论并更新 [ADR 0002](../../decisions/0002-iphone-route.md)。
    - 验收：路线 A / B 的继续、降级或换路决定有完整脱敏实测支撑，术语口径与[术语表](../../glossary.md)一致。
 
+## 五项验收缺口核对（FLY-003 · 基线 `6ced153` · 2026-12-22）
+
+按[验收口径](../../macos-development-plan.md#验收口径)与[术语表](../../glossary.md#电源锁屏与验证口径)分四层：**原型**([Flyn.html](../../prototype/Flyn.html))≠**独立工具**(`pymobiledevice3`探针)≠**客户端集成**(离线无头/无头真机/组件单窗/完整`Flyn.app`，5项均未完成`Flyn.app`实机集成)≠**正式验收**(20次实窗首帧P95≤5s；≥100次实窗回显Android≤150ms/iPhone≤300ms；横竖屏5×5×3 P95≤短边1%边缘单列、留白0；四机2h；每平台≥10次恢复0残；错机/只读/旧代次/未知重放均0；下称「实窗上屏」均指真`MTLDrawable.presentedTime`)。**通用脱敏记录**：归档`docs/validation/`，必填日期/基线SHA/系统工具版本/脱敏设备/路线传输/样本分位数/恢复上屏与退出清理分栏（0 UDID/配对/明文/画面），下仅列增补字段。源码与单测均位于`Packages/FlynKit/{Sources,Tests}/`。
+
+**实窗回显计时（§3、§5 B1、四机各路及其单机对照）**：同一 Mac 单调时基，从获准操作开始写入控制通道到目标实窗首次呈现同机同代次、匹配唯一序号的结果帧（取该帧 `MTLDrawable.presentedTime`）。机端事件仅核命中。缺戳、错序或未回显均记失败，计入实发总数，整组不通过，不剔除或补样。
+
+### 1. 桌面实窗 — **未达标（留 `189bd6b` 历史组件单窗，`6ced153` 待复验）**
+- **基线与差异**：`6ced153`。历史[12-15 桌面实窗](../../validation/2026-12-15-android-usb-desktop-metal-acceptance.md)（`189bd6b`）；`189bd6b..6ced153`（经`1b67d0c`/PR #24）`MetalVideoRenderer`/`App/Flyn`/测试体`0`改，但`1b67d0c`改链路调用的`LatestFrameSlot.swift`（`+18` `FrameAvailableHandlerBox`）与`VideoToolboxDecoder.swift`（`+16` `adoptSessionKey`），故**不免重测**，待复验。
+- **实现/记录**：`App/Flyn`（`.offlineDemo`）、`DeviceCore`（`DesktopWindow*`/`OfflineWorkspace*`/`CoordinateMapper`）、`Media`；单测`DeviceCoreTests`/`MediaTests`；门控`desktopRealWindowMetalPresentationTiming`（`FLYN_LIVE_DESKTOP_METAL_VALIDATION=1`）。历史仅**组件单窗**（15/15 NV12真戳，`decode→scanout` P95 `42.21ms`，冻结`0`，熄屏`0`戳拒收恢复）；`Flyn.app`四窗**0实测**。
+- **缺口与复验**：缺组件单窗复验、`Flyn.app`四窗/5m稳定、失焦/系统模态撤权、VoiceOver、1x/2x双屏迁移拔屏（缺双屏按[方案 §6](../../macos-development-plan.md#开工清单与依赖)延期至W8前，不以单屏替）、真机接线（B6/B8，[ADR 0007](../../decisions/0007-quality-tiers.md)/[0009](../../decisions/0009-tap-and-double-click.md)提议）。*前提*：`make check`绿，获授权亮屏在场（禁未授权键鼠注入）。*操作判据*：①跑`FLYN_LIVE_DESKTOP_METAL_VALIDATION=1`（关余`FLYN_LIVE_*`）`desktopRealWindowMetalPresentationTiming`（15帧+200ms去重+150ms冻结）：15/15真戳（`missingDisplayTs/rejected/duplicate/frozenDelta=0`）；②启`Flyn.app`（`1512×894`/`1920×1080`）验四窗/桌面透出/C只读/30pt拖窗缩放/Option·显名/关重开跑5m：0重叠裁切跳动、位移`0pt`、C写`0`、关重开不重置代次计数、5m 0崩0内存续涨；③选A`+1`后失焦再回，分触单窗Sheet与`NSApp.modalWindow`，于失焦/模态期及未重选前点按与快捷键：失焦与系统模态即全局撤权不自动重授（增量`0`），单窗Sheet仅撤本窗，重选`+1`；④VoiceOver遍历A/B/C行/只读/状态槽/模式分段/每页菜单/底部6钮：无陷阱且朗读完整；⑤（双屏就绪）1x/2x移窗点四角/中心/留白并副屏拖动/选中态拔屏：误差`≤1px`、留白`0`、拔屏回主屏保序止手势不串控。
+
+### 2. Android USB 画面 — **部分（历史实窗待复验，恢复时限阻塞 B10）**
+- **基线与差异**：`6ced153`。①`af8f342..6ced153`（[12-15 USB首屏](../../validation/2026-12-15-android-usb-first-frame.md) 5/5无头）多轮改驱动；②`189bd6b..6ced153`（`12-15 桌面实窗` 20/20组件单窗首帧P50 `517.8`/P95 `604.1ms`）：测试体与`MetalVideoRenderer` `0`改，但`1b67d0c`改只读主路径`ScrcpySessionDriver.swift`（`+132/-33`：`SO_SNDTIMEO`/`geometrySyncLock`+FIFO `AsyncStream`/流头·尺寸·切只读·`stop()`）、`LatestFrameSlot`（`+18`）与`VideoToolboxDecoder`（`+16`），故**`af8f342`/`189bd6b`仅留历史、不免重测**；③`1b67d0c..6ced153`（[12-15 USB有控](../../validation/2026-12-15-android-usb-control.md) 3/3旋转、3,303帧0错）`Sources/` `0`改，仅无头辅证。
+- **实现/首帧与30m**：`AndroidBridge`+`Media`（未接线），单测`AndroidBridgeTests`；B5/B8/B10（[ADR 0004](../../decisions/0004-adb-server-strategy.md)/[0005](../../decisions/0005-process-supervision.md)/0007提议）。*复验*：获只读实窗授权、亮屏独占`PMW110`（禁触共享`adb`）：①跑`FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE=1 FLYN_LIVE_ANDROID_ROUNDS=20`（`liveAndroidUSB20RoundsDesktopMetalFormalAcceptance`）：20/20首帧P95≤5s、0错0缺戳0残、共享`adb` PID不变；②接线与`track-devices`落地后`Flyn.app`实窗30m（0崩/断/错，0残）。
+- **拔插（10轮）、强杀（10轮）与主动限流**：*限流核对（两组及组间）*：每轮前核`ProcessSupervisor` 60s滑动窗（`maxRestartsPerMinute=3`），确认上轮重启移出窗且额度`3/3`（轮间及拔插→强杀组间等≥60s并记轮前额度），防限流误判失败。*拔插10轮*：获授权拔目标USB，验代次递增撤权后重插，起点`t_replug`=重插完成。*强杀10轮*：核账本PID/启动时间/归属后仅杀本轮独占子进程（`SIGKILL`，归属不明阻塞；禁触共享`adb`），起点`t_exit`=进程退出。终点同为`t_present`=同机核对通过且新代次首帧实窗上屏。*主动限流单列（不计10轮率）*：另1轮60s内连杀4次，验第4次触`restartRateLimitExceeded`转手动明示、旧输入`0`，冷却≥60s手动恢复上屏且0残。
+- **恢复预算与判据（B10）**：来源：[方案 §2.2](../../macos-development-plan.md#身份会话与输入契约)/`DeviceSession` `1/2/4s`退避（≤3次，3次转手动）；ADR 0005/`ProcessSupervisor`每分≤3次重启；`ScrcpySessionDriver`单次`acceptTimeoutSeconds=10s`；验收口径首帧P95≤5s。**`1+2+4=7s`仅退避之和，不含检测/USB重枚举/清理/建连/核对与上屏耗时，严禁作恢复时限**；**拔插`T_replug_max`与强杀`T_kill_max`未定案，列B10**。定案后分栏：①**恢复上屏**：各10/10满轮前额度`3/3`/`retryCount≤3`/单次≤`10s`/`(t_present-t_replug)≤T_replug_max`或`(t_present-t_exit)≤T_kill_max`/旧输入重放`0`（转手动/超时/仅报错判失败）；②**退出清理**：`reverse`/进程/jar残`0`、共享`adb` PID不变。增补：组别/轮次/轮前额度/分段耗时（检测·重枚举·清理·退避·建连核对·上屏·总计）/重试次数/共享`adb` PID。
+
+### 3. Android USB 输入 — **部分达标（无头 T0–T9 免重测，实窗待测）**
+- **基线与差异**：`6ced153`。`12-15 USB有控`属`1b67d0c`；`1b67d0c..6ced153`仅PR #24（`d415a5c`→`6ced153`）改`AndroidControlledInputOfflineTests.swift` `+3/-1`行（修越界滑动竞态），`Sources/**`、[android-control-validation](../../../scripts/android-control-validation/)与`liveControlledAndroidFullValidationSuite` `0`改，环境（`PMW110` Android 17/`adb 37.0.1`/`scrcpy 5.0.1`）与判据未变。**仅无头核心层T0–T9与横竖屏5×5×3在`6ced153`免重测**（不替实窗；接线或改坐标后实窗重测）。
+- **实现/记录/缺口**：`DeviceCore`（`InputRouter`/`InputCriticalSection`/`DeviceSession`/`CoordinateMapper`）+`AndroidBridge`，未接线，**锁屏停发**与UHID/中文未落地。无头T0–T9全通（点按/750ms长按/四向滑各20/20、返回/Home各10/10、旋转3/3、5×5×3 150/150：P95短边`0.229%`/`0.356%`，边缘Max `1.18`/`1.77px`，留白`0/16`，0残未重启`adb`）。缺实窗100回显/5×5×3/切只读/锁屏停发/旧代次跨重连/接线/P3（§5 B3）/双机（[有控方案](../../validation/android-usb-controlled-input-plan.md)授权页、[ADR 0008](../../decisions/0008-text-input.md)/0009提议、B7/B8）。
+- **实窗复验（无头免重测引上文）**：*前提*：落地锁屏停发并独立反例复核、接通`Flyn.app`实窗、获授权于亮屏独占`PMW110`开唯一序号色块页。*分项与双端观测*：①**100回显**：点按100次，按共用实窗回显口径计时，机端核`PointerEvent`，100/100且P95≤`150ms`（另报按下总时延）；②**横竖屏5×5×3**：每向75点+8留白，总体P95≤短边1%、**横竖屏16边缘点P95/Max单列**、留白`0`；③**实窗切只读（≥5轮）**：空闲与拖动在途经控制台切仅投屏即发点按/Home/返回，发端核同步撤权、原尺寸`ACTION_CANCEL`与`.viewOnlyBlocked`（socket `0`字节），机端核`0`新增；④**锁屏停发（≥5轮）**：可控态按电源键锁屏即发点按/滑动/按键，发端核锁屏阻断（socket `0`字节），解锁回页核`0`新增；⑤**旧代次在途输入跨重连（≥5轮）**：沿用§2故障操作授权与限流前提，拔线或强杀须另获对应授权，强杀前核账本PID、启动时间及本轮独占子进程归属，归属不明即阻塞，禁止向共享服务（含共享 `adb server`）发信号。拖动或连点中途执行获准故障操作（递增`generation`），断连期再点并重连至新代次上屏，发端核旧代次与断连期输入全弃（socket `0`字节、不入重连队列），机端核重连前后序号零补发（零重放），仅新代次上屏重授后新点`+1`。退出0残、共享`adb` PID不变。
+
+### 4. iPhone 画面 — **未达标**
+- **基线/实现/记录**：`6ced153`（下列全独立工具单机，不免重测客户端）。路线B在`AppleBridge`（`CoreDevice*`/`BridgePipeProtocol`/`flyn_iphone_bridge.py`）；路线A（UxPlay `-vrtp`）、接线、重连与相机暂停未实现；`AppleBridgeTests`仅Mock；`liveReadOnlyIPhoneDriverSmoke`（`FLYN_LIVE_IPHONE_SMOKE=1`）**0实测**。独立工具：[12-14 P4](../../validation/2026-12-14-iphone-p4.md)（`dc68d3a`，19/20、30m 108,159帧）、[12-14 共存](../../validation/2026-12-14-iphone-coexistence.md)（`5c838f4`，20/20、26m27s断）、[12-14 无线](../../validation/2026-12-14-iphone-wifi.md)（`ba3ddf7`/`32104f1`，20/20、30m 60.04FPS、服务重连1/1）、[12-15 息屏相机](../../validation/2026-12-15-iphone-sleep-camera.md)（`5e2b6a3`，S1–S3/S6–S7通、S4部分、相机/麦`code 9022`硬互斥）；路线A与客户端**0记录**。
+- **首帧与30m**：B2–B4（[ADR 0001](../../decisions/0001-distribution-and-privileges.md)/0002/[0003](../../decisions/0003-iphone-bridge-delivery.md)提议）/B8–B10。*前提*：获只读与工具确认，独占1台已信任开开发者模式iPhone及`uvx`+`pymobiledevice3==11.69.0`（测A先确`UxPlay 1.73.7`）。*判据*：先跑`liveReadOnlyIPhoneDriverSmoke`（`decodedFrames≥10`/`decodeErrors=0`/`.viewOnlyBlocked`/`activeMediaAfterStop=0`/0残），补A/B对照定案ADR 0001–0003，接线后20/20实窗首帧P95≤5s、30m无断。
+- **异常恢复（≥10轮，分栏恢复上屏与退出清理）**：*前提*：ADR 0001–0003定案、接线重连落地、冻结端到端恢复时限（B10）；获只读实窗授权，禁改配对或触`remoted`/`remotepairingd`/`utun`；同§2轮前核60s限流窗移出且额度`3/3`（主动限流单列）。*触发样本（分列不混算，总≥10轮）*：①USB拔插（有线≥5轮，纯有线10轮，起点=重插完成）；②独占`flyn_iphone_bridge.py`强杀（核账本PID/启动时间/归属后`SIGKILL`，≥5轮，起点=进程退出）；③无线另列Wi-Fi切/睡眠唤醒，路线A AirPlay人工重选单列不计自动恢复。*判据*：①**恢复上屏**：他机0扰，在端到端上限与1/2/4s（≤3次）内完成RSD同机核对、代次递增并见新代次标记实窗上屏（仅列表/隧道不算），旧帧/输入0残，转手动/仅报错判失败；②**退出清理**：桥接/`AF_UNIX`/账本/`activeSessions`均`0`，防休眠释放，`remoted`未扰。增补：故障类型/轮次/轮前额度/分段耗时/重试次数。
+- **S4 防自动锁屏**：按[方案 S1/S4](../../macos-development-plan.md#iphone-息屏与锁屏专项验证)同机同锁屏先跑S1（对照须30m内自动锁，否无效）。实验组仅增防休眠断言（300s/120s续期），记申请/续期/亮屏锁定/动态帧/事件，连续30m无触碰与HID（干预重计）；全程亮屏解锁、续期成功且画面更新，满30m另获有控授权并满§5门禁发1次新点，存匹配事件与结果帧才通（普通取流不可替）。
+- **相机互斥暂停**：B9按两种顺序分别冻结触发/提示/恢复策略、最少轮数 N、停流或拒起流上限 T、暂停观察时长 P 和恢复期限 R，冻结前阻塞。实现后各跑≥N轮。①先投屏再开相机，从请求打开相机到停流并提示原因≤T。②先占相机再投屏，从请求投屏到拒起流并提示原因≤T。各自从提示起保持暂停满P，相机全程可用、无流、输入发送0。关相机起至同机核对通过、新代次动态帧实窗上屏且提示消失≤R，旧输入0重放。逐轮记顺序、各起止戳、相机可用性、暂停期发送数、新代次上屏及退出清理（同上）。冻结后各轮均达标且0残才通过。
+
+### 5. iPhone 输入 — **待确认（阻塞接入）**
+- **跨项目接口与批准双门禁（`6ced153`）**：全仓查`docs/{architecture,macos-development-plan}.md`、`docs/decisions/0001–0009`、`docs/validation/*`、`docs/exec-plans/*`、`App/Flyn/*`、`AppleBridge`（`BridgePipeProtocol`/`CoreDeviceDriver`/`DeviceBindingVerifier`/`flyn_iphone_bridge.py`）与`AppleBridgeTests`：**①跨项目接口定义缺失**（仅内部NDJSON封装`pymobiledevice3==11.69.0` `IndigoHIDService`，无跨项目API/IPC/XPC契约）；**②明确批准依据/上游回执缺失**（ADR 0001–0003/0008全提议）。任一缺证维持**待确认（阻塞接入）**，齐备获准前**禁止接入**。
+- **实现/历史**：路线B见`AppleBridge`（Mock，0真机有控）；缺跨项目接口/路线A′绑定/**锁屏停发**/键盘中文/接线。独立工具（非客户端/非批准）：[ADR 0001 §单机](../../decisions/0001-distribution-and-privileges.md#单机验证记录)（`3bb4e5b`，HID 7/7）、[12-14 P0](../../validation/2026-12-14-iphone-p0.md)（`5301d81`，四动作20/20、横屏5×3 15/15）、`coexistence`（P95 `160.66ms`、26m27s断）、`wifi`（100/100 P95 `227.54ms`、各1次`0ms`）、`sleep-camera`（S2 0发、S5点亮不解锁、S6 `143.61ms`）；客户端与跨项目接口**0记录**。
+- **分阶段复验**：
+  - *A（解阻塞前禁接入）*：须同具可追溯跨项目接口定义与该版本对应批准依据，缺任一项阻塞；取消跨项目接入单记范围变更且不得入B。齐备后批ADR 0001–0003/0008→落地锁屏停发与单测并独立反例复核。
+  - *B1（单机与P1）*：获授权测100次回显（按共用实窗计时口径，P95≤`300ms`另报按下总时延）、横竖屏5×5×3（P95≤短边1%、边缘单列、留白0）、30m共存、锁屏停发与断线恢复；获第2台iPhone补P1≥20次错配（换源/同名/重入/截图失败/同画面），锁屏/只读/旧代次/错配均`0`，0残。
+  - *B2（P2 双机无线隔离）*：*前提*：A/B1与单机无线通、2台授权配对iPhone（缺第2台阻塞）、独占IPv6 Wi-Fi、逐机授权与双标记页（路线A另须UxPlay+A′）。*操作样本*：按[实验 P2](../../macos-development-plan.md#实验计划)/[无线顺序](../../macos-development-plan.md#单机无线验证顺序)全程拔USB同网上屏，分组逐机记实际样本数。
+    - **获准输入**：交错、并发、切目标，每机 N≥100 次，核对两机日志与实窗回显，N/N 均仅目标命中，错机0。
+    - **阻断**：每机在只读、切仅投屏、失联、重连后持旧代次四种场景各试发≥5次，逐组核发端零发送、两机零响应、恢复重授后零补发，不计入N。
+    - **隔离与清理**：①逐机关开Wi-Fi断网、换网恢复，期间操另台须0断。失联即停发清队列，入网重核同机且新代次动态帧上屏才开输入，未知重放0。②退出清理：逐机桥接/套接字/`activeSessions`/防休眠残`0`。增补：Wi-Fi/每机命中错机/断网恢复分段耗时/他机零断。
+  - *B3（P3 键盘中文，无获准方案）*：*待确认与入口*：ADR 0008提议，iPhone未定（路线B复用媒体流Universal HID，禁隐式起第二媒体会话；路线A暂不开放文本；Android UHID/剪贴板与`TextComposer`/`Capabilities.keyboard`·`text`未落地）。入口：A（iPhone）+批ADR 0002/0008→落地探测/组合/切目标清未确认组合与脱敏单测并独立反例复核→授权与无敏感文本框页。*操作样本*：按平台与方式（设备端vs Mac端）**各20组**，覆英文/拼音候选/删除/组合提交/切目标焦点/接管撤权/无能力只读阻断；剪贴板路另验手机剪贴板保存恢复且Mac零改写；iPhone另核媒体流冲突。*判据*：①功能隐私：20/20文本一致、重复/残余/无能力发送均`0`、剪贴板恢复100%、iPhone媒体会话不新增且不阻断触控、日志0明文；②退出清理：进程/转发/媒体会话残`0`。增补：方式/探测/残余·剪贴板·媒体会话与脱敏审计。
+
+### 共用复验：四机连续 2 小时正式验收（待验证）
+
+1. **前提**：§2–§5接线与输入门禁全满，获实窗及逐机投屏/输入授权，独占双屏Mac/USB/4机（2 Android经USB接ADB/scrcpy，2已信任开开发者模式iPhone经USB接获准路线B），先取各机同路径单机回显基线（缺任一阻塞）。
+2. **操作**：同`Flyn.app`开四路不同动态标记页，四窗上屏连计2h；持续核标记与帧更新，轮选四机、跨屏移窗切目标，每路≥100次唯一序号点，对照四机事件与上屏回显（仅目标机响应），按路记分辨率/收解呈帧率/丢帧/回显及CPU/GPU/内存/温度/网吞吐。
+3. **通过与清理**：四路全程更新，崩/断/串控/跨机干扰均`0`；各路与单机均按共用实窗回显口径计时，各路回显P95≤单机基线1.5倍，内存续涨须定位放行；退出逐机核进程/转发/临时文件/防休眠残`0`，共享`adb`未扰；脱敏归档，单机30m与双机隔离不可替。
+
+### 阻塞汇总与文档差异（待确认）
+
+- **阻塞**：B1 iPhone输入接口与批准双缺；B2–B4 ADR 0001–0003（签名/Hardened Runtime/Sandbox/本地网络/Xcode与最低macOS/许可、路线、GPLv3/FairPlay）提议；B5–B6 ADR 0004–0009（ADB冲突、短进程`Foundation.Process`、[ADR 0006](../../decisions/0006-concurrency-model.md)并发、画质、文本、315ms双击）提议；B7 **锁屏停发**未落地；B8 缺第2台双平台机/异版本`adb`/1x·2x双屏及授权独占；B9 相机暂停策略与两种顺序各自的 N/T/P/R 未冻结（见§4）；B10 **Android拔插/强杀与iPhone异常断线端到端恢复时限未定案**（退避之和非恢复时限）。
+- **文档差异**：①任务1、3复选框仍立项态且任务3写`XCTest`实为Swift Testing；②[native-offline-demo.md](../../native-offline-demo.md) §4记99项缺组件实窗（`6ced153` 142项：136+6跳过）；③`android-usb-controlled-input-plan.md`页首已完测但§1.2待授权；④`project.yml`链双平台库但`App/Flyn`未导；⑤进度表iPhone「通过」全为独立工具。
+
 ## 中途决定（仅末尾追加）
 
 - `2026-12-15`：启用 `docs/exec-plans/active/` 作为跨会话接力清单，活跃计划严格控制在 1–2 份；W1–W2 完成后整体移入 `completed/`。
 - `2026-12-15`：新增根目录 [Makefile](../../../Makefile) 与 [scripts/check-docs.cjs](../../../scripts/check-docs.cjs)，`make check` 统一收口原型校验、全量本地文档链接检查、FlynKit 离线单测与原生无签名构建，并与 [prototype.yml](../../../.github/workflows/prototype.yml) / [native.yml](../../../.github/workflows/native.yml) 共用同一组 target；保留 `node scripts/check-prototype.cjs` 兼容入口。
 - `2026-12-15`：完成任务 4 离线协议回放单测补齐与单台授权 USB Android 真机（`PMW110`，Android 17）5/5 轮只读首屏、仅投屏阻断与退出清理无头集成验证，脱敏证据落盘至 [2026-12-15-android-usb-first-frame.md](../../validation/2026-12-15-android-usb-first-frame.md)，「USB 视频与控制」状态更新为「部分」（有控触控、桌面实窗呈现、旋转重连、无线调试与双机冲突另测）。
+- `2026-12-22`（FLY-003）：锁定`6ced153`唯一基线并核对五项缺口：§1–§2 `189bd6b`历史实窗待复验，仅§3无头T0–T9免重测；列B10并补全全部专项复验与iPhone输入双门禁阻塞。
 
 ## 发现的问题与风险（仅末尾追加）
 
 - `2026-12-15`：PR #14 累计 67 个文件、约 2.7 万行改动，合入后后续迭代需严格按本计划拆成独立小 PR，避免单分支持续膨胀。
 - `2026-12-15`：当前缺少第二台物理 iPhone，P1/P2 双机隔离实测暂无法完成，在获得第二台授权测试机前保持「待测」状态，不得以单机结果外推。
+- `2026-12-22`（FLY-003）：缺B1/B9/B10、ADR 0001–0009全提议、锁屏停发未落地、`1b67d0c`使`189bd6b`实窗需复验、文档5处滞后，待确认。
