@@ -522,7 +522,11 @@ public enum DesktopWindowLayoutEngine {
         }
         if videoH < minimumVideoHeight {
             videoH = minimumVideoHeight
-            videoW = min(maxVideoW, videoH * aspect)
+            videoW = videoH * aspect
+            if videoW > maxVideoW {
+                videoW = maxVideoW
+                videoH = videoW / aspect
+            }
         }
         return CGSize(
             width: videoW.rounded(.toNearestOrAwayFromZero),

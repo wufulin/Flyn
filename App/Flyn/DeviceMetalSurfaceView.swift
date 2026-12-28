@@ -169,7 +169,12 @@ final class InteractiveMetalHostView: NSView {
                 onPresented: onFramePresented
             )
             self.mtkView.delegate = self.renderer
-            self.mtkView.isPaused = (self.window == nil)
+            let hasHostWindow = (self.window != nil)
+            self.mtkView.isPaused = !hasHostWindow
+            // 当切换到尚无首帧的新设备或重开已清空旧帧的窗口时，立即提交一次清屏绘制，消除下一 VSync 前的旧画面残影。
+            if hasHostWindow && frameSlot.readLatest() == nil {
+                self.mtkView.draw()
+            }
         }
 
         if let onBindSurface {

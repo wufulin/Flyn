@@ -64,6 +64,9 @@ env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
   FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
   swift test --package-path Packages/FlynKit --filter FLYN007
 
+# 仅运行 FLY-004 原生窗口显示/缩放、设备切换、断线提示与关闭重开离线回归集
+make test-flynkit FILTER=FLY004NativeWindowOfflineRegressionTests
+
 # 无签名编译 macOS 原生 App
 xcodebuild -project Flyn.xcodeproj -scheme Flyn -configuration Debug \
   -destination 'platform=macOS,arch=arm64' \

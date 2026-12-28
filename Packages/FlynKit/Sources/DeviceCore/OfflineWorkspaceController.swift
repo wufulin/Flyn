@@ -655,6 +655,74 @@ public enum DeviceRecoveryPhase: Sendable, Equatable {
     }
 }
 
+/// 原生设备窗口呈现的连接与只读分类状态（生产窗口与无头回归共用）。
+public enum DeviceWindowConnectionState: String, Sendable, Equatable {
+    case live
+    case viewOnly
+    case disconnected
+    case recovering
+}
+
+/// 原生设备窗口单一真源呈现状态投影（`BorderlessDeviceWindowContentView`、`DesktopWindowManager` 与离线回归共用）：
+/// 统一关联当前窗口所属设备身份、当前可见画面帧来源与明确可识别的断线/恢复/等待首帧状态。
+public struct DeviceWindowPresentationState: Sendable, Equatable {
+    public let windowID: WorkspaceWindowID
+    public let deviceID: UUID
+    public let deviceDisplayName: String
+    public let deviceShortName: String
+    public let watermarkID: String
+    public let isWindowOpen: Bool
+    public let isInputTarget: Bool
+    public let connectionState: DeviceWindowConnectionState
+    public let displayedFrame: FrameSnapshot?
+    public let isAwaitingFreshFrame: Bool
+    public let showsDisconnectedOverlay: Bool
+    public let disconnectOverlayTitle: String?
+    public let disconnectOverlayDetail: String?
+    public let statusBadgeText: String?
+    public let windowTitle: String
+    public let isCaptionPillForcedVisible: Bool
+    public let accessibilityStatusValue: String
+
+    public init(
+        windowID: WorkspaceWindowID,
+        deviceID: UUID,
+        deviceDisplayName: String,
+        deviceShortName: String,
+        watermarkID: String,
+        isWindowOpen: Bool,
+        isInputTarget: Bool,
+        connectionState: DeviceWindowConnectionState,
+        displayedFrame: FrameSnapshot?,
+        isAwaitingFreshFrame: Bool,
+        showsDisconnectedOverlay: Bool,
+        disconnectOverlayTitle: String?,
+        disconnectOverlayDetail: String?,
+        statusBadgeText: String?,
+        windowTitle: String,
+        isCaptionPillForcedVisible: Bool,
+        accessibilityStatusValue: String
+    ) {
+        self.windowID = windowID
+        self.deviceID = deviceID
+        self.deviceDisplayName = deviceDisplayName
+        self.deviceShortName = deviceShortName
+        self.watermarkID = watermarkID
+        self.isWindowOpen = isWindowOpen
+        self.isInputTarget = isInputTarget
+        self.connectionState = connectionState
+        self.displayedFrame = displayedFrame
+        self.isAwaitingFreshFrame = isAwaitingFreshFrame
+        self.showsDisconnectedOverlay = showsDisconnectedOverlay
+        self.disconnectOverlayTitle = disconnectOverlayTitle
+        self.disconnectOverlayDetail = disconnectOverlayDetail
+        self.statusBadgeText = statusBadgeText
+        self.windowTitle = windowTitle
+        self.isCaptionPillForcedVisible = isCaptionPillForcedVisible
+        self.accessibilityStatusValue = accessibilityStatusValue
+    }
+}
+
 /// 离线演示单台设备的确定性实体，持有独立的 Session、回放收包端（真实断言源）与元数据。
 public struct OfflineDemoDevice: Sendable, Identifiable {
     public let id: UUID
@@ -874,6 +942,8 @@ public final class OfflineWorkspaceController {
     public var onBeforeAuthorizationAwait: (@MainActor @Sendable () async -> Void)? = nil
 
     private var surfaceBindingsByDevice: [UUID: SurfaceBindingKey] = [:]
+    /// 关闭并重开单设备窗口时记录的最小新帧门槛 `(sessionGeneration, minimumFrameID)`，确保重开后新帧到达前不显示或接受关闭前的旧画面。
+    private var windowReopenFrameThresholds: [UUID: (sessionGeneration: UInt64, minimumFrameID: UInt64)] = [:]
     private var activePress: ActivePressMode? = nil
     private var selectionClickChainSuppression: (deviceID: UUID, authorizationSequence: UInt64)? = nil
     private let dragThresholdPoints: CGFloat = 6.0
@@ -1001,9 +1071,42 @@ public final class OfflineWorkspaceController {
         return "输入：\(target.shortName) · #\(target.receivedTapCount)"
     }
 
+    /// 统一判定单台设备当前是否处于已断开状态（同时覆盖模拟掉线与底层 `DeviceSession` 连接/视频中断）。
+    public func isDeviceDisconnected(_ dev: OfflineDemoDevice) -> Bool {
+        if case .recoveringAwaitingPresentation = dev.recoveryPhase {
+            return false
+        }
+        if dev.recoveryPhase == .disconnectedFrozen {
+            return true
+        }
+        let snap = dev.session.currentSnapshot
+        if !snap.isOnline {
+            return true
+        }
+        if case .interrupted = snap.videoState {
+            return true
+        }
+        return false
+    }
+
+    public func disconnectReason(for dev: OfflineDemoDevice) -> String? {
+        guard isDeviceDisconnected(dev) else { return nil }
+        let snap = dev.session.currentSnapshot
+        if case .interrupted(let reason, _) = snap.videoState, !reason.isEmpty {
+            return reason
+        }
+        if case .fault(let reason, _) = snap.controlState, !reason.isEmpty {
+            return reason
+        }
+        if case .disabled(let reason) = snap.controlState, !snap.isOnline, !reason.isEmpty {
+            return reason
+        }
+        return "连接已中断 · 等待恢复"
+    }
+
     /// 控制台真实就绪/掉线设备计数摘要（本地回放语义无歧义，绝不伪造多余设备或虚假在线数）。
     public var onlineCountSummaryText: String {
-        let disconnected = devices.filter { $0.recoveryPhase == .disconnectedFrozen }.count
+        let disconnected = devices.filter { isDeviceDisconnected($0) }.count
         let recovering = devices.filter {
             if case .recoveringAwaitingPresentation = $0.recoveryPhase { return true }
             return false
@@ -1152,6 +1255,120 @@ public final class OfflineWorkspaceController {
         }
     }
 
+    /// 计算单台设备窗口当前有效视频宽高比（优先使用实时显示帧或会话最新帧尺寸，回退至结合旋转方向的原生分辨率）。
+    public func effectiveVideoAspectRatio(
+        for deviceID: UUID,
+        displayedFrame: FrameSnapshot? = nil
+    ) -> Double {
+        if let displayedFrame, displayedFrame.session.deviceID == deviceID, displayedFrame.sourceSize.isValid {
+            return displayedFrame.displayContentPixelSize.aspectRatio
+        }
+        guard let dev = device(withID: deviceID) else { return 1.0 }
+        if let latest = dev.session.currentSnapshot.latestFrame, latest.sourceSize.isValid {
+            return latest.displayContentPixelSize.aspectRatio
+        }
+        let fallbackSize = dev.orientation.isLandscapeRotation ? dev.nativeSize.swapped : dev.nativeSize
+        return fallbackSize.aspectRatio
+    }
+
+    /// 校验候选帧是否满足该设备窗口当前会话代次与关闭重开后的新帧门槛。
+    public func isFrameEligibleForCurrentWindowSession(_ frame: FrameSnapshot, deviceID: UUID) -> Bool {
+        guard frame.session.deviceID == deviceID else { return false }
+        if let threshold = windowReopenFrameThresholds[deviceID],
+           frame.session.generation == threshold.sessionGeneration,
+           frame.frameID < threshold.minimumFrameID {
+            return false
+        }
+        return true
+    }
+
+    /// 生成原生设备窗口实际使用的呈现状态投影（关联设备身份、可见帧来源及断线/恢复/等待首帧提示）。
+    public func windowPresentationState(
+        for deviceID: UUID,
+        slotFrame: FrameSnapshot? = nil,
+        hasExplicitSlotSnapshot: Bool = false
+    ) -> DeviceWindowPresentationState? {
+        guard let dev = device(withID: deviceID) else { return nil }
+        let winID = WorkspaceWindowID.device(deviceID)
+        let isOpen = isDeviceWindowOpen(deviceID)
+        let snap = dev.session.currentSnapshot
+        let isTarget = (globalInputTargetID == dev.id) && !dev.isPermanentlyViewOnly && !snap.isViewOnly
+
+        let connectionState: DeviceWindowConnectionState
+        if case .recoveringAwaitingPresentation = dev.recoveryPhase {
+            connectionState = .recovering
+        } else if isDeviceDisconnected(dev) {
+            connectionState = .disconnected
+        } else if dev.isPermanentlyViewOnly || snap.isViewOnly {
+            connectionState = .viewOnly
+        } else {
+            connectionState = .live
+        }
+
+        let candidateFrame: FrameSnapshot? = hasExplicitSlotSnapshot ? slotFrame : snap.latestFrame
+        let visibleFrame: FrameSnapshot?
+        if isOpen, let candidateFrame, isFrameEligibleForCurrentWindowSession(candidateFrame, deviceID: deviceID) {
+            visibleFrame = candidateFrame
+        } else {
+            visibleFrame = nil
+        }
+        let awaitingFresh = isOpen && (visibleFrame == nil) && (connectionState != .disconnected)
+
+        let showsDisconnected = isOpen && (connectionState == .disconnected)
+        let overlayTitle: String? = showsDisconnected ? "\(dev.shortName) 已断开" : nil
+        let overlayDetail: String? = showsDisconnected ? disconnectReason(for: dev) : nil
+
+        let badgeText: String?
+        let winTitle: String
+        let a11yValue: String
+        switch connectionState {
+        case .disconnected:
+            badgeText = "已断开"
+            winTitle = "Flyn · \(dev.shortName)（已断开）"
+            a11yValue = "\(dev.shortName) 已断开"
+        case .recovering:
+            badgeText = "恢复中"
+            winTitle = "Flyn · \(dev.shortName)（恢复中）"
+            a11yValue = "\(dev.shortName) 恢复中"
+        case .viewOnly:
+            badgeText = "仅投屏"
+            winTitle = "Flyn · \(dev.shortName)（仅投屏）"
+            a11yValue = "仅投屏"
+        case .live:
+            badgeText = nil
+            winTitle = "Flyn · \(dev.shortName)"
+            a11yValue = "已接收 \(dev.receivedTapCount) 次点击"
+        }
+
+        let forcedCaption = areCaptionsVisible
+            || isTarget
+            || connectionState == .viewOnly
+            || connectionState == .disconnected
+            || connectionState == .recovering
+            || isConsoleCollapsed
+            || isShiftPressed
+
+        return DeviceWindowPresentationState(
+            windowID: winID,
+            deviceID: dev.id,
+            deviceDisplayName: dev.displayName,
+            deviceShortName: dev.shortName,
+            watermarkID: dev.watermarkID,
+            isWindowOpen: isOpen,
+            isInputTarget: isTarget,
+            connectionState: connectionState,
+            displayedFrame: visibleFrame,
+            isAwaitingFreshFrame: awaitingFresh,
+            showsDisconnectedOverlay: showsDisconnected,
+            disconnectOverlayTitle: overlayTitle,
+            disconnectOverlayDetail: overlayDetail,
+            statusBadgeText: badgeText,
+            windowTitle: winTitle,
+            isCaptionPillForcedVisible: forcedCaption,
+            accessibilityStatusValue: a11yValue
+        )
+    }
+
     /// 计算当前工作区在给定屏幕可见工作区中的真实多窗口布局（1 独立浮窗控制台 + N 独立无边框设备窗）。
     /// - 注意（① & ③）：
     ///   - 窗口几何与用户内容缩放彻底分离：`DeviceInput.userScale` 恒为 `1.0`，内容缩放绝不反推外窗尺寸；
@@ -1162,11 +1379,10 @@ public final class OfflineWorkspaceController {
         consoleCustomOrigin: CGPoint? = nil
     ) -> DesktopWindowLayout {
         let deviceInputs = devices.map { dev -> DesktopWindowLayoutEngine.DeviceInput in
-            let size = dev.session.currentSnapshot.latestFrame?.displayContentPixelSize ?? dev.nativeSize
             let winState = windowState(for: .device(dev.id))
             return DesktopWindowLayoutEngine.DeviceInput(
                 id: dev.id,
-                displayAspectRatio: size.aspectRatio,
+                displayAspectRatio: effectiveVideoAspectRatio(for: dev.id),
                 isOpen: winState.isOpen,
                 userScale: 1.0
             )
@@ -1263,6 +1479,11 @@ public final class OfflineWorkspaceController {
             return false
         }
         let dev = devices[idx]
+        if let threshold = windowReopenFrameThresholds[dev.id],
+           receipt.session.generation == threshold.sessionGeneration,
+           receipt.frameID < threshold.minimumFrameID {
+            return false
+        }
         guard surfaceBindingsByDevice[dev.id] == receipt.binding else {
             _ = await dev.session.recordPresentation(receipt)
             return false
@@ -1292,6 +1513,7 @@ public final class OfflineWorkspaceController {
         orientation: VideoOrientation? = nil,
         sourceSize: PixelSize? = nil,
         activeCrop: NormalizedRect = .full,
+        frameTag: String? = nil,
         explicitFrameID: UInt64? = nil,
         generatedAtNanoseconds: UInt64? = nil
     ) async -> FrameSnapshot? {
@@ -1318,6 +1540,7 @@ public final class OfflineWorkspaceController {
             sourceSize: targetSize,
             orientation: targetOrientation,
             activeCrop: activeCrop,
+            frameTag: frameTag,
             receivedAtNanoseconds: generatedAtNanoseconds ?? clock.nowNanoseconds()
         )
     }
@@ -1687,6 +1910,7 @@ public final class OfflineWorkspaceController {
         if globalInputTargetID == deviceID {
             revokeGlobalInputTargetSynchronously(reason: "关闭当前目标设备窗口", endActiveGestureIfTrusted: true)
         }
+        advanceWindowReopenFrameThreshold(for: deviceID)
         clearDevicePresentationForRebindSynchronously(deviceID)
 
         if focusedDeviceID == deviceID {
@@ -1732,6 +1956,7 @@ public final class OfflineWorkspaceController {
         state.isOpen = true
         windows[winID] = state
 
+        advanceWindowReopenFrameThreshold(for: deviceID)
         clearDevicePresentationForRebindSynchronously(deviceID)
 
         if let dev = device(withID: deviceID), !isColdStart {
@@ -1877,14 +2102,19 @@ public final class OfflineWorkspaceController {
             preFocusLayoutMode = nil
             focusedDeviceID = nil
             await setWorkspaceLayoutMode(restore)
+            clearDevicePresentationForRebindSynchronously(targetID)
             return
         }
 
+        let previousFocusedID = focusedDeviceID
         if workspaceLayoutMode != .focus {
             preFocusLayoutMode = workspaceLayoutMode
         }
         focusedDeviceID = targetID
         await setWorkspaceLayoutMode(.focus)
+        if let previousFocusedID, previousFocusedID != targetID {
+            clearDevicePresentationForRebindSynchronously(previousFocusedID)
+        }
         if let dev = device(withID: targetID) {
             clearDevicePresentationForRebindSynchronously(targetID)
             lastStatusMessage = "已聚焦 \(dev.shortName) 独立窗口"
@@ -2098,6 +2328,7 @@ public final class OfflineWorkspaceController {
         }
 
         guard let targetID else { return }
+        let previousSoloID = state.soloDeviceID
         windowInteractionEpochs[windowID, default: 0] &+= 1
         if state.soloDeviceID == nil {
             state.preSoloLayoutMode = state.layoutMode
@@ -2110,6 +2341,9 @@ public final class OfflineWorkspaceController {
         windows[windowID] = state
 
         revokeGlobalInputTargetSynchronously(reason: "单机放大目标切换，等待新画布绑定真实呈现", endActiveGestureIfTrusted: true)
+        if let previousSoloID, previousSoloID != targetID {
+            clearDevicePresentationForRebindSynchronously(previousSoloID)
+        }
         clearDevicePresentationForRebindSynchronously(targetID)
     }
 
@@ -2247,6 +2481,7 @@ public final class OfflineWorkspaceController {
         }
 
         var win = windowState(for: deviceWindow)
+        let previousSoloID = win.soloDeviceID
         let switchingSoloTarget = win.isSoloMode && win.soloDeviceID != deviceID
         win.browsedDeviceID = deviceID
         if switchingSoloTarget {
@@ -2261,6 +2496,9 @@ public final class OfflineWorkspaceController {
                 endActiveGestureIfTrusted: true,
                 bumpGlobalEpoch: !alreadyPreparedSynchronously
             )
+            if let previousSoloID, previousSoloID != deviceID {
+                clearDevicePresentationForRebindSynchronously(previousSoloID)
+            }
             clearDevicePresentationForRebindSynchronously(deviceID)
             lastStatusMessage = "已切换单机画面至 \(dev.displayName)，等待新帧呈现后再选定控制"
             return
@@ -2271,6 +2509,7 @@ public final class OfflineWorkspaceController {
 
         // 若处于全局聚焦布局且从控制台切换设备，同步更新聚焦窗并清空旧呈现凭据等待新窗口呈现。
         if deviceWindow.isDeviceWindow && workspaceLayoutMode == .focus && focusedDeviceID != deviceID && win.isOpen {
+            let previousFocusedID = focusedDeviceID
             focusedDeviceID = deviceID
             windowInteractionEpochs[deviceWindow, default: 0] &+= 1
             revokeGlobalInputTargetSynchronously(
@@ -2278,6 +2517,9 @@ public final class OfflineWorkspaceController {
                 endActiveGestureIfTrusted: true,
                 bumpGlobalEpoch: !alreadyPreparedSynchronously
             )
+            if let previousFocusedID, previousFocusedID != deviceID {
+                clearDevicePresentationForRebindSynchronously(previousFocusedID)
+            }
             clearDevicePresentationForRebindSynchronously(deviceID)
             lastStatusMessage = "已聚焦 \(dev.shortName) 窗口"
             return
@@ -3033,6 +3275,20 @@ public final class OfflineWorkspaceController {
             return .failure(error)
         } catch {
             return .failure(.blockedInOfflineDemoMode(operation: "realOrphanRecovery"))
+        }
+    }
+
+    private func advanceWindowReopenFrameThreshold(for deviceID: UUID) {
+        guard let dev = device(withID: deviceID) else { return }
+        let snap = dev.session.currentSnapshot
+        let gen = snap.session.generation
+        let baseline = snap.latestFrame?.frameID ?? 0
+        let requiredMin = baseline &+ 1
+        if let existing = windowReopenFrameThresholds[deviceID],
+           existing.sessionGeneration == gen {
+            windowReopenFrameThresholds[deviceID] = (gen, max(existing.minimumFrameID, requiredMin))
+        } else {
+            windowReopenFrameThresholds[deviceID] = (gen, requiredMin)
         }
     }
 

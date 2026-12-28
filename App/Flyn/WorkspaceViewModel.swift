@@ -178,6 +178,7 @@ final class LocalReplayProducer: @unchecked Sendable {
             sourceSize: current.sourceSize,
             orientation: current.orientation,
             activeCrop: .full,
+            frameTag: "\(current.watermarkID)#\(current.frameID)",
             receivedAtNanoseconds: generatedAt,
             submittedAtNanoseconds: nil,
             presentedAtNanoseconds: nil
@@ -283,6 +284,23 @@ final class WorkspaceViewModel {
 
     func isDeviceWindowOpen(_ deviceID: UUID) -> Bool {
         controller.isDeviceWindowOpen(deviceID)
+    }
+
+    func effectiveVideoAspectRatio(for deviceID: UUID) -> Double {
+        let slotFrame = devices.first(where: { $0.id == deviceID })?.frameSlot.readLatest()?.snapshot
+        return controller.effectiveVideoAspectRatio(for: deviceID, displayedFrame: slotFrame)
+    }
+
+    func windowPresentationState(for deviceID: UUID) -> DeviceWindowPresentationState? {
+        if let entry = devices.first(where: { $0.id == deviceID }) {
+            let slotSnapshot = entry.frameSlot.readLatest()?.snapshot
+            return controller.windowPresentationState(
+                for: deviceID,
+                slotFrame: slotSnapshot,
+                hasExplicitSlotSnapshot: true
+            )
+        }
+        return controller.windowPresentationState(for: deviceID)
     }
 
     func isOfflineBoundaryPresented(in windowID: WorkspaceWindowID) -> Bool {
@@ -596,21 +614,44 @@ final class WorkspaceViewModel {
     }
 
     func handleDeviceWindowClosed(_ deviceID: UUID) {
+        if let entry = devices.first(where: { $0.id == deviceID }) {
+            entry.frameSlot.setRenderingPaused(true)
+            entry.frameSlot.clearForWindowCloseOrReopen()
+        }
         coordinator.dispatchCloseDeviceWindow(deviceID)
     }
 
     func reopenDeviceWindow(_ deviceID: UUID) {
+        if let entry = devices.first(where: { $0.id == deviceID }) {
+            entry.frameSlot.clearForWindowCloseOrReopen()
+            entry.frameSlot.setRenderingPaused(false)
+        }
         coordinator.dispatchReopenDeviceWindow(deviceID, isColdStart: false)
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.coordinator.drainPendingEvents()
+            if let entry = self.devices.first(where: { $0.id == deviceID }) {
+                entry.producer.triggerImmediateRefresh()
+            }
             self.onBringDeviceWindowToFront?(deviceID)
         }
     }
 
     func restoreAllDeviceWindows() {
+        let reopeningEntries = devices.filter { !isDeviceWindowOpen($0.id) }
+        for entry in reopeningEntries {
+            entry.frameSlot.clearForWindowCloseOrReopen()
+            entry.frameSlot.setRenderingPaused(false)
+        }
         coordinator.dispatchRestoreAllDeviceWindows()
         syncPublishedStateFromController()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.coordinator.drainPendingEvents()
+            for entry in reopeningEntries {
+                entry.producer.triggerImmediateRefresh()
+            }
+        }
     }
 
     func notifyWindowMoved(deviceID: UUID, manualFrame: CGRect? = nil) {

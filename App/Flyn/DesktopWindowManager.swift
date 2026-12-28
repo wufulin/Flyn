@@ -246,13 +246,24 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
                 ensureConsoleWindowCreated(initialLayout: layout, screenRect: screenRect)
                 for entry in viewModel.devices {
                     let shouldBeOpen = viewModel.isDeviceWindowOpen(entry.id)
+                    let presentation = viewModel.windowPresentationState(for: entry.id)
                     if shouldBeOpen {
                         ensureDeviceWindowCreated(for: entry, initialLayout: layout, screenRect: screenRect)
-                        if let win = deviceWindows[entry.id], !win.isVisible {
-                            win.orderFront(nil)
+                        if let win = deviceWindows[entry.id] {
+                            if let presentation, win.title != presentation.windowTitle {
+                                win.title = presentation.windowTitle
+                            }
+                            if !win.isVisible {
+                                win.orderFront(nil)
+                            }
                         }
-                    } else if let win = deviceWindows[entry.id], win.isVisible {
-                        win.orderOut(nil)
+                    } else if let win = deviceWindows[entry.id] {
+                        if let presentation, win.title != presentation.windowTitle {
+                            win.title = presentation.windowTitle
+                        }
+                        if win.isVisible {
+                            win.orderOut(nil)
+                        }
                     }
                 }
             }
@@ -422,13 +433,10 @@ final class DesktopWindowManager: NSObject, NSWindowDelegate {
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         guard let devWindow = sender as? BorderlessDeviceWindow,
-              let entry = viewModel.devices.first(where: { $0.id == devWindow.deviceID }) else {
+              viewModel.devices.contains(where: { $0.id == devWindow.deviceID }) else {
             return frameSize
         }
-        let w = Double(max(1, entry.nativeSize.width))
-        let h = Double(max(1, entry.nativeSize.height))
-        let swaps = (entry.orientation.rawValue == 90 || entry.orientation.rawValue == 270)
-        let aspect = swaps ? (h / w) : (w / h)
+        let aspect = viewModel.effectiveVideoAspectRatio(for: devWindow.deviceID)
         let locked = DesktopWindowLayoutEngine.aspectLockedWindowSize(
             proposedSize: frameSize,
             videoAspectRatio: aspect,

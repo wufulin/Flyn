@@ -34,6 +34,8 @@ public final class LatestFrameSlot: @unchecked Sendable {
         var latest: PresentedFrame?
         var activeSessionGeneration: UInt64 = 0
         var activeFormatGeneration: UInt64 = 0
+        var lastSeenFrameIDInActiveGeneration: UInt64 = 0
+        var minimumFrameIDInActiveGeneration: UInt64 = 0
         var droppedStaleFrameCount: UInt64 = 0
         var acceptedFrameCount: UInt64 = 0
         var isPausedForVisibility: Bool = false
@@ -78,6 +80,8 @@ public final class LatestFrameSlot: @unchecked Sendable {
             if sessionGeneration > state.activeSessionGeneration {
                 state.activeSessionGeneration = sessionGeneration
                 state.activeFormatGeneration = formatGeneration
+                state.lastSeenFrameIDInActiveGeneration = 0
+                state.minimumFrameIDInActiveGeneration = 0
             } else if sessionGeneration == state.activeSessionGeneration && formatGeneration > state.activeFormatGeneration {
                 state.activeFormatGeneration = formatGeneration
             }
@@ -87,7 +91,21 @@ public final class LatestFrameSlot: @unchecked Sendable {
         }
     }
 
-    /// 尝试发布一帧。若帧所属会话代次或格式代次落后于当前水位线，直接丢弃并返回 false。
+    /// 窗口关闭或重开时清空当前缓存帧并推进同代次最小帧号门槛：
+    /// 新帧到达前 `readLatest()` 严格保持 `nil`（不显示关闭前的旧画面），并丢弃关窗前迟到的旧帧。
+    public func clearForWindowCloseOrReopen() {
+        lock.withLock { state in
+            let baseline = max(state.lastSeenFrameIDInActiveGeneration, state.latest?.snapshot.frameID ?? 0)
+            if baseline > 0 || state.latest != nil {
+                state.minimumFrameIDInActiveGeneration = max(state.minimumFrameIDInActiveGeneration, baseline &+ 1)
+            }
+            state.latest = nil
+            state.lastPresentedReceipt = nil
+            state.lastAcceptedPresentationKey = nil
+        }
+    }
+
+    /// 尝试发布一帧。若帧所属会话代次、格式代次或窗口重开帧号门槛落后于当前水位线，直接丢弃并返回 false。
     @discardableResult
     public func publish(_ frame: PresentedFrame) -> Bool {
         let accepted = lock.withLock { state -> Bool in
@@ -99,10 +117,19 @@ public final class LatestFrameSlot: @unchecked Sendable {
                 state.droppedStaleFrameCount &+= 1
                 return false
             }
-            if frame.snapshot.session.generation == state.activeSessionGeneration &&
-                frame.formatGeneration < state.activeFormatGeneration {
-                state.droppedStaleFrameCount &+= 1
-                return false
+            if frame.snapshot.session.generation > state.activeSessionGeneration {
+                state.lastSeenFrameIDInActiveGeneration = 0
+                state.minimumFrameIDInActiveGeneration = 0
+            }
+            if frame.snapshot.session.generation == state.activeSessionGeneration {
+                if frame.formatGeneration < state.activeFormatGeneration {
+                    state.droppedStaleFrameCount &+= 1
+                    return false
+                }
+                if frame.snapshot.frameID < state.minimumFrameIDInActiveGeneration {
+                    state.droppedStaleFrameCount &+= 1
+                    return false
+                }
             }
             if let existing = state.latest,
                existing.snapshot.session.generation == frame.snapshot.session.generation,
@@ -114,6 +141,7 @@ public final class LatestFrameSlot: @unchecked Sendable {
 
             state.activeSessionGeneration = frame.snapshot.session.generation
             state.activeFormatGeneration = frame.formatGeneration
+            state.lastSeenFrameIDInActiveGeneration = max(state.lastSeenFrameIDInActiveGeneration, frame.snapshot.frameID)
             state.latest = frame
             state.acceptedFrameCount &+= 1
             state.timingMetrics.generatedFrameCount &+= 1
