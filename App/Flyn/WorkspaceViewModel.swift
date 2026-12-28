@@ -1,5 +1,6 @@
 import AndroidBridge
 import AppKit
+import AppleBridge
 import CoreGraphics
 import DeviceCore
 import Foundation
@@ -205,7 +206,7 @@ struct CapturedScreenshotItem: Identifiable {
     let sheetCallbacks: ScreenshotSheetBindingCallbacks
 }
 
-/// 单台离线演示设备的 UI 视图模型绑定项。
+/// 单台设备（离线回放或 iPhone 投屏会话）的 UI 视图模型绑定项。
 struct ManagedDeviceEntry: Identifiable {
     let id: UUID
     let role: DemoDeviceRole
@@ -213,7 +214,8 @@ struct ManagedDeviceEntry: Identifiable {
     let shortName: String
     let session: DeviceSession
     let frameSlot: LatestFrameSlot
-    let producer: LocalReplayProducer
+    let producer: LocalReplayProducer?
+    let mirroringController: IPhoneMirroringSessionController?
     let transport: ReplayInputTransport
     let nativeSize: PixelSize
     let isPermanentlyViewOnly: Bool
@@ -226,7 +228,49 @@ struct ManagedDeviceEntry: Identifiable {
     var isWindowOpen: Bool
 
     var isSimulatedDisconnected: Bool {
-        recoveryPhase.isFrozen
+        recoveryPhase.isFrozen || snapshot.videoState.isInterrupted
+    }
+
+    var isMirroringSessionStopped: Bool {
+        mirroringController != nil && snapshot.videoState.isStopped
+    }
+
+    var isMirroringEffectiveViewOnly: Bool {
+        isPermanentlyViewOnly || snapshot.isViewOnly || (mirroringController != nil && snapshot.isEffectiveViewOnly)
+    }
+
+    var effectiveOrientation: VideoOrientation {
+        if let mirrorVisual = mirroringController?.currentSnapshot.visualOrientation, mirrorVisual.isKnown {
+            return mirrorVisual
+        }
+        if let liveFrameOrientation = session.currentSnapshot.latestFrame?.orientation, liveFrameOrientation.isKnown {
+            return liveFrameOrientation
+        }
+        if let snapOrientation = snapshot.latestFrame?.orientation, snapOrientation.isKnown {
+            return snapOrientation
+        }
+        return orientation
+    }
+
+    var effectiveDisplayPixelSize: PixelSize {
+        if let mirrorSize = mirroringController?.currentSnapshot.displayContentSize, mirrorSize.isValid {
+            return mirrorSize
+        }
+        if let sessionSize = session.currentSnapshot.latestFrame?.displayContentPixelSize, sessionSize.isValid {
+            return sessionSize
+        }
+        if let snapSize = snapshot.latestFrame?.displayContentPixelSize, snapSize.isValid {
+            return snapSize
+        }
+        let w = max(1, nativeSize.width)
+        let h = max(1, nativeSize.height)
+        let resolvedOrientation = effectiveOrientation
+        let swaps = (resolvedOrientation.rawValue == 90 || resolvedOrientation.rawValue == 270)
+        return swaps ? PixelSize(width: h, height: w) : PixelSize(width: w, height: h)
+    }
+
+    var effectiveDisplayAspectRatio: Double {
+        effectiveDisplayPixelSize.aspectRatio
     }
 }
 
@@ -433,6 +477,7 @@ final class WorkspaceViewModel {
                     session: dev.session,
                     frameSlot: slot,
                     producer: producer,
+                    mirroringController: nil,
                     transport: dev.transport,
                     nativeSize: dev.nativeSize,
                     isPermanentlyViewOnly: dev.isPermanentlyViewOnly,
@@ -454,7 +499,7 @@ final class WorkspaceViewModel {
             await self.controller.bootstrapSessions(produceInitialMetadata: true)
             for item in self.devices {
                 let snap = item.session.currentSnapshot
-                item.producer.update(
+                item.producer?.update(
                     session: snap.session,
                     orientation: item.orientation,
                     isViewOnly: item.isPermanentlyViewOnly,
@@ -462,16 +507,55 @@ final class WorkspaceViewModel {
                     geometryID: snap.latestFrame?.geometryID ?? 1,
                     renderImmediately: true
                 )
-                item.producer.start(fps: 15)
+                item.producer?.start(fps: 15)
                 self.observeSnapshots(for: item.session)
             }
             self.syncPublishedStateFromController()
         }
     }
 
+    /// 接入一台 iPhone 投屏会话控制器到原生客户端工作区（复用同一套无边框设备窗口、`LatestFrameSlot`、`InputRouter` 与快照观察链，不启动任何外部子进程）。
+    /// 离线回归 IPhoneMirroringClientIntegrationTests.workspaceRendersFirstFrameAndClearsWhilePaused
+    /// 调用此入口，按独立窗取回绑定帧槽，送入 A1，逐项核对 Metal 读回的会话、帧号和方向标记。
+    func attachIPhoneMirroringSession(
+        _ mirroring: IPhoneMirroringSessionController,
+        shortName: String? = nil,
+        watermarkID: String = "MIRROR-IOS",
+        nativeSize: PixelSize = PixelSize(width: 590, height: 1278),
+        transport: ReplayInputTransport? = nil
+    ) {
+        guard !devices.contains(where: { $0.id == mirroring.deviceID }) else { return }
+        let snap = mirroring.session.currentSnapshot
+        let resolvedTransport = transport ?? ReplayInputTransport(connected: false, clock: controller.clock)
+        controller.inputRouter.register(session: mirroring.session)
+        let entry = ManagedDeviceEntry(
+            id: mirroring.deviceID,
+            role: .deviceC,
+            watermarkID: watermarkID,
+            shortName: shortName ?? snap.record.effectiveName,
+            session: mirroring.session,
+            frameSlot: mirroring.frameSlot,
+            producer: nil,
+            mirroringController: mirroring,
+            transport: resolvedTransport,
+            nativeSize: nativeSize,
+            isPermanentlyViewOnly: snap.isPermanentlyViewOnly,
+            snapshot: snap,
+            orientation: snap.latestFrame?.orientation ?? .portrait0,
+            displayGroupID: snap.record.displayGroupID,
+            recoveryPhase: .live,
+            surfaceRebindEpoch: controller.surfaceRebindEpoch(for: mirroring.deviceID),
+            receivedTapCount: 0,
+            isWindowOpen: true
+        )
+        devices.append(entry)
+        observeSnapshots(for: mirroring.session)
+        onWorkspaceWindowsNeedSync?()
+    }
+
     func shutdownOfflineProducers() {
         for item in devices {
-            item.producer.stop()
+            item.producer?.stop()
         }
         for task in snapshotTasks.values {
             task.cancel()
@@ -487,15 +571,108 @@ final class WorkspaceViewModel {
             let stream = await session.snapshots()
             for await snapshot in stream {
                 await MainActor.run {
-                    guard let self, let idx = self.devices.firstIndex(where: { $0.id == id }) else { return }
+                    guard let self, !Task.isCancelled, let idx = self.devices.firstIndex(where: { $0.id == id && $0.session === session }) else { return }
+                    let previousDisplaySize = self.devices[idx].snapshot.latestFrame?.displayContentPixelSize
+                    let previousOrientation = self.devices[idx].orientation
+                    let previousVideoState = self.devices[idx].snapshot.videoState
                     self.devices[idx].snapshot = snapshot
+                    if let mirrorVisual = self.devices[idx].mirroringController?.currentSnapshot.visualOrientation,
+                       mirrorVisual.isKnown {
+                        self.devices[idx].orientation = mirrorVisual
+                    } else if let liveOrientation = snapshot.latestFrame?.orientation, liveOrientation.isKnown {
+                        self.devices[idx].orientation = liveOrientation
+                    }
                     self.devices[idx].receivedTapCount = self.devices[idx].transport.receivedCommands.filter {
                         if case .tap = $0.action { return true }
                         return false
                     }.count
+                    let currentDisplaySize = snapshot.latestFrame?.displayContentPixelSize
+                    let currentOrientation = self.devices[idx].orientation
+                    if self.devices[idx].mirroringController != nil,
+                       let currentDisplaySize,
+                       currentDisplaySize.isValid,
+                       (previousDisplaySize != currentDisplaySize || previousOrientation != currentOrientation) {
+                        self.controller.clearManualDeviceFrame(for: id)
+                    }
+                    if previousDisplaySize != currentDisplaySize
+                        || previousOrientation != currentOrientation
+                        || previousVideoState != snapshot.videoState {
+                        self.onWorkspaceWindowsNeedSync?()
+                    }
                 }
             }
         }
+    }
+
+    /// 计算包含离线演示设备与已接入 iPhone 投屏会话在内的完整桌面窗口布局。
+    func computeDesktopLayout(
+        screenVisibleRect: CGRect,
+        consoleCustomOrigin: CGPoint? = nil
+    ) -> DesktopWindowLayout {
+        guard devices.contains(where: { $0.mirroringController != nil }) else {
+            return controller.computeDesktopLayout(
+                screenVisibleRect: screenVisibleRect,
+                consoleCustomOrigin: consoleCustomOrigin
+            )
+        }
+
+        for entry in devices where entry.mirroringController != nil {
+            if let manual = controller.manualDeviceFrames[entry.id] {
+                let manualVideoH = max(1, manual.height - DesktopWindowLayoutEngine.bottomDragStripHeight)
+                let manualAspect = Double(manual.width / manualVideoH)
+                if abs(manualAspect - entry.effectiveDisplayAspectRatio) > 0.05 {
+                    controller.clearManualDeviceFrame(for: entry.id)
+                }
+            }
+        }
+
+        let deviceInputs = devices.map { entry -> DesktopWindowLayoutEngine.DeviceInput in
+            DesktopWindowLayoutEngine.DeviceInput(
+                id: entry.id,
+                displayAspectRatio: entry.effectiveDisplayAspectRatio,
+                isOpen: isDeviceWindowOpen(entry.id),
+                userScale: 1.0
+            )
+        }
+        let precisionDeviceID: UUID? = {
+            if let activeDeviceID = controller.activeWindowID.deviceID,
+               controller.isPrecisionActive(in: .device(activeDeviceID)) {
+                return activeDeviceID
+            }
+            if let pinned = devices.first(where: { controller.isPrecisionPinned(in: .device($0.id)) }) {
+                return pinned.id
+            }
+            return controller.activePrecisionOverlay?.deviceID
+        }()
+        return DesktopWindowLayoutEngine.computeLayout(
+            screenVisibleRect: screenVisibleRect,
+            layoutMode: controller.workspaceLayoutMode,
+            focusedDeviceID: controller.focusedDeviceID ?? controller.globalInputTargetID,
+            devices: deviceInputs,
+            isConsoleCollapsed: controller.isConsoleCollapsed,
+            captionsVisible: controller.areCaptionsVisible || controller.isShiftPressed,
+            precisionOverlayDeviceID: precisionDeviceID,
+            consoleCustomOrigin: consoleCustomOrigin,
+            manualDeviceFrames: controller.manualDeviceFrames
+        )
+    }
+
+    /// 生成包含离线演示设备与已接入 iPhone 投屏会话在内的桌面重排结构签名。
+    func currentDesktopLayoutSignature(screenRect: CGRect) -> DesktopWindowLayoutSignature {
+        guard devices.contains(where: { $0.mirroringController != nil }) else {
+            return controller.currentDesktopLayoutSignature(screenRect: screenRect)
+        }
+        let openEntries = devices.filter { isDeviceWindowOpen($0.id) }
+        return DesktopWindowLayoutSignature(
+            mode: controller.workspaceLayoutMode,
+            focusedDeviceID: controller.focusedDeviceID,
+            isConsoleCollapsed: controller.isConsoleCollapsed,
+            openDeviceIDs: openEntries.map(\.id),
+            orientations: openEntries.map { $0.effectiveOrientation.rawValue },
+            displaySizes: openEntries.map(\.effectiveDisplayPixelSize),
+            screenRect: screenRect.integral,
+            explicitLayoutActionRevision: controller.explicitLayoutActionRevision
+        )
     }
 
     func devices(in windowID: WorkspaceWindowID) -> [ManagedDeviceEntry] {
@@ -519,8 +696,16 @@ final class WorkspaceViewModel {
     func handleSurfaceBind(
         _ binding: SurfaceBindingKey,
         windowID: WorkspaceWindowID,
+        renderer: MetalVideoRenderer? = nil,
         onRendererRebind: (SurfaceBindingKey) -> Void
     ) {
+        if let mirror = devices.first(where: { $0.id == binding.deviceID })?.mirroringController {
+            guard windowID == .device(mirror.deviceID), binding.windowID == windowID.rawValue else { return }
+            mirror.attachRenderer(renderer)
+            mirror.session.bindSurfaceSynchronously(binding)
+            onRendererRebind(binding)
+            return
+        }
         _ = coordinator.bindSurfaceSynchronously(
             windowID: windowID,
             surfaceID: binding.surfaceID,
@@ -533,7 +718,15 @@ final class WorkspaceViewModel {
     nonisolated func handleFramePresented(_ receipt: PresentationReceipt) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.coordinator.dispatchPresentationReceipt(receipt)
+            await self.routePresentation(receipt)
+        }
+    }
+
+    func routePresentation(_ receipt: PresentationReceipt) async {
+        if let mirror = devices.first(where: { $0.id == receipt.binding.deviceID })?.mirroringController {
+            _ = await mirror.recordPresentation(receipt)
+        } else {
+            coordinator.dispatchPresentationReceipt(receipt)
         }
     }
 
@@ -609,7 +802,7 @@ final class WorkspaceViewModel {
             if case .tap = $0.action { return true }
             return false
         }.count
-        devices[idx].producer.triggerImmediateRefresh()
+        devices[idx].producer?.triggerImmediateRefresh()
     }
 
     private func surfaceOutcomeBannerIfNeeded(_ outcome: PointerEventOutcome) {
@@ -672,7 +865,7 @@ final class WorkspaceViewModel {
             guard let self else { return }
             await self.coordinator.drainPendingEvents()
             if let entry = self.devices.first(where: { $0.id == deviceID }) {
-                entry.producer.triggerImmediateRefresh()
+                entry.producer?.triggerImmediateRefresh()
             }
             self.onBringDeviceWindowToFront?(deviceID)
         }
@@ -690,7 +883,7 @@ final class WorkspaceViewModel {
             guard let self else { return }
             await self.coordinator.drainPendingEvents()
             for entry in reopeningEntries {
-                entry.producer.triggerImmediateRefresh()
+                entry.producer?.triggerImmediateRefresh()
             }
         }
     }
@@ -805,7 +998,7 @@ final class WorkspaceViewModel {
     }
 
     func selectDeviceFromConsole(_ deviceID: UUID) {
-        guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
+        guard devices.contains(where: { $0.id == deviceID }) else { return }
         if !isDeviceWindowOpen(deviceID) {
             coordinator.dispatchReopenDeviceWindow(deviceID, isColdStart: false)
         }
@@ -823,7 +1016,7 @@ final class WorkspaceViewModel {
                let idx = self.devices.firstIndex(where: { $0.id == deviceID }) {
                 let newOrientation = self.controller.device(withID: deviceID)?.orientation ?? self.devices[idx].orientation
                 self.devices[idx].orientation = newOrientation
-                self.devices[idx].producer.update(
+                self.devices[idx].producer?.update(
                     orientation: newOrientation,
                     geometryID: frame.geometryID,
                     renderImmediately: true
@@ -835,6 +1028,7 @@ final class WorkspaceViewModel {
 
     func toggleSimulatedDisconnect(for deviceID: UUID) {
         guard let entry = devices.first(where: { $0.id == deviceID }) else { return }
+        guard entry.producer != nil else { return }
         switch entry.recoveryPhase {
         case .recoveringAwaitingPresentation:
             // ④ 等待新帧呈现期间禁止重复点击恢复。
@@ -843,7 +1037,7 @@ final class WorkspaceViewModel {
             coordinator.dispatchSimulateRecover(deviceID: deviceID) { [weak self] frame in
                 guard let self, let frame else { return }
                 entry.frameSlot.setFrozenForDisconnect(false)
-                entry.producer.update(
+                entry.producer?.update(
                     session: frame.session,
                     isFrozenDisconnected: false,
                     geometryID: frame.geometryID,
@@ -853,7 +1047,7 @@ final class WorkspaceViewModel {
             }
         case .live:
             entry.frameSlot.setFrozenForDisconnect(true)
-            entry.producer.update(isFrozenDisconnected: true, renderImmediately: false)
+            entry.producer?.update(isFrozenDisconnected: true, renderImmediately: false)
             coordinator.dispatchSimulateDisconnect(deviceID: deviceID) { [weak self] in
                 guard let self else { return }
                 self.syncPublishedStateFromController()
@@ -981,6 +1175,19 @@ final class WorkspaceViewModel {
                 existing.isWindowOpen = controller.isDeviceWindowOpen(dev.id)
                 updated.append(existing)
             }
+        }
+        for entry in devices where entry.mirroringController != nil && !updated.contains(where: { $0.id == entry.id }) {
+            var preserved = entry
+            preserved.snapshot = entry.session.currentSnapshot
+            if let mirrorVisual = preserved.mirroringController?.currentSnapshot.visualOrientation,
+               mirrorVisual.isKnown {
+                preserved.orientation = mirrorVisual
+            } else if let liveOrientation = preserved.snapshot.latestFrame?.orientation, liveOrientation.isKnown {
+                preserved.orientation = liveOrientation
+            }
+            preserved.surfaceRebindEpoch = controller.surfaceRebindEpoch(for: entry.id)
+            preserved.isWindowOpen = controller.isDeviceWindowOpen(entry.id)
+            updated.append(preserved)
         }
         devices = updated
         onWorkspaceWindowsNeedSync?()

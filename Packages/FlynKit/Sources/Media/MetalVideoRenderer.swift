@@ -4,6 +4,7 @@ import DeviceCore
 import Foundation
 import Metal
 import MetalKit
+import QuartzCore
 import os
 
 /// Metal Uniform 布局，与 VideoShaders.metal 的 VideoUniforms 字节对齐保持一致。
@@ -182,6 +183,30 @@ private final class RetainedGPUResources: @unchecked Sendable {
     init(_ objects: [AnyObject]) { self.objects = objects }
 }
 
+/// 可呈现目标帧缓冲抽象（生产 `CAMetalDrawable` 与离线可控上屏探针共用同一套 `draw` 提交、代次栅栏与 `addPresentedHandler` 路径）。
+public protocol MetalPresentableDrawable: AnyObject {
+    func addPresentedHandler(_ handler: @escaping @Sendable (CFTimeInterval) -> Void)
+    func encodePresent(on commandBuffer: MTLCommandBuffer)
+}
+
+private final class CAMetalPresentableDrawableAdapter: MetalPresentableDrawable {
+    let drawable: any CAMetalDrawable
+
+    init(_ drawable: any CAMetalDrawable) {
+        self.drawable = drawable
+    }
+
+    func addPresentedHandler(_ handler: @escaping @Sendable (CFTimeInterval) -> Void) {
+        drawable.addPresentedHandler { presented in
+            handler(presented.presentedTime)
+        }
+    }
+
+    func encodePresent(on commandBuffer: MTLCommandBuffer) {
+        commandBuffer.present(drawable)
+    }
+}
+
 /// 基于 CVMetalTextureCache 的低延迟 Metal 视频渲染器（支持 NV12 双平面与 BGRA 单平面）。
 ///
 /// 关键保证：
@@ -204,18 +229,54 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         var frameID: UInt64
     }
 
+    private enum SubmittedPassKind: Equatable {
+        case clear(effectiveMinGeneration: UInt64)
+        case frame(FrameSnapshot)
+    }
+
+    private struct SubmittedPass: Equatable {
+        let sequence: UInt64
+        let bindingKey: SurfaceBindingKey?
+        let kind: SubmittedPassKind
+    }
+
+    private enum UnderlyingPresentedContent: Equatable {
+        case empty
+        case clear(effectiveMinGeneration: UInt64, sequence: UInt64)
+        case frame(FrameSnapshot, sequence: UInt64)
+    }
+
+    private struct DisplayIsolationHostBox: @unchecked Sendable {
+        weak var hostView: MTKView?
+        weak var hostLayer: CALayer?
+        var shieldLayer: CALayer?
+        var appliedRevision: UInt64 = 0
+    }
+
     private struct RendererState {
         var frameSlot: LatestFrameSlot
         var bindingKey: SurfaceBindingKey?
         var onPresented: (@Sendable (PresentationReceipt) -> Void)?
         var zoomScale: Double = 1.0
         var panOffset: CGPoint = .zero
+        var minimumSessionGeneration: UInt64 = 0
+        var displayedSnapshot: FrameSnapshot?
         var lastPresentedFrameID: UInt64 = 0
         var lastSubmittedUniqueKey: UniqueFrameKey?
         var renderedDrawCount: UInt64 = 0
+        var submissionSequence: UInt64 = 0
+        var invalidationFenceSeq: UInt64 = 0
+        var latestConfirmedPresentedSeq: UInt64 = 0
+        var latestObservedDrawableSeq: UInt64 = 0
+        var inFlightPasses: [SubmittedPass] = []
+        var underlyingPresentedContent: UnderlyingPresentedContent = .empty
+        var isDisplayOccluded: Bool = false
+        var occlusionRevision: UInt64 = 0
     }
 
     private let stateLock: OSAllocatedUnfairLock<RendererState>
+    private let displayHostLock = OSAllocatedUnfairLock(initialState: DisplayIsolationHostBox())
+    private let renderCommitLock = OSAllocatedUnfairLock<Void>(initialState: ())
 
     public init(
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
@@ -288,12 +349,223 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         bindingKey: SurfaceBindingKey,
         onPresented: (@Sendable (PresentationReceipt) -> Void)?
     ) {
-        stateLock.withLock { state in
-            state.frameSlot = frameSlot
-            state.bindingKey = bindingKey
-            state.onPresented = onPresented
-            state.lastPresentedFrameID = 0
-            state.lastSubmittedUniqueKey = nil
+        let didChangeOcclusion = renderCommitLock.withLockUnchecked {
+            stateLock.withLock { state -> Bool in
+                let hasExistingOrInFlightFrame: Bool = {
+                    if case .frame = state.underlyingPresentedContent { return true }
+                    return state.inFlightPasses.contains {
+                        if case .frame = $0.kind { return true }
+                        return false
+                    }
+                }()
+                state.frameSlot = frameSlot
+                state.bindingKey = bindingKey
+                state.onPresented = onPresented
+                state.minimumSessionGeneration = 0
+                state.displayedSnapshot = nil
+                state.lastPresentedFrameID = 0
+                state.lastSubmittedUniqueKey = nil
+                state.invalidationFenceSeq = state.submissionSequence
+                if hasExistingOrInFlightFrame && !state.isDisplayOccluded {
+                    state.isDisplayOccluded = true
+                    state.occlusionRevision &+= 1
+                    return true
+                }
+                return false
+            }
+        }
+        if didChangeOcclusion {
+            syncDisplayIsolationOnMainThread()
+        }
+    }
+
+    /// 绑定承载 `MetalVideoRenderer` 的 `MTKView`，用于在会话代次失效时于主线程同步挂载不透明清屏遮挡层。
+    public func attachDisplayView(_ view: MTKView?) {
+        displayHostLock.withLockUnchecked { box in
+            if box.hostView !== view {
+                box.shieldLayer?.removeFromSuperlayer()
+                box.shieldLayer = nil
+                box.hostView = view
+                box.hostLayer = nil
+                box.appliedRevision = 0
+            }
+        }
+        syncDisplayIsolationOnMainThread()
+    }
+
+    /// 解除已绑定的 `MTKView` 显示层引用。
+    public func detachDisplayView(_ view: MTKView? = nil) {
+        let shouldCleanupOnMain = Thread.isMainThread
+        displayHostLock.withLockUnchecked { box in
+            guard view == nil || box.hostView === view else { return }
+            let oldShield = box.shieldLayer
+            box.shieldLayer = nil
+            box.hostView = nil
+            box.hostLayer = nil
+            box.appliedRevision = 0
+            if shouldCleanupOnMain {
+                oldShield?.removeFromSuperlayer()
+            } else if let oldShield {
+                let retained = RetainedGPUResources([oldShield])
+                DispatchQueue.main.async {
+                    for case let layer as CALayer in retained.objects {
+                        layer.removeFromSuperlayer()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 绑定原始 `CALayer` 显示层（供无视图宿主层同步遮挡隔离）。
+    public func attachDisplayLayer(_ layer: CALayer?) {
+        displayHostLock.withLockUnchecked { box in
+            if box.hostLayer !== layer {
+                box.shieldLayer?.removeFromSuperlayer()
+                box.shieldLayer = nil
+                box.hostView = nil
+                box.hostLayer = layer
+                box.appliedRevision = 0
+            }
+        }
+        syncDisplayIsolationOnMainThread()
+    }
+
+    /// 当前显示层是否处于代次失效遮挡隔离态（在途旧代次帧即便晚于失效上屏也保持被遮挡，直至清屏或有效新代次帧确认上屏后才解除）。
+    public var isDisplayOccluded: Bool {
+        stateLock.withLock { $0.isDisplayOccluded }
+    }
+
+    /// 在主线程立即同步不透明清屏遮挡层状态（禁用 CoreAnimation 隐式过渡动画，按单调版本号防旧回调回退）。
+    public func syncDisplayIsolationOnMainThread() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.syncDisplayIsolationOnMainThread()
+            }
+            return
+        }
+        MainActor.assumeIsolated {
+            let target = stateLock.withLock { state in
+                (shouldOcclude: state.isDisplayOccluded, revision: state.occlusionRevision)
+            }
+            displayHostLock.withLockUnchecked { box in
+                let resolvedLayer: CALayer?
+                if let hostLayer = box.hostLayer {
+                    resolvedLayer = hostLayer
+                } else if let hostView = box.hostView {
+                    hostView.wantsLayer = true
+                    resolvedLayer = hostView.layer
+                } else {
+                    resolvedLayer = nil
+                }
+
+                guard let parentLayer = resolvedLayer else {
+                    box.appliedRevision = max(box.appliedRevision, target.revision)
+                    return
+                }
+
+                let shield: CALayer
+                if let existing = box.shieldLayer, existing.superlayer === parentLayer {
+                    shield = existing
+                } else {
+                    box.shieldLayer?.removeFromSuperlayer()
+                    let created = CALayer()
+                    created.name = "com.flyn.metal.occlusionShield"
+                    created.isOpaque = true
+                    created.backgroundColor = CGColor(srgbRed: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
+                    created.zPosition = 10_000
+                    created.actions = [
+                        "hidden": NSNull(),
+                        "opacity": NSNull(),
+                        "bounds": NSNull(),
+                        "position": NSNull(),
+                        "contents": NSNull(),
+                        "backgroundColor": NSNull(),
+                        "sublayers": NSNull(),
+                        "onOrderIn": NSNull(),
+                        "onOrderOut": NSNull()
+                    ]
+                    created.frame = parentLayer.bounds
+                    created.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    created.isHidden = !target.shouldOcclude
+                    parentLayer.addSublayer(created)
+                    CATransaction.commit()
+                    box.shieldLayer = created
+                    box.appliedRevision = max(box.appliedRevision, target.revision)
+                    return
+                }
+
+                guard target.revision >= box.appliedRevision || shield.isHidden == target.shouldOcclude else {
+                    return
+                }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                shield.frame = parentLayer.bounds
+                shield.isHidden = !target.shouldOcclude
+                CATransaction.commit()
+                box.appliedRevision = max(box.appliedRevision, target.revision)
+            }
+        }
+    }
+
+    /// 当前在原生 Metal 渲染端最后一次有效提交显示的帧快照（清屏或尚未显示首帧时为 nil）。
+    public var displayedSnapshot: FrameSnapshot? {
+        stateLock.withLock { $0.displayedSnapshot }
+    }
+
+    /// 按代次作用域使原生显示端失效并同步隔离旧代次显示层（与最终显示提交严格按序串行）：
+    /// 1. 推进显示端最低有效代次水位线至 `invalidatedGeneration + 1`；
+    /// 2. 仅当底层已上屏画面或在途已提交渲染属于 `<= invalidatedGeneration` 时清除 `displayedSnapshot` 并设立提交栅栏、开启遮挡层，
+    ///    确保已调用 `present`/`commit` 但尚未上屏的在途旧帧在失效返回后即使完成上屏也无法露出画面，同时绝不误遮已确认上屏的更新代次画面。
+    public func invalidateDisplay(throughGeneration invalidatedGeneration: UInt64) {
+        let shouldSyncOcclusion = renderCommitLock.withLockUnchecked {
+            stateLock.withLock { state -> Bool in
+                let nextMin = invalidatedGeneration &+ 1
+                if nextMin > state.minimumSessionGeneration {
+                    state.minimumSessionGeneration = nextMin
+                }
+                if let displayed = state.displayedSnapshot,
+                   displayed.session.generation <= invalidatedGeneration {
+                    state.displayedSnapshot = nil
+                    state.lastPresentedFrameID = 0
+                    state.lastSubmittedUniqueKey = nil
+                }
+
+                let underlyingHasInvalidatedFrame: Bool = {
+                    if case .frame(let snap, _) = state.underlyingPresentedContent {
+                        return snap.session.generation <= invalidatedGeneration
+                    }
+                    return false
+                }()
+
+                let maxInvalidInFlightSeq = state.inFlightPasses.compactMap { pass -> UInt64? in
+                    if case .frame(let snap) = pass.kind,
+                       snap.session.generation <= invalidatedGeneration {
+                        return pass.sequence
+                    }
+                    return nil
+                }.max()
+
+                if let maxInvalidInFlightSeq, maxInvalidInFlightSeq > state.invalidationFenceSeq {
+                    state.invalidationFenceSeq = maxInvalidInFlightSeq
+                }
+
+                if underlyingHasInvalidatedFrame || maxInvalidInFlightSeq != nil {
+                    if underlyingHasInvalidatedFrame,
+                       case .frame(_, let presentedSeq) = state.underlyingPresentedContent,
+                       presentedSeq > state.invalidationFenceSeq {
+                        state.invalidationFenceSeq = presentedSeq
+                    }
+                    state.isDisplayOccluded = true
+                    state.occlusionRevision &+= 1
+                    return true
+                }
+                return false
+            }
+        }
+        if shouldSyncOcclusion {
+            syncDisplayIsolationOnMainThread()
         }
     }
 
@@ -388,6 +660,329 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    /// 离线无窗口原生 Metal 纹理渲染入口：与 `MTKView.draw(in:)` 共用同一套着色器、纹理缓存、几何 Uniform 与最终代次门禁，
+    /// 不创建任何桌面 `NSWindow` 或抢占系统焦点，供离线逐帧观测真实 GPU 渲染结果与清屏状态。
+    @discardableResult
+    public func renderToTexture(
+        _ targetTexture: MTLTexture,
+        viewportSize: CGSize
+    ) -> FrameSnapshot? {
+        let passDescriptor = MTLRenderPassDescriptor()
+        passDescriptor.colorAttachments[0].texture = targetTexture
+        passDescriptor.colorAttachments[0].loadAction = .clear
+        passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
+        passDescriptor.colorAttachments[0].storeAction = .store
+
+        return renderCommitLock.withLockUnchecked {
+            let current = stateLock.withLock { state in
+                (
+                    slot: state.frameSlot,
+                    bindingKey: state.bindingKey,
+                    zoomScale: state.zoomScale,
+                    panOffset: state.panOffset,
+                    minimumGeneration: state.minimumSessionGeneration
+                )
+            }
+            guard !current.slot.isRenderingPaused || current.slot.readLatest() == nil,
+                  let commandBuffer = commandQueue.makeCommandBuffer() else {
+                return nil
+            }
+            guard let encoded = encodeRenderPass(
+                descriptor: passDescriptor,
+                viewportSize: viewportSize,
+                commandBuffer: commandBuffer,
+                current: (
+                    slot: current.slot,
+                    bindingKey: current.bindingKey,
+                    zoomScale: current.zoomScale,
+                    panOffset: current.panOffset,
+                    minimumGeneration: current.minimumGeneration
+                )
+            ) else { return nil }
+            let holdUntilComplete = RetainedGPUResources(encoded.retainedObjects)
+            commandBuffer.addCompletedHandler { _ in
+                withExtendedLifetime(holdUntilComplete) {}
+            }
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            return encoded.drawnSnapshot
+        }
+    }
+
+    public func draw(in view: MTKView) {
+        let needsAttach = displayHostLock.withLockUnchecked { box in
+            box.hostView == nil && box.hostLayer == nil
+        }
+        if needsAttach {
+            attachDisplayView(view)
+        }
+        let viewportSize = view.bounds.size
+        guard let drawable = view.currentDrawable,
+              let renderPassDescriptor = view.currentRenderPassDescriptor else {
+            return
+        }
+        submitDisplayDraw(
+            presentable: CAMetalPresentableDrawableAdapter(drawable),
+            renderPassDescriptor: renderPassDescriptor,
+            viewportSize: viewportSize
+        )
+    }
+
+    /// 执行一次面向显示层的渲染提交（`MTKView.draw(in:)` 与离线在途上屏探针共用完全一致的提交、栅栏与上屏回调逻辑）。
+    @discardableResult
+    public func submitDisplayDraw(
+        presentable: any MetalPresentableDrawable,
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        viewportSize: CGSize
+    ) -> Bool {
+        renderCommitLock.withLockUnchecked {
+            let current = stateLock.withLock { state in
+                (
+                    slot: state.frameSlot,
+                    bindingKey: state.bindingKey,
+                    onPresented: state.onPresented,
+                    zoomScale: state.zoomScale,
+                    panOffset: state.panOffset,
+                    minimumGeneration: state.minimumSessionGeneration
+                )
+            }
+            guard !current.slot.isRenderingPaused || current.slot.readLatest() == nil else {
+                return false
+            }
+
+            renderPassDescriptor.colorAttachments[0].loadAction = .clear
+            renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
+            renderPassDescriptor.colorAttachments[0].storeAction = .store
+
+            guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+                return false
+            }
+
+            let effectiveMinGen = max(current.minimumGeneration, current.slot.minimumAcceptedSessionGeneration)
+            guard let encoded = encodeRenderPass(
+                descriptor: renderPassDescriptor,
+                viewportSize: viewportSize,
+                commandBuffer: commandBuffer,
+                current: (
+                    slot: current.slot,
+                    bindingKey: current.bindingKey,
+                    zoomScale: current.zoomScale,
+                    panOffset: current.panOffset,
+                    minimumGeneration: current.minimumGeneration
+                )
+            ) else {
+                return false
+            }
+            let drawnSnapshot = encoded.drawnSnapshot
+            let retainedObjects = encoded.retainedObjects
+
+            let submissionSeq = stateLock.withLock { state -> UInt64 in
+                state.submissionSequence &+= 1
+                let seq = state.submissionSequence
+                let kind: SubmittedPassKind = if let drawnSnapshot {
+                    .frame(drawnSnapshot)
+                } else {
+                    .clear(effectiveMinGeneration: effectiveMinGen)
+                }
+                state.inFlightPasses.append(
+                    SubmittedPass(
+                        sequence: seq,
+                        bindingKey: current.bindingKey,
+                        kind: kind
+                    )
+                )
+                if state.inFlightPasses.count > 16 {
+                    state.inFlightPasses.removeFirst(state.inFlightPasses.count - 16)
+                }
+                return seq
+            }
+
+            // 仅在非冻结态且为唯一新帧 `(session.generation, binding, frameID)` 时登记回执提交：
+            // - `submittedAt` 在 `commandBuffer.present(drawable)` 前写入；
+            // - `presentedAt` 严格取自 `presentedDrawable.presentedTime`（不可用时保持 `nil`，绝不用回调到达时间冒充）；
+            // - 30fps 重绘同一 15fps 帧不重复上报回执，模拟掉线冻结期不上报旧代次回执。
+            let slot = current.slot
+            let bindingKey = current.bindingKey
+            let callback = current.onPresented
+            let claimedSubmissionAt: UInt64? = {
+                guard let drawnSnapshot,
+                      let bindingKey,
+                      claimUniqueSubmissionIfNeeded(
+                          snapshot: drawnSnapshot,
+                          bindingKey: bindingKey,
+                          isFrozenForDisconnect: slot.isFrozenForDisconnect
+                      ) else {
+                    return nil
+                }
+                let submittedAt = max(clock.nowNanoseconds(), drawnSnapshot.producedAtNanoseconds)
+                slot.recordSubmitted(
+                    frameID: drawnSnapshot.frameID,
+                    producedAtNanoseconds: drawnSnapshot.producedAtNanoseconds,
+                    submittedAtNanoseconds: submittedAt
+                )
+                return submittedAt
+            }()
+
+            presentable.addPresentedHandler { [weak self] drawablePresentedTime in
+                guard let self else { return }
+                self.handleDrawablePresented(
+                    submissionSeq: submissionSeq,
+                    drawnSnapshot: drawnSnapshot,
+                    effectiveMinGeneration: effectiveMinGen,
+                    slot: slot,
+                    bindingKey: bindingKey,
+                    claimedSubmittedAtNanoseconds: claimedSubmissionAt,
+                    drawablePresentedTime: drawablePresentedTime,
+                    onPresented: callback
+                )
+            }
+
+            presentable.encodePresent(on: commandBuffer)
+
+            // 保留纹理与像素缓冲引用直至 GPU 渲染完成。
+            let holdUntilComplete = RetainedGPUResources(retainedObjects)
+            commandBuffer.addCompletedHandler { _ in
+                withExtendedLifetime(holdUntilComplete) {}
+            }
+            commandBuffer.commit()
+            return true
+        }
+    }
+
+    private func handleDrawablePresented(
+        submissionSeq: UInt64,
+        drawnSnapshot: FrameSnapshot?,
+        effectiveMinGeneration: UInt64,
+        slot: LatestFrameSlot,
+        bindingKey: SurfaceBindingKey?,
+        claimedSubmittedAtNanoseconds: UInt64?,
+        drawablePresentedTime: CFTimeInterval,
+        onPresented: (@Sendable (PresentationReceipt) -> Void)?
+    ) {
+        let confirmedPresentedAt = Self.convertDrawablePresentedTimeToNanoseconds(drawablePresentedTime)
+        let slotMinGen = slot.minimumAcceptedSessionGeneration
+
+        let decision = stateLock.withLock { state -> (allowReceipt: Bool, didChangeOcclusion: Bool) in
+            if confirmedPresentedAt != nil {
+                state.inFlightPasses.removeAll { $0.sequence <= submissionSeq }
+                if submissionSeq >= state.latestConfirmedPresentedSeq {
+                    state.latestConfirmedPresentedSeq = submissionSeq
+                    state.latestObservedDrawableSeq = max(state.latestObservedDrawableSeq, submissionSeq)
+                    if let drawnSnapshot {
+                        state.underlyingPresentedContent = .frame(drawnSnapshot, sequence: submissionSeq)
+                    } else {
+                        state.underlyingPresentedContent = .clear(
+                            effectiveMinGeneration: effectiveMinGeneration,
+                            sequence: submissionSeq
+                        )
+                    }
+                }
+            } else {
+                state.inFlightPasses.removeAll { $0.sequence == submissionSeq }
+                if let drawnSnapshot, submissionSeq >= state.latestObservedDrawableSeq {
+                    state.latestObservedDrawableSeq = submissionSeq
+                    state.underlyingPresentedContent = .frame(drawnSnapshot, sequence: submissionSeq)
+                }
+            }
+
+            let activeMinGen = max(state.minimumSessionGeneration, slotMinGen)
+            let matchesCurrentBinding = (state.bindingKey == bindingKey)
+            let passedInvalidationFence = (submissionSeq > state.invalidationFenceSeq)
+            let generationRemainsValid: Bool = if let drawnSnapshot {
+                drawnSnapshot.session.generation >= activeMinGen
+            } else {
+                effectiveMinGeneration >= activeMinGen
+            }
+
+            var didChangeOcclusion = false
+            if confirmedPresentedAt != nil,
+               matchesCurrentBinding,
+               passedInvalidationFence,
+               generationRemainsValid,
+               state.isDisplayOccluded {
+                state.isDisplayOccluded = false
+                state.occlusionRevision &+= 1
+                didChangeOcclusion = true
+            }
+
+            let allowReceipt = matchesCurrentBinding && passedInvalidationFence && generationRemainsValid
+            return (allowReceipt, didChangeOcclusion)
+        }
+
+        if decision.didChangeOcclusion {
+            syncDisplayIsolationOnMainThread()
+        }
+
+        guard let drawnSnapshot,
+              let bindingKey,
+              let submittedAt = claimedSubmittedAtNanoseconds,
+              decision.allowReceipt else {
+            return
+        }
+
+        let callbackObservedAt = clock.nowNanoseconds()
+        let receipt = Self.makePresentationReceipt(
+            binding: bindingKey,
+            snapshot: drawnSnapshot,
+            submittedAtNanoseconds: submittedAt,
+            drawablePresentedTime: drawablePresentedTime,
+            callbackObservedAtNanoseconds: callbackObservedAt
+        )
+        if receipt.presentedAtNanoseconds == nil {
+            releaseUnpresentedSubmissionClaim(snapshot: drawnSnapshot, bindingKey: bindingKey)
+        }
+        slot.recordPresented(receipt)
+        onPresented?(receipt)
+    }
+
+    private func encodeRenderPass(
+        descriptor: MTLRenderPassDescriptor,
+        viewportSize: CGSize,
+        commandBuffer: MTLCommandBuffer,
+        current: (
+            slot: LatestFrameSlot,
+            bindingKey: SurfaceBindingKey?,
+            zoomScale: Double,
+            panOffset: CGPoint,
+            minimumGeneration: UInt64
+        )
+    ) -> (drawnSnapshot: FrameSnapshot?, retainedObjects: [AnyObject])? {
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return nil
+        }
+
+        var retainedObjects: [AnyObject] = []
+        var drawnSnapshot: FrameSnapshot? = nil
+        let effectiveMinGen = max(current.minimumGeneration, current.slot.minimumAcceptedSessionGeneration)
+
+        if !current.slot.isRenderingPaused, let presented = current.slot.readLatest(),
+           presented.snapshot.session.deviceID == current.slot.deviceID,
+           presented.snapshot.session.generation >= effectiveMinGen,
+           (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) {
+            let viewport = SurfaceViewport(
+                boundsSize: viewportSize,
+                zoomScale: current.zoomScale,
+                panOffset: current.panOffset,
+                isTopLeftOrigin: true
+            )
+
+            if let resources = encodeFrameDraw(encoder: encoder, viewport: viewport, presented: presented) {
+                retainedObjects = resources
+                drawnSnapshot = presented.snapshot
+                stateLock.withLock { $0.displayedSnapshot = presented.snapshot }
+            }
+        }
+
+        if drawnSnapshot == nil {
+            stateLock.withLock { state in
+                state.displayedSnapshot = nil
+            }
+        }
+
+        encoder.endEncoding()
+        return (drawnSnapshot, retainedObjects)
+    }
+
     /// 查询当前绑定槽位与绑定键下可由渲染器立即绘制的帧快照（若槽位为空、已暂停或设备不匹配则返回 nil）。
     public var currentRenderableSnapshot: FrameSnapshot? {
         let current = stateLock.withLock { state in
@@ -395,6 +990,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         }
         guard !current.slot.isRenderingPaused,
               let presented = current.slot.readLatest(),
+              presented.snapshot.session.generation >= stateLock.withLock({ $0.minimumSessionGeneration }),
               presented.snapshot.session.deviceID == current.slot.deviceID,
               (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) else {
             return nil
@@ -424,6 +1020,7 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
         var resolvedContentRect: CGRect? = nil
 
         if let presented = slot.readLatest(),
+           presented.snapshot.session.generation >= stateLock.withLock({ $0.minimumSessionGeneration }),
            presented.snapshot.session.deviceID == slot.deviceID,
            (bindingKey == nil || bindingKey?.deviceID == presented.snapshot.session.deviceID) {
             let viewport = SurfaceViewport(
@@ -445,242 +1042,170 @@ public final class MetalVideoRenderer: NSObject, MTKViewDelegate, @unchecked Sen
 
     /// 使用与原生窗口完全相同的生产 Metal 着色器与坐标管线，在纯内存共享纹理上执行一次渲染（不创建任何 NSWindow）。
     public func renderOffscreen(viewportSize: CGSize) -> OffscreenRenderedFrame? {
-        let current = stateLock.withLock { state in
-            (
-                slot: state.frameSlot,
-                bindingKey: state.bindingKey,
-                zoomScale: state.zoomScale,
-                panOffset: state.panOffset
-            )
-        }
-        guard !current.slot.isRenderingPaused else { return nil }
-        let texW = max(1, Int(viewportSize.width.rounded(.toNearestOrAwayFromZero)))
-        let texH = max(1, Int(viewportSize.height.rounded(.toNearestOrAwayFromZero)))
-        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: texW,
-            height: texH,
-            mipmapped: false
-        )
-        texDesc.storageMode = .shared
-        texDesc.usage = [.renderTarget, .shaderRead]
-        guard let targetTexture = device.makeTexture(descriptor: texDesc),
-              let commandBuffer = commandQueue.makeCommandBuffer() else {
-            return nil
-        }
-
-        let passDesc = MTLRenderPassDescriptor()
-        passDesc.colorAttachments[0].texture = targetTexture
-        guard let encoded = encodeVideoPass(
-            renderPassDescriptor: passDesc,
-            commandBuffer: commandBuffer,
-            viewportSize: viewportSize,
-            slot: current.slot,
-            bindingKey: current.bindingKey,
-            zoomScale: current.zoomScale,
-            panOffset: current.panOffset
-        ) else {
-            return nil
-        }
-
-        let holdUntilComplete = RetainedGPUResources(encoded.retainedObjects)
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        withExtendedLifetime(holdUntilComplete) {}
-
-        return OffscreenRenderedFrame(
-            texture: targetTexture,
-            viewportSize: viewportSize,
-            boundDeviceID: current.bindingKey?.deviceID ?? current.slot.deviceID,
-            drawnSnapshot: encoded.drawnSnapshot,
-            contentRect: encoded.contentRect
-        )
-    }
-
-    public func draw(in view: MTKView) {
-        let current = stateLock.withLock { state in
-            (
-                slot: state.frameSlot,
-                bindingKey: state.bindingKey,
-                onPresented: state.onPresented,
-                zoomScale: state.zoomScale,
-                panOffset: state.panOffset
-            )
-        }
-        guard !current.slot.isRenderingPaused else { return }
-        guard let drawable = view.currentDrawable,
-              let renderPassDescriptor = view.currentRenderPassDescriptor,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoded = encodeVideoPass(
-                  renderPassDescriptor: renderPassDescriptor,
-                  commandBuffer: commandBuffer,
-                  viewportSize: view.bounds.size,
-                  slot: current.slot,
-                  bindingKey: current.bindingKey,
-                  zoomScale: current.zoomScale,
-                  panOffset: current.panOffset
-              ) else {
-            return
-        }
-
-        let drawnSnapshot = encoded.drawnSnapshot
-        let retainedObjects = encoded.retainedObjects
-
-        // 仅在非冻结态且为唯一新帧 `(session.generation, binding, frameID)` 时提交并监听真实上屏回调：
-        // - `submittedAt` 在 `commandBuffer.present(drawable)` 前写入；
-        // - `presentedAt` 严格取自 `presentedDrawable.presentedTime`（不可用时保持 `nil`，绝不用回调到达时间冒充）；
-        // - 30fps 重绘同一 15fps 帧不重复上报回执，模拟掉线冻结期不上报旧代次回执。
-        if let drawnSnapshot,
-           let bindingKey = current.bindingKey,
-           claimUniqueSubmissionIfNeeded(
-               snapshot: drawnSnapshot,
-               bindingKey: bindingKey,
-               isFrozenForDisconnect: current.slot.isFrozenForDisconnect
-           ) {
-            let slot = current.slot
-            let clock = self.clock
-            let callback = current.onPresented
-            let submittedAt = max(clock.nowNanoseconds(), drawnSnapshot.producedAtNanoseconds)
-            slot.recordSubmitted(
-                frameID: drawnSnapshot.frameID,
-                producedAtNanoseconds: drawnSnapshot.producedAtNanoseconds,
-                submittedAtNanoseconds: submittedAt
-            )
-            drawable.addPresentedHandler { [weak self] presentedDrawable in
-                let callbackObservedAt = clock.nowNanoseconds()
-                let receipt = Self.makePresentationReceipt(
-                    binding: bindingKey,
-                    snapshot: drawnSnapshot,
-                    submittedAtNanoseconds: submittedAt,
-                    drawablePresentedTime: presentedDrawable.presentedTime,
-                    callbackObservedAtNanoseconds: callbackObservedAt
+        renderCommitLock.withLockUnchecked {
+            let current = stateLock.withLock { state in
+                (
+                    slot: state.frameSlot,
+                    bindingKey: state.bindingKey,
+                    zoomScale: state.zoomScale,
+                    panOffset: state.panOffset
                 )
-                if receipt.presentedAtNanoseconds == nil {
-                    self?.releaseUnpresentedSubmissionClaim(snapshot: drawnSnapshot, bindingKey: bindingKey)
-                }
-                slot.recordPresented(receipt)
-                callback?(receipt)
             }
-        }
+            guard !current.slot.isRenderingPaused else { return nil }
+            let texW = max(1, Int(viewportSize.width.rounded(.toNearestOrAwayFromZero)))
+            let texH = max(1, Int(viewportSize.height.rounded(.toNearestOrAwayFromZero)))
+            let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: texW,
+                height: texH,
+                mipmapped: false
+            )
+            texDesc.storageMode = .shared
+            texDesc.usage = [.renderTarget, .shaderRead]
+            guard let targetTexture = device.makeTexture(descriptor: texDesc),
+                  let commandBuffer = commandQueue.makeCommandBuffer() else {
+                return nil
+            }
 
-        commandBuffer.present(drawable)
+            let passDesc = MTLRenderPassDescriptor()
+            passDesc.colorAttachments[0].texture = targetTexture
+            guard let encoded = encodeVideoPass(
+                renderPassDescriptor: passDesc,
+                commandBuffer: commandBuffer,
+                viewportSize: viewportSize,
+                slot: current.slot,
+                bindingKey: current.bindingKey,
+                zoomScale: current.zoomScale,
+                panOffset: current.panOffset
+            ) else {
+                return nil
+            }
 
-        // 保留纹理与像素缓冲引用直至 GPU 渲染完成。
-        let holdUntilComplete = RetainedGPUResources(retainedObjects)
-        commandBuffer.addCompletedHandler { _ in
+            let holdUntilComplete = RetainedGPUResources(encoded.retainedObjects)
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
             withExtendedLifetime(holdUntilComplete) {}
+
+            return OffscreenRenderedFrame(
+                texture: targetTexture,
+                viewportSize: viewportSize,
+                boundDeviceID: current.bindingKey?.deviceID ?? current.slot.deviceID,
+                drawnSnapshot: encoded.drawnSnapshot,
+                contentRect: encoded.contentRect
+            )
         }
-        commandBuffer.commit()
     }
 
-    /// 离屏执行与 `draw(in:)` 完全一致的 Metal 着色器渲染管线并同步读回像素缓冲（不打开任何桌面窗口）。
     public func renderOffscreen(
         viewport: SurfaceViewport,
         scaleFactor: CGFloat = 1.0
     ) throws -> OffscreenPixelFrame {
-        guard viewport.boundsSize.width > 0,
-              viewport.boundsSize.height > 0,
-              scaleFactor.isFinite,
-              scaleFactor > 0 else {
-            throw MetalRendererError.invalidOffscreenDimensions(viewport.boundsSize)
-        }
-
-        let pixelWidth = max(1, Int((viewport.boundsSize.width * scaleFactor).rounded()))
-        let pixelHeight = max(1, Int((viewport.boundsSize.height * scaleFactor).rounded()))
-        let useSharedStorage = device.hasUnifiedMemory
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: pixelWidth,
-            height: pixelHeight,
-            mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = useSharedStorage ? .shared : .managed
-
-        guard let targetTexture = device.makeTexture(descriptor: descriptor) else {
-            throw MetalRendererError.offscreenTextureCreationFailed
-        }
-
-        let passDescriptor = MTLRenderPassDescriptor()
-        passDescriptor.colorAttachments[0].texture = targetTexture
-        passDescriptor.colorAttachments[0].loadAction = .clear
-        passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
-        passDescriptor.colorAttachments[0].storeAction = .store
-
-        guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
-            throw MetalRendererError.commandBufferExecutionFailed
-        }
-
-        let current = stateLock.withLock { state in
-            (slot: state.frameSlot, bindingKey: state.bindingKey)
-        }
-
-        var retainedObjects: [AnyObject] = []
-        var drawnSnapshot: FrameSnapshot? = nil
-        var contentRectPoints: CGRect? = nil
-
-        if let presented = current.slot.readLatest(),
-           presented.snapshot.session.deviceID == current.slot.deviceID,
-           (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) {
-            if let encoded = encodeFrameDraw(encoder: encoder, viewport: viewport, presented: presented) {
-                retainedObjects.append(contentsOf: encoded)
-                drawnSnapshot = presented.snapshot
-                contentRectPoints = CoordinateMapper.transformedContentRect(in: viewport, frame: presented.snapshot)
+        try renderCommitLock.withLockUnchecked {
+            guard viewport.boundsSize.width > 0,
+                  viewport.boundsSize.height > 0,
+                  scaleFactor.isFinite,
+                  scaleFactor > 0 else {
+                throw MetalRendererError.invalidOffscreenDimensions(viewport.boundsSize)
             }
-        }
 
-        encoder.endEncoding()
+            let pixelWidth = max(1, Int((viewport.boundsSize.width * scaleFactor).rounded()))
+            let pixelHeight = max(1, Int((viewport.boundsSize.height * scaleFactor).rounded()))
+            let useSharedStorage = device.hasUnifiedMemory
 
-        if !useSharedStorage, let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.synchronize(resource: targetTexture)
-            blit.endEncoding()
-        }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: pixelWidth,
+                height: pixelHeight,
+                mipmapped: false
+            )
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = useSharedStorage ? .shared : .managed
 
-        let holdUntilComplete = RetainedGPUResources(retainedObjects)
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        withExtendedLifetime(holdUntilComplete) {}
+            guard let targetTexture = device.makeTexture(descriptor: descriptor) else {
+                throw MetalRendererError.offscreenTextureCreationFailed
+            }
 
-        guard commandBuffer.status == .completed else {
-            throw MetalRendererError.commandBufferExecutionFailed
-        }
+            let passDescriptor = MTLRenderPassDescriptor()
+            passDescriptor.colorAttachments[0].texture = targetTexture
+            passDescriptor.colorAttachments[0].loadAction = .clear
+            passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 1.0)
+            passDescriptor.colorAttachments[0].storeAction = .store
 
-        let bytesPerRow = pixelWidth * 4
-        var bgraBytes = [UInt8](repeating: 0, count: bytesPerRow * pixelHeight)
-        bgraBytes.withUnsafeMutableBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return }
-            targetTexture.getBytes(
-                baseAddress,
+            guard let commandBuffer = commandQueue.makeCommandBuffer(),
+                  let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
+                throw MetalRendererError.commandBufferExecutionFailed
+            }
+
+            let current = stateLock.withLock { state in
+                (slot: state.frameSlot, bindingKey: state.bindingKey)
+            }
+
+            var retainedObjects: [AnyObject] = []
+            var drawnSnapshot: FrameSnapshot? = nil
+            var contentRectPoints: CGRect? = nil
+
+            if !current.slot.isRenderingPaused, let presented = current.slot.readLatest(),
+               presented.snapshot.session.generation >= stateLock.withLock({ $0.minimumSessionGeneration }),
+               presented.snapshot.session.deviceID == current.slot.deviceID,
+               (current.bindingKey == nil || current.bindingKey?.deviceID == presented.snapshot.session.deviceID) {
+                if let encoded = encodeFrameDraw(encoder: encoder, viewport: viewport, presented: presented) {
+                    retainedObjects.append(contentsOf: encoded)
+                    drawnSnapshot = presented.snapshot
+                    contentRectPoints = CoordinateMapper.transformedContentRect(in: viewport, frame: presented.snapshot)
+                }
+            }
+
+            encoder.endEncoding()
+
+            if !useSharedStorage, let blit = commandBuffer.makeBlitCommandEncoder() {
+                blit.synchronize(resource: targetTexture)
+                blit.endEncoding()
+            }
+
+            let holdUntilComplete = RetainedGPUResources(retainedObjects)
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            withExtendedLifetime(holdUntilComplete) {}
+
+            guard commandBuffer.status == .completed else {
+                throw MetalRendererError.commandBufferExecutionFailed
+            }
+
+            let bytesPerRow = pixelWidth * 4
+            var bgraBytes = [UInt8](repeating: 0, count: bytesPerRow * pixelHeight)
+            bgraBytes.withUnsafeMutableBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress else { return }
+                targetTexture.getBytes(
+                    baseAddress,
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, pixelWidth, pixelHeight),
+                    mipmapLevel: 0
+                )
+            }
+
+            let contentRectPixels: CGRect? = contentRectPoints.map { rect in
+                let scaleX = CGFloat(pixelWidth) / viewport.boundsSize.width
+                let scaleY = CGFloat(pixelHeight) / viewport.boundsSize.height
+                return CGRect(
+                    x: rect.minX * scaleX,
+                    y: rect.minY * scaleY,
+                    width: rect.width * scaleX,
+                    height: rect.height * scaleY
+                )
+            }
+
+            return OffscreenPixelFrame(
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
                 bytesPerRow: bytesPerRow,
-                from: MTLRegionMake2D(0, 0, pixelWidth, pixelHeight),
-                mipmapLevel: 0
+                bgraBytes: bgraBytes,
+                viewportSize: viewport.boundsSize,
+                scaleFactor: scaleFactor,
+                contentRectInPoints: contentRectPoints,
+                contentRectInPixels: contentRectPixels,
+                snapshot: drawnSnapshot
             )
         }
-
-        let contentRectPixels: CGRect? = contentRectPoints.map { rect in
-            let scaleX = CGFloat(pixelWidth) / viewport.boundsSize.width
-            let scaleY = CGFloat(pixelHeight) / viewport.boundsSize.height
-            return CGRect(
-                x: rect.minX * scaleX,
-                y: rect.minY * scaleY,
-                width: rect.width * scaleX,
-                height: rect.height * scaleY
-            )
-        }
-
-        return OffscreenPixelFrame(
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-            bytesPerRow: bytesPerRow,
-            bgraBytes: bgraBytes,
-            viewportSize: viewport.boundsSize,
-            scaleFactor: scaleFactor,
-            contentRectInPoints: contentRectPoints,
-            contentRectInPixels: contentRectPixels,
-            snapshot: drawnSnapshot
-        )
     }
 
     private func encodeFrameDraw(

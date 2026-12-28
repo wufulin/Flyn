@@ -606,9 +606,20 @@ public enum VideoState: Sendable, Equatable {
     case waiting
     case ready
     case interrupted(reason: String, lastFrameAtNanoseconds: UInt64?)
+    case stopped(reason: String)
 
     public var isReady: Bool {
         if case .ready = self { return true }
+        return false
+    }
+
+    public var isInterrupted: Bool {
+        if case .interrupted = self { return true }
+        return false
+    }
+
+    public var isStopped: Bool {
+        if case .stopped = self { return true }
         return false
     }
 }
@@ -1012,6 +1023,11 @@ public struct SessionSnapshot: Sendable, Equatable {
             receipt.session == session &&
             receipt.geometryID == frame.geometryID &&
             frame.geometryID != 0
+    }
+
+    /// 是否处于有效仅投屏（只读）状态：包括显式仅投屏、控制通道未就绪，或要求同机绑定但尚未核实有效证明。
+    public var isEffectiveViewOnly: Bool {
+        isViewOnly || !controlState.isReady || (bindingRequired && bindingProof == nil)
     }
 
     public var canAcceptTouchControl: Bool {

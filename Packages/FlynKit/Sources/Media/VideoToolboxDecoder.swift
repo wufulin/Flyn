@@ -32,9 +32,20 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
     public let deviceID: UUID
     public let frameSlot: LatestFrameSlot
 
+    public typealias FrameCommitInterceptor = @Sendable (PresentedFrame, @escaping @Sendable () -> Bool) -> Void
+
+    private struct EventHandlerBox: Sendable {
+        var handler: (@Sendable (VideoDecoderEvent) -> Void)?
+    }
+
+    private struct CommitInterceptorBox: Sendable {
+        var handler: FrameCommitInterceptor?
+    }
+
     private let decodeQueue: DispatchQueue
     private let clock: any MonotonicClock
-    private let onEventLock: OSAllocatedUnfairLock<(@Sendable (VideoDecoderEvent) -> Void)?>
+    private let onEventLock: OSAllocatedUnfairLock<EventHandlerBox>
+    private let commitInterceptorLock: OSAllocatedUnfairLock<CommitInterceptorBox>
     private let metricsLock: OSAllocatedUnfairLock<VideoDecoderMetrics>
 
     // 以下状态仅在 decodeQueue 上读写。
@@ -67,7 +78,8 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
             label: "com.flyn.media.decoder.\(deviceID.uuidString)",
             qos: .userInteractive
         )
-        self.onEventLock = OSAllocatedUnfairLock(initialState: nil)
+        self.onEventLock = OSAllocatedUnfairLock(initialState: EventHandlerBox())
+        self.commitInterceptorLock = OSAllocatedUnfairLock(initialState: CommitInterceptorBox())
         self.metricsLock = OSAllocatedUnfairLock(initialState: VideoDecoderMetrics())
     }
 
@@ -78,7 +90,22 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
     }
 
     public func setOnEvent(_ handler: (@Sendable (VideoDecoderEvent) -> Void)?) {
-        onEventLock.withLock { $0 = handler }
+        let previous = onEventLock.withLock { box -> (@Sendable (VideoDecoderEvent) -> Void)? in
+            let old = box.handler
+            box.handler = handler
+            return old
+        }
+        _ = previous
+    }
+
+    /// 设置解码完成后的提交拦截器（仅用于离线确定性测试暂扣已通过接收检查的在途帧并逐帧释放；生产环境保持 nil）。
+    public func setFrameCommitInterceptor(_ interceptor: FrameCommitInterceptor?) {
+        let previous = commitInterceptorLock.withLock { box -> FrameCommitInterceptor? in
+            let old = box.handler
+            box.handler = interceptor
+            return old
+        }
+        _ = previous
     }
 
     public var metrics: VideoDecoderMetrics {
@@ -88,6 +115,7 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
     /// 切换会话代次（重连、换源）：使旧解码会话立即失效，并要求下一帧从关键帧恢复。
     public func reset(for newSession: SessionKey, clearDisplayedFrame: Bool = false) {
         decodeQueue.sync {
+            isInvalidated = false
             sessionKey = newSession
             formatGeneration &+= 1
             geometryID &+= 1
@@ -144,36 +172,105 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
         }
     }
 
-    /// 提交编码单元到专用解码队列。
-    public func enqueue(_ unit: EncodedVideoUnit, for expectedSession: SessionKey) {
+    /// 提交编码单元到专用解码队列（支持随帧绑定方向与有效裁剪区域，按序在同一队列应用）。
+    public func enqueue(
+        _ unit: EncodedVideoUnit,
+        for expectedSession: SessionKey,
+        orientation frameOrientation: VideoOrientation? = nil,
+        visualOrientation frameVisualOrientation: VideoOrientation? = nil,
+        activeCrop frameActiveCrop: NormalizedRect? = nil
+    ) {
         decodeQueue.async { [weak self] in
-            self?.decodeOnQueue(unit, expectedSession: expectedSession)
+            self?.decodeOnQueue(
+                unit,
+                expectedSession: expectedSession,
+                frameOrientation: frameOrientation,
+                frameVisualOrientation: frameVisualOrientation,
+                frameActiveCrop: frameActiveCrop
+            )
         }
     }
 
     /// 同步解码并等待 VideoToolbox 异步帧输出完成（主要用于确定性离线单测）。
-    public func decodeSynchronously(_ unit: EncodedVideoUnit, for expectedSession: SessionKey) {
+    public func decodeSynchronously(
+        _ unit: EncodedVideoUnit,
+        for expectedSession: SessionKey,
+        orientation frameOrientation: VideoOrientation? = nil,
+        visualOrientation frameVisualOrientation: VideoOrientation? = nil,
+        activeCrop frameActiveCrop: NormalizedRect? = nil
+    ) {
         decodeQueue.sync {
-            decodeOnQueue(unit, expectedSession: expectedSession)
+            decodeOnQueue(
+                unit,
+                expectedSession: expectedSession,
+                frameOrientation: frameOrientation,
+                frameVisualOrientation: frameVisualOrientation,
+                frameActiveCrop: frameActiveCrop
+            )
             if let session = decompressionSession {
                 VTDecompressionSessionWaitForAsynchronousFrames(session)
             }
         }
     }
 
-    public func invalidate() {
+    /// 按代次作用域使指定会话（及更早代次）失效并可选清空该代次画面：
+    /// 先推进 `frameSlot` 最低有效代次水位线，再拆除归属旧代次的解码上下文；若解码器已切入更新代次则绝不误伤新会话。
+    public func invalidateSession(
+        throughGeneration invalidatedGeneration: UInt64,
+        clearDisplayedFrame: Bool = true
+    ) {
+        if clearDisplayedFrame {
+            frameSlot.invalidateSession(throughGeneration: invalidatedGeneration)
+        }
         decodeQueue.sync {
+            if clearDisplayedFrame {
+                frameSlot.invalidateSession(throughGeneration: invalidatedGeneration)
+            }
+            guard sessionKey.generation <= invalidatedGeneration else {
+                return
+            }
+            sessionKey = SessionKey(deviceID: deviceID, generation: invalidatedGeneration &+ 1)
+            formatGeneration &+= 1
+            geometryID &+= 1
+            awaitingKeyframe = true
+            parameterSets = ExtractedParameterSets()
+            currentCodec = nil
+            teardownSessionLocked()
+            metricsLock.withLock { $0.currentFormatGeneration = formatGeneration }
+        }
+    }
+
+    public func invalidate(clearDisplayedFrame: Bool = false) {
+        decodeQueue.sync {
+            if clearDisplayedFrame {
+                frameSlot.invalidateSession(throughGeneration: sessionKey.generation)
+            }
             isInvalidated = true
             formatGeneration &+= 1
             teardownSessionLocked()
         }
     }
 
-    private func decodeOnQueue(_ unit: EncodedVideoUnit, expectedSession: SessionKey) {
+    private func decodeOnQueue(
+        _ unit: EncodedVideoUnit,
+        expectedSession: SessionKey,
+        frameOrientation: VideoOrientation? = nil,
+        frameVisualOrientation: VideoOrientation? = nil,
+        frameActiveCrop: NormalizedRect? = nil
+    ) {
         guard !isInvalidated else { return }
         guard expectedSession == sessionKey else {
             metricsLock.withLock { $0.droppedStaleCallbacks &+= 1 }
             return
+        }
+
+        let targetOrientation = (frameOrientation?.isKnown == true) ? frameOrientation! : orientation
+        let resolvedVisualOrientation = (frameVisualOrientation?.isKnown == true) ? frameVisualOrientation! : targetOrientation
+        let targetCrop = frameActiveCrop ?? activeCrop
+        if orientation != targetOrientation || activeCrop != targetCrop {
+            orientation = targetOrientation
+            activeCrop = targetCrop
+            geometryID &+= 1
         }
 
         metricsLock.withLock { $0.receivedUnits &+= 1 }
@@ -304,6 +401,7 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
         let capturedSession = sessionKey
         let capturedFormatGen = formatGeneration
         let capturedOrientation = orientation
+        let capturedVisualOrientation = resolvedVisualOrientation
         let capturedCrop = activeCrop
         let capturedGeometryID = geometryID
         let capturedFrameID = nextFrameID
@@ -340,17 +438,28 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
             let frame = PresentedFrame(
                 pixelBuffer: pixelBuffer,
                 snapshot: snapshot,
-                formatGeneration: capturedFormatGen
+                formatGeneration: capturedFormatGen,
+                visualOrientation: capturedVisualOrientation
             )
 
-            let published = self.frameSlot.publish(frame)
-            if published {
-                self.metricsLock.withLock { $0.decodedFrames &+= 1 }
-                if wasRecovering {
-                    self.emitEvent(.recoveredWithKeyframe(frameID: capturedFrameID))
+            let commitDecodedFrame: @Sendable () -> Bool = { [weak self] in
+                guard let self else { return false }
+                let published = self.frameSlot.publish(frame)
+                if published {
+                    self.metricsLock.withLock { $0.decodedFrames &+= 1 }
+                    if wasRecovering {
+                        self.emitEvent(.recoveredWithKeyframe(frameID: capturedFrameID))
+                    }
+                } else {
+                    self.metricsLock.withLock { $0.droppedStaleCallbacks &+= 1 }
                 }
+                return published
+            }
+
+            if let interceptor = self.commitInterceptorLock.withLock({ $0.handler }) {
+                interceptor(frame, commitDecodedFrame)
             } else {
-                self.metricsLock.withLock { $0.droppedStaleCallbacks &+= 1 }
+                _ = commitDecodedFrame()
             }
         }
 
@@ -437,7 +546,7 @@ public final class VideoToolboxDecoder: @unchecked Sendable {
     }
 
     private func emitEvent(_ event: VideoDecoderEvent) {
-        if let handler = onEventLock.withLock({ $0 }) {
+        if let handler = onEventLock.withLock({ $0.handler }) {
             handler(event)
         }
     }

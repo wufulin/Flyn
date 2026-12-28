@@ -816,6 +816,20 @@ struct FLY004NativeWindowOfflineRegressionTests {
         )
         #expect(gen8FirstFrame.session.generation == 8)
         #expect(gen8FirstFrame.frameID == 1)
+
+        // 关窗的同代帧号门槛不能拦住下一代从 1 开始的首帧，迟到的旧代清屏也不能清掉它。
+        let slot = LatestFrameSlot(deviceID: devA.id)
+        let pixels = try Self.makeTaggedBGRAPixelBuffer(size: devA.nativeSize, marker: Self.markerPostReopenNew)
+        let old = PresentedFrame(pixelBuffer: pixels, snapshot: gen7OldFrame, formatGeneration: 2)
+        #expect(slot.publish(old))
+        slot.clearForWindowCloseOrReopen()
+        #expect(!slot.publish(old))
+        slot.invalidateSession(throughGeneration: 7)
+        slot.clearForWindowCloseOrReopen()
+        #expect(slot.publish(PresentedFrame(pixelBuffer: pixels, snapshot: gen8FirstFrame, formatGeneration: 1)))
+        slot.invalidateSession(throughGeneration: 7)
+        #expect(!slot.publish(old))
+        #expect(slot.readLatest()?.snapshot == gen8FirstFrame)
         #expect(controller.isFrameEligibleForCurrentWindowSession(gen8FirstFrame, deviceID: devA.id) == true)
         clock.advance(nanoseconds: 5_000_000)
         #expect(

@@ -560,7 +560,15 @@ struct FloatingConsoleContentView: View {
                         .padding(.vertical, 2)
                         .background(Color.black.opacity(0.07), in: Capsule())
                         .fixedSize(horizontal: true, vertical: false)
-                } else if entry.isPermanentlyViewOnly {
+                } else if entry.isMirroringSessionStopped {
+                    Text("已停止")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(inkSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.07), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if entry.isMirroringEffectiveViewOnly {
                     HStack(spacing: 3) {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 8.5, weight: .bold))
@@ -758,10 +766,11 @@ struct BorderlessDeviceWindowContentView: View {
                             frameSlot: entry.frameSlot,
                             rebindEpoch: entry.surfaceRebindEpoch,
                             zoomScale: winState.zoomScale,
-                            onBindSurface: { binding, onRendererRebind in
+                            onBindSurface: { binding, renderer, onRendererRebind in
                                 vm.handleSurfaceBind(
                                     binding,
                                     windowID: windowID,
+                                    renderer: renderer,
                                     onRendererRebind: onRendererRebind
                                 )
                             },
@@ -809,6 +818,13 @@ struct BorderlessDeviceWindowContentView: View {
                                 )
                             }
                         )
+                        // 换代移除旧 CAMetalLayer，已提交的旧 drawable 不得在恢复后重新显现。
+                        .id(entry.mirroringController == nil ? nil : entry.snapshot.session)
+                        .overlay {
+                            if entry.mirroringController != nil && entry.snapshot.latestFrame == nil {
+                                Color(red: 0.06, green: 0.09, blue: 0.14)
+                            }
+                        }
                         .frame(width: videoWidth, height: videoHeight)
                         .overlay {
                             if let presentation,
@@ -927,7 +943,12 @@ struct BorderlessDeviceWindowContentView: View {
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
 
-                if let badgeText = presentation?.statusBadgeText {
+                if entry.isMirroringSessionStopped {
+                    Text("已停止")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.76))
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if let badgeText = presentation?.statusBadgeText {
                     let badgeColor: Color = (presentation?.connectionState == .disconnected)
                         ? Color(red: 1.0, green: 0.72, blue: 0.72)
                         : Color(red: 1.0, green: 0.86, blue: 0.48)

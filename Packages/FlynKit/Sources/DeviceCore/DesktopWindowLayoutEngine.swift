@@ -513,18 +513,20 @@ public enum DesktopWindowLayoutEngine {
         maxBounds: CGSize
     ) -> CGSize {
         let aspect = CGFloat(max(0.25, min(4.0, videoAspectRatio)))
-        let maxVideoW = max(minimumVideoWidth, maxBounds.width)
-        let maxVideoH = max(minimumVideoHeight, maxBounds.height - bottomDragStripHeight)
+        let minVideoW = aspect >= 1.0 ? minimumVideoHeight : minimumVideoWidth
+        let minVideoH = aspect >= 1.0 ? minimumVideoWidth : minimumVideoHeight
+        let maxVideoW = max(minVideoW, maxBounds.width)
+        let maxVideoH = max(minVideoH, maxBounds.height - bottomDragStripHeight)
 
-        let proposedVideoW = max(minimumVideoWidth, min(maxVideoW, proposedSize.width))
+        let proposedVideoW = max(minVideoW, min(maxVideoW, proposedSize.width))
         var videoH = proposedVideoW / aspect
         var videoW = proposedVideoW
         if videoH > maxVideoH {
             videoH = maxVideoH
             videoW = videoH * aspect
         }
-        if videoH < minimumVideoHeight {
-            videoH = minimumVideoHeight
+        if videoH < minVideoH {
+            videoH = minVideoH
             videoW = videoH * aspect
             if videoW > maxVideoW {
                 videoW = maxVideoW

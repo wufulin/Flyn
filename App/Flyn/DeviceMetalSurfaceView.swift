@@ -6,7 +6,7 @@ import SwiftUI
 
 /// AppKit 交互承载视图：托管 MetalKit 渲染面，严格保证“先同步失效旧凭据并注册新绑定，再重绑渲染器与启用 MTKView”（P0-3）。
 final class InteractiveMetalHostView: NSView {
-    typealias SurfaceBindCallback = (SurfaceBindingKey, @escaping (SurfaceBindingKey) -> Void) -> Void
+    typealias SurfaceBindCallback = (SurfaceBindingKey, MetalVideoRenderer?, @escaping (SurfaceBindingKey) -> Void) -> Void
 
     let surfaceID: UUID = UUID()
     let mtkView: MTKView
@@ -84,6 +84,7 @@ final class InteractiveMetalHostView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         addSubview(mtkView)
+        renderer?.attachDisplayView(mtkView)
         NSLayoutConstraint.activate([
             mtkView.leadingAnchor.constraint(equalTo: leadingAnchor),
             mtkView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -103,7 +104,7 @@ final class InteractiveMetalHostView: NSView {
         }
 
         if let onBindSurface {
-            onBindSurface(initialKey, activateRenderer)
+            onBindSurface(initialKey, renderer, activateRenderer)
         } else {
             activateRenderer(initialKey)
         }
@@ -178,7 +179,7 @@ final class InteractiveMetalHostView: NSView {
         }
 
         if let onBindSurface {
-            onBindSurface(newKey, applyRendererRebind)
+            onBindSurface(newKey, renderer, applyRendererRebind)
         } else {
             applyRendererRebind(newKey)
         }
@@ -190,6 +191,7 @@ final class InteractiveMetalHostView: NSView {
         if window == nil {
             teardownSurface()
         } else if mtkView.delegate == nil, let renderer {
+            renderer.attachDisplayView(mtkView)
             mtkView.delegate = renderer
             mtkView.isPaused = false
         }
@@ -199,6 +201,7 @@ final class InteractiveMetalHostView: NSView {
         isPointerDown = false
         mtkView.isPaused = true
         mtkView.delegate = nil
+        renderer?.detachDisplayView(mtkView)
     }
 
     override var isFlipped: Bool { true }

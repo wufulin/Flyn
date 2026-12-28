@@ -1991,8 +1991,12 @@ public final class OfflineWorkspaceController {
             focusedDeviceID: focusedDeviceID,
             isConsoleCollapsed: isConsoleCollapsed,
             openDeviceIDs: openDevices.map(\.id),
-            orientations: openDevices.map { $0.orientation.rawValue },
-            displaySizes: openDevices.map { $0.session.currentSnapshot.latestFrame?.displayContentPixelSize ?? $0.nativeSize },
+            orientations: openDevices.map {
+                ($0.session.currentSnapshot.latestFrame?.orientation ?? $0.orientation).rawValue
+            },
+            displaySizes: openDevices.map {
+                $0.session.currentSnapshot.latestFrame?.displayContentPixelSize ?? $0.nativeSize
+            },
             screenRect: screenRect.integral,
             explicitLayoutActionRevision: explicitLayoutActionRevision
         )
@@ -2019,6 +2023,11 @@ public final class OfflineWorkspaceController {
     /// 清除所有设备窗手动位置/尺寸覆盖（仅在用户显式切布局模式、聚焦/还原或重排时调用）。
     public func clearManualDeviceFrames() {
         manualDeviceFrames.removeAll()
+    }
+
+    /// 清除单台设备窗的手动位置/尺寸覆盖（例如设备方向或源画面宽高比切换时释放旧比例外框，不影响其余设备窗）。
+    public func clearManualDeviceFrame(for deviceID: UUID) {
+        manualDeviceFrames.removeValue(forKey: deviceID)
     }
 
     /// 拖窗或等比缩放独立设备窗口时的同步保护（① 窗口几何与内容缩放彻底分离 + ③ 持久化手动位置与尺寸）：

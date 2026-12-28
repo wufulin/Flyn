@@ -206,7 +206,7 @@ public final class InputRouter: @unchecked Sendable {
         }
         let snapshot = session.currentSnapshot
         guard let frame = snapshot.latestFrame else {
-            return .rejected(.videoNotReady)
+            return session.inputExecutor.rejectUnmappedPointer()
         }
 
         switch CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
@@ -248,7 +248,7 @@ public final class InputRouter: @unchecked Sendable {
         }
         let snapshot = session.currentSnapshot
         guard let frame = snapshot.latestFrame else {
-            return (nil, .rejected(.videoNotReady))
+            return (nil, session.inputExecutor.rejectUnmappedPointer())
         }
 
         let effectiveSession = pinnedSession ?? snapshot.session
@@ -383,12 +383,9 @@ public final class InputRouter: @unchecked Sendable {
             return .rejected(.transportDisconnected)
         }
         let snapshot = session.currentSnapshot
-        guard let frame = snapshot.latestFrame else {
-            return .rejected(.videoNotReady)
-        }
         let intent = InputIntent(
             session: snapshot.session,
-            geometryID: frame.geometryID,
+            geometryID: snapshot.latestFrame?.geometryID ?? 0,
             owner: owner,
             gestureID: nil,
             sequence: allocateSequence(),

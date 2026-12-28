@@ -74,6 +74,23 @@ public final class AtomicInputPermitBox: Sendable {
     }
 }
 
+/// 输入执行器分发审计计数（用于在离线回归中严格区分“未到达分发层”与“已到达分发层并被拒绝”）。
+public struct InputExecutorMetrics: Sendable, Equatable {
+    public var dispatchedCount: UInt64 = 0
+    public var rejectedCount: UInt64 = 0
+    public var lastRejectionReason: InputRejectionReason? = nil
+
+    public init(
+        dispatchedCount: UInt64 = 0,
+        rejectedCount: UInt64 = 0,
+        lastRejectionReason: InputRejectionReason? = nil
+    ) {
+        self.dispatchedCount = dispatchedCount
+        self.rejectedCount = rejectedCount
+        self.lastRejectionReason = lastRejectionReason
+    }
+}
+
 /// 每台设备独立的串行输入执行器（ADR 0006 / FLYN-005）。
 ///
 /// 关键不变量：
@@ -111,6 +128,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     private let clock: any MonotonicClock
     private let queue: DispatchQueue
     private let stateLock: OSAllocatedUnfairLock<QueueState>
+    private let metricsLock: OSAllocatedUnfairLock<InputExecutorMetrics>
 
     /// 供测试在“预检通过后、进入临界区锁前”插入同步屏障的钩子（调用时不持有任何锁，生产代码保持 nil）。
     private let criticalSectionHookLock: OSAllocatedUnfairLock<(@Sendable (InputIntent) -> Void)?>
@@ -131,6 +149,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
             qos: .userInteractive
         )
         self.stateLock = OSAllocatedUnfairLock(initialState: QueueState(transport: transport))
+        self.metricsLock = OSAllocatedUnfairLock(initialState: InputExecutorMetrics())
         self.criticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
         self.afterCriticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
     }
@@ -157,6 +176,21 @@ public final class DeviceInputExecutor: @unchecked Sendable {
 
     public var pendingCount: Int {
         stateLock.withLock { $0.pending.count }
+    }
+
+    public var metrics: InputExecutorMetrics {
+        metricsLock.withLock { $0 }
+    }
+
+    /// 无画面时没有可映射的坐标。只记录拒绝，不生成可能在首帧到达后获准的输入。
+    func rejectUnmappedPointer() -> InputDispatchResult {
+        let reason: InputRejectionReason = permitBox.read().isViewOnly
+            ? .viewOnlyBlocked(reason: "仅投屏模式已阻断输入") : .videoNotReady
+        metricsLock.withLock {
+            $0.rejectedCount &+= 1
+            $0.lastRejectionReason = reason
+        }
+        return .rejected(reason)
     }
 
     /// 异步入队发送输入，同一拖动尚未发送的中间 touchMove 会被合并。
@@ -310,6 +344,10 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         let prePermit = permitBox.read()
         let preNow = clock.nowNanoseconds()
         if case .failure(let preFailure) = validatePermitAndCoordinates(intent: intent, permit: prePermit, now: preNow) {
+            metricsLock.withLock {
+                $0.rejectedCount &+= 1
+                $0.lastRejectionReason = preFailure
+            }
             if let hook = afterCriticalSectionHookLock.withLock({ $0 }) {
                 hook(intent, .rejected(preFailure))
             }
@@ -400,6 +438,18 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                     return .rejected(.transportDisconnected)
                 }
             }
+        }
+
+        switch result {
+        case .dispatched:
+            metricsLock.withLock { $0.dispatchedCount &+= 1 }
+        case .rejected(let reason):
+            metricsLock.withLock {
+                $0.rejectedCount &+= 1
+                $0.lastRejectionReason = reason
+            }
+        case .coalesced:
+            break
         }
 
         if let hook = afterCriticalSectionHookLock.withLock({ $0 }) {
