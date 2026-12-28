@@ -443,14 +443,15 @@ public actor CoreDeviceDriver {
         let server = try PrivateUnixVideoServer(
             deviceID: deviceID,
             onPacket: { packet in
-                let activeSession = sessionRef.currentSnapshot.session
-                guard packet.sessionGeneration == activeSession.generation else {
+                let packetSession = SessionKey(deviceID: driverDeviceID, generation: packet.sessionGeneration)
+                guard packetSession == sessionRef.currentSnapshot.session else {
                     return
                 }
-                if packet.orientation.isKnown {
-                    decoderRef.updateDisplayGeometry(orientation: packet.orientation)
-                }
-                decoderRef.enqueue(packet.unit, for: activeSession)
+                decoderRef.enqueue(
+                    packet.unit,
+                    for: packetSession,
+                    orientation: packet.orientation.isKnown ? packet.orientation : nil
+                )
             },
             onError: { message in
                 timelineRef.record(

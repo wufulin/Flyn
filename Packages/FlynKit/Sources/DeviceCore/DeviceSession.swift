@@ -796,12 +796,15 @@ public actor DeviceSession {
             record.transport = newTransport
         }
 
+        let previousLastFrameTime = latestFrame?.receivedAtNanoseconds
         if keepVideoFrozen {
-            videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: latestFrame?.receivedAtNanoseconds)
+            videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: previousLastFrameTime)
         } else {
-            videoState = .waiting
+            videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: previousLastFrameTime)
             latestFrame = nil
             geometryID = 0
+            capabilities.video = .unavailable(reason: reason)
+            capabilities.capture = .unavailable(reason: "会话已中断，画面已清空")
         }
 
         if !isViewOnly {
@@ -861,6 +864,86 @@ public actor DeviceSession {
             }
         }
         syncPermitAndPublish()
+    }
+
+    /// 中断后建立新恢复代次并从空画面等待首帧：
+    /// - 确保会话代次单调推进至新代次（不复用已中断的旧代次），清空旧画面与旧呈现凭据；
+    /// - 画面与控制独立判断：未提供有效同机证明或控制未核实时保持禁控/待绑定，绝不在恢复连接时误启用控制。
+    @discardableResult
+    public func beginRecoveredSessionAwaitingFirstFrame(
+        minimumGeneration: UInt64? = nil,
+        verifiedIdentity: DeviceIdentityToken? = nil,
+        bindingProof newBindingProof: BindingProof? = nil,
+        controlReady: Bool = false,
+        capabilities updatedCapabilities: Capabilities? = nil
+    ) -> SessionKey {
+        reconcileAuthFromPermitBox()
+        if let minimumGeneration, session.generation < minimumGeneration {
+            session = SessionKey(deviceID: deviceID, generation: minimumGeneration)
+        } else if videoState.isReady || videoState.isStopped || latestFrame != nil {
+            session = session.nextGeneration()
+        }
+        if let verifiedIdentity {
+            record.verifiedIdentity = verifiedIdentity
+        }
+
+        consecutiveFailureCount = 0
+        reconnectStatus = .idle
+        isOnline = true
+        latestFrame = nil
+        geometryID = 0
+        activePresentation = nil
+        videoState = .waiting
+        requiresFreshFrameForControl = true
+        bindingProof = newBindingProof
+        authorizationSequence &+= 1
+        if requiresExplicitAuthorization {
+            isInputAuthorized = false
+        }
+
+        var nextCaps = isViewOnly
+            ? Capabilities.viewOnly()
+            : (updatedCapabilities ?? capabilities)
+        nextCaps.video = .unavailable(reason: "等待新会话首帧")
+        nextCaps.capture = .unavailable(reason: "尚未收到新会话首帧")
+        capabilities = nextCaps
+
+        if isViewOnly {
+            controlState = .disabled(reason: "仅投屏模式已关闭控制")
+        } else if bindingRequired && newBindingProof == nil {
+            controlState = .awaitingBinding(reason: "已恢复投屏会话，控制通道尚未核实")
+        } else if controlReady && newBindingProof != nil {
+            controlState = .awaitingBinding(reason: "已恢复连接，等待核对新画面")
+        } else {
+            controlState = .awaitingBinding(reason: "已恢复投屏会话，等待核对新画面与控制通道")
+        }
+
+        syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
+        return session
+    }
+
+    /// 主动停止投屏会话：先使当前代次失效、撤销输入许可并清空排队输入，再清除已显示画面并进入明确 `.stopped` 状态（区别于 `.interrupted`）。
+    public func stopMirroring(reason: String = "已停止投屏") {
+        reconcileAuthFromPermitBox()
+        session = session.nextGeneration()
+        isOnline = false
+        bindingProof = nil
+        activePresentation = nil
+        latestFrame = nil
+        geometryID = 0
+        requiresFreshFrameForControl = true
+        authorizationSequence &+= 1
+        if requiresExplicitAuthorization {
+            isInputAuthorized = false
+        }
+        reconnectStatus = .idle
+        videoState = .stopped(reason: reason)
+        capabilities.video = .unavailable(reason: reason)
+        capabilities.capture = .unavailable(reason: "投屏已停止")
+        if !isViewOnly {
+            controlState = .disabled(reason: reason)
+        }
+        syncPermitAndDrain(endActiveGestureIfTrusted: false, forceAuthOverride: true)
     }
 
     /// 手动断开设备。

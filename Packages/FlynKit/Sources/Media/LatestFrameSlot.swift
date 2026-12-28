@@ -10,15 +10,18 @@ public final class PresentedFrame: @unchecked Sendable {
     public let pixelBuffer: CVPixelBuffer
     public let snapshot: FrameSnapshot
     public let formatGeneration: UInt64
+    public let visualOrientation: VideoOrientation
 
     public init(
         pixelBuffer: CVPixelBuffer,
         snapshot: FrameSnapshot,
-        formatGeneration: UInt64
+        formatGeneration: UInt64,
+        visualOrientation: VideoOrientation? = nil
     ) {
         self.pixelBuffer = pixelBuffer
         self.snapshot = snapshot
         self.formatGeneration = formatGeneration
+        self.visualOrientation = visualOrientation ?? snapshot.orientation
     }
 }
 
@@ -71,6 +74,7 @@ public final class LatestFrameSlot: @unchecked Sendable {
     }
 
     /// 切换会话或重建解码器时推进代次水位线，旧回调将无法再覆盖槽位。
+    /// 清屏操作按代次作用域限定：绝不允许旧代次的延迟清屏误清已进入槽位的新代次帧。
     public func advanceWatermark(
         sessionGeneration: UInt64,
         formatGeneration: UInt64,
@@ -85,7 +89,9 @@ public final class LatestFrameSlot: @unchecked Sendable {
             } else if sessionGeneration == state.activeSessionGeneration && formatGeneration > state.activeFormatGeneration {
                 state.activeFormatGeneration = formatGeneration
             }
-            if clearExistingFrame {
+            if clearExistingFrame,
+               let existing = state.latest,
+               existing.snapshot.session.generation <= sessionGeneration {
                 state.latest = nil
             }
         }
@@ -103,6 +109,34 @@ public final class LatestFrameSlot: @unchecked Sendable {
             state.lastPresentedReceipt = nil
             state.lastAcceptedPresentationKey = nil
         }
+    }
+
+    /// 使指定会话代次（及更早代次）原子失效并清除其已呈现/待显示画面：
+    /// 1. 先将最低有效代次水位线推进至 `invalidatedGeneration + 1`，阻断一切已通过上游接收检查但尚未提交显示的旧帧回调；
+    /// 2. 仅当槽位当前帧代次 `<= invalidatedGeneration` 时清空画面，确保旧会话延迟清屏绝不误清已恢复的新会话画面。
+    public func invalidateSession(throughGeneration invalidatedGeneration: UInt64) {
+        lock.withLock { state in
+            let nextMinGeneration = invalidatedGeneration &+ 1
+            if nextMinGeneration > state.activeSessionGeneration {
+                state.activeSessionGeneration = nextMinGeneration
+                state.activeFormatGeneration = 0
+                state.lastSeenFrameIDInActiveGeneration = 0
+                state.minimumFrameIDInActiveGeneration = 0
+                state.lastPresentedReceipt = nil
+                state.lastAcceptedPresentationKey = nil
+                state.isFrozenForDisconnect = false
+            }
+            if let existing = state.latest,
+               existing.snapshot.session.generation <= invalidatedGeneration {
+                state.latest = nil
+                state.isFrozenForDisconnect = false
+            }
+        }
+    }
+
+    /// 当前槽位允许接收与显示的最低有效会话代次水位线。
+    public var minimumAcceptedSessionGeneration: UInt64 {
+        lock.withLock { $0.activeSessionGeneration }
     }
 
     /// 尝试发布一帧。若帧所属会话代次、格式代次或窗口重开帧号门槛落后于当前水位线，直接丢弃并返回 false。
@@ -198,7 +232,8 @@ public final class LatestFrameSlot: @unchecked Sendable {
                         submittedAtNanoseconds: submittedAtNanoseconds,
                         presentedAtNanoseconds: existing.snapshot.presentedAtNanoseconds
                     ),
-                    formatGeneration: existing.formatGeneration
+                    formatGeneration: existing.formatGeneration,
+                    visualOrientation: existing.visualOrientation
                 )
             }
         }

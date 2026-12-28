@@ -18,7 +18,20 @@ final class FlynAppDelegate: NSObject, NSApplicationDelegate {
     private var keyDownMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let manager = DesktopWindowManager(viewModel: viewModel)
+        let manager = DesktopWindowManager(
+            viewModel: viewModel,
+            contentBuilders: DesktopWindowContentBuilders(
+                makeConsoleViewController: { vm in
+                    NSHostingController(rootView: FloatingConsoleContentView(viewModel: vm))
+                },
+                makeDeviceViewController: { vm, deviceID in
+                    NSHostingController(rootView: BorderlessDeviceWindowContentView(viewModel: vm, deviceID: deviceID))
+                },
+                makePrecisionHUDViewController: { vm in
+                    NSHostingController(rootView: PrecisionHUDContentView(viewModel: vm))
+                }
+            )
+        )
         self.windowManager = manager
         manager.launchWorkspace()
 
