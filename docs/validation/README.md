@@ -81,7 +81,7 @@
 
 | 技术能力 | 状态 | 风险 | 证据与下一步 |
 | --- | --- | --- | --- |
-| 原生工程与回放 | 部分 | 中 | [原生工程与离线演示已建立](../native-offline-demo.md)，无签名构建与 `Packages/FlynKit` 离线单测通过（含[原生窗口显示/缩放、切机、断线与关闭重开离线回归](2026-12-28-native-window-offline-regression.md)）；组件级原生 `NSWindow` + `MTKView` + `MetalVideoRenderer` 实窗上屏时序已实测（[15/15 NV12 真实 `MTLDrawable.presentedTime` 与熄屏 `0` 时间戳拒绝恢复](2026-12-15-android-usb-desktop-metal-acceptance.md)）。待测：`Flyn.app` [四项桌面实窗观察用例](2026-12-28-native-window-offline-regression.md#3-必须在桌面观察的实窗验收用例ac-06--全部待执行)、完整四窗目视验收、5 分钟连续稳定性与 VoiceOver |
+| 原生工程与回放 | 部分 | 中 | [原生工程与离线演示已建立](../native-offline-demo.md)，无签名构建与 `Packages/FlynKit` 离线单测通过（含[原生窗口显示/缩放、切机、断线与关闭重开离线回归](2026-12-28-native-window-offline-regression.md)）；组件级原生 `NSWindow` + `MTKView` + `MetalVideoRenderer` 实窗上屏时序已实测（[15/15 NV12 真实 `MTLDrawable.presentedTime` 与熄屏 `0` 时间戳拒绝恢复](2026-12-15-android-usb-desktop-metal-acceptance.md)，属历史基线 `189bd6b`）。[FLY-006 桌面实窗证据核验](2026-12-28-macos-real-window-evidence-audit.md)（基线 `49c2d5b`）已完成盘点：窗口打开、调整大小、切换设备、断线、关闭重开 5 类实窗用例均为**待验**（`0` 通过、`0` 失败、`5` 待验），整体判定**未通过（待验）**。待测：`Flyn.app` 五类实窗观察取证、完整四窗目视验收、5 分钟连续稳定性与 VoiceOver |
 | 首帧与回显到窗口 | 部分 | 高 | [Android USB 路径 20/20 建连到桌面实窗首帧](2026-12-15-android-usb-desktop-metal-acceptance.md) P95 `604.1 ms`（≤ 5 秒），流头至实窗 P95 `126.4 ms`。待测：Android USB 100 次有控回显、`Flyn.app` 完整多窗接入及 iPhone AirPlay / 路线 B 到窗口首帧与回显 |
 | 单击、双击与多显示器 | 待测 | 中 | [至少 3 人对照交互](../decisions/0009-tap-and-double-click.md#验证与重新评审条件)。记录误触和等待，检查跨缩放比例迁移、拔屏、翻页及焦点切换 |
 | 会话恢复与残留清理 | 待测 | 高 | [每平台至少 10 次恢复测试](../macos-development-plan.md#验收口径)，另测[崩溃、挂起与进程号复用](../decisions/0005-process-supervision.md#验证与重新评审条件)。本会话残留进程和转发为 0 |
