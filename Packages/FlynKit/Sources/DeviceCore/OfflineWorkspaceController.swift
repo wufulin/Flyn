@@ -1273,11 +1273,19 @@ public final class OfflineWorkspaceController {
 
     /// 校验候选帧是否满足该设备窗口当前会话代次与关闭重开后的新帧门槛。
     public func isFrameEligibleForCurrentWindowSession(_ frame: FrameSnapshot, deviceID: UUID) -> Bool {
-        guard frame.session.deviceID == deviceID else { return false }
-        if let threshold = windowReopenFrameThresholds[deviceID],
-           frame.session.generation == threshold.sessionGeneration,
-           frame.frameID < threshold.minimumFrameID {
+        guard let dev = device(withID: deviceID) else { return false }
+        let currentSession = dev.session.currentSnapshot.session
+        guard frame.session == currentSession else {
             return false
+        }
+        if let threshold = windowReopenFrameThresholds[deviceID] {
+            if frame.session.generation < threshold.sessionGeneration {
+                return false
+            }
+            if frame.session.generation == threshold.sessionGeneration,
+               frame.frameID < threshold.minimumFrameID {
+                return false
+            }
         }
         return true
     }
@@ -1479,10 +1487,14 @@ public final class OfflineWorkspaceController {
             return false
         }
         let dev = devices[idx]
-        if let threshold = windowReopenFrameThresholds[dev.id],
-           receipt.session.generation == threshold.sessionGeneration,
-           receipt.frameID < threshold.minimumFrameID {
-            return false
+        if let threshold = windowReopenFrameThresholds[dev.id] {
+            if receipt.session.generation < threshold.sessionGeneration {
+                return false
+            }
+            if receipt.session.generation == threshold.sessionGeneration,
+               receipt.frameID < threshold.minimumFrameID {
+                return false
+            }
         }
         guard surfaceBindingsByDevice[dev.id] == receipt.binding else {
             _ = await dev.session.recordPresentation(receipt)
@@ -3282,7 +3294,12 @@ public final class OfflineWorkspaceController {
         guard let dev = device(withID: deviceID) else { return }
         let snap = dev.session.currentSnapshot
         let gen = snap.session.generation
-        let baseline = snap.latestFrame?.frameID ?? 0
+        let baseline: UInt64
+        if let latest = snap.latestFrame, latest.session == snap.session {
+            baseline = latest.frameID
+        } else {
+            baseline = 0
+        }
         let requiredMin = baseline &+ 1
         if let existing = windowReopenFrameThresholds[deviceID],
            existing.sessionGeneration == gen {

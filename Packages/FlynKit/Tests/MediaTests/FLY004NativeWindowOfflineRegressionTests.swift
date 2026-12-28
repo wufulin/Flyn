@@ -710,4 +710,136 @@ struct FLY004NativeWindowOfflineRegressionTests {
         let centerAfterFresh = try #require(passAfterFresh.readBGRA(x: 178, y: 385))
         #expect(Self.markerPostReopenNew.matches(centerAfterFresh), "新帧到达后窗口必须显示本次新标记画面")
     }
+
+    @Test("AC-05 跨会话代次重开守卫：关闭期间会话换代后，重开传入旧代显式快照被拒绝且保持等待态，新代首帧到达后正常显示")
+    func ac05_crossGenerationCloseAndReopenRejectsStaleGenerationExplicitSlotSnapshotThenDisplaysNewGenerationFirstFrame() async throws {
+        let clock = ManualClock(initialNanoseconds: 40_000_000_000)
+        let controller = OfflineWorkspaceController(clock: clock)
+        let coordinator = OfflineWorkspaceEventCoordinator(controller: controller)
+        await controller.bootstrapSessions(produceInitialMetadata: false)
+
+        let devA = controller.deviceA
+        let winA = WorkspaceWindowID.device(devA.id)
+        let surfaceID = UUID()
+
+        // 将设备 A 推进至第 7 代并显示关闭前帧（gen=7, frameID=10）
+        while devA.session.currentSnapshot.session.generation < 7 {
+            _ = await devA.session.invalidateSessionAndBeginReconnect(
+                reason: "预置推进会话代次",
+                recoverable: true,
+                keepVideoFrozen: false
+            )
+            await devA.session.markRecovered(controlReady: true, capabilities: .fullReplay)
+        }
+        #expect(devA.session.currentSnapshot.session.generation == 7)
+
+        let bindingGen7 = coordinator.bindSurfaceSynchronously(
+            windowID: winA,
+            surfaceID: surfaceID,
+            bindingGeneration: 1,
+            deviceID: devA.id
+        ) { _ in }
+        await coordinator.drainPendingEvents()
+
+        let gen7OldFrame = try #require(
+            await controller.ingestGeneratedFrame(
+                for: devA.id,
+                sourceSize: devA.nativeSize,
+                frameTag: "MARK-A-GEN7-OLD#10",
+                explicitFrameID: 10
+            )
+        )
+        #expect(gen7OldFrame.session.generation == 7)
+        clock.advance(nanoseconds: 5_000_000)
+        #expect(
+            await controller.receivePresentationReceipt(
+                PresentationReceipt(
+                    binding: bindingGen7,
+                    session: gen7OldFrame.session,
+                    frameID: gen7OldFrame.frameID,
+                    geometryID: gen7OldFrame.geometryID,
+                    producedAtNanoseconds: gen7OldFrame.producedAtNanoseconds,
+                    presentedAtNanoseconds: clock.nowNanoseconds()
+                )
+            ) == true
+        )
+        let stateGen7BeforeClose = try #require(
+            controller.windowPresentationState(for: devA.id, slotFrame: gen7OldFrame, hasExplicitSlotSnapshot: true)
+        )
+        #expect(stateGen7BeforeClose.displayedFrame?.frameTag == "MARK-A-GEN7-OLD#10")
+
+        // 1. 关闭窗口（记录第 7 代重开门槛），并在关闭期间模拟掉线与恢复使会话切换到第 8 代（扣住第 8 代首帧）
+        coordinator.dispatchCloseDeviceWindow(devA.id)
+        await coordinator.drainPendingEvents()
+        #expect(controller.isDeviceWindowOpen(devA.id) == false)
+
+        await controller.simulateDisconnect(deviceID: devA.id, reason: "关闭期间连接中断")
+        _ = await controller.simulateRecover(deviceID: devA.id, produceMetadataFrame: false)
+        #expect(devA.session.currentSnapshot.session.generation == 8)
+        // 此时会话 latestFrame 仍停留在第 7 代冻结帧
+        #expect(devA.session.currentSnapshot.latestFrame?.session.generation == 7)
+
+        // 2. 重开窗口（门槛切换到第 8 代），把关闭前保存的第 7 代帧作为显式槽快照传入
+        coordinator.dispatchReopenDeviceWindow(devA.id, isColdStart: false)
+        await coordinator.drainPendingEvents()
+        let bindingGen8 = coordinator.bindSurfaceSynchronously(
+            windowID: winA,
+            surfaceID: surfaceID,
+            bindingGeneration: 2,
+            deviceID: devA.id
+        ) { _ in }
+        await coordinator.drainPendingEvents()
+
+        #expect(controller.isFrameEligibleForCurrentWindowSession(gen7OldFrame, deviceID: devA.id) == false)
+        let stateWithStaleGen7ExplicitSlot = try #require(
+            controller.windowPresentationState(
+                for: devA.id,
+                slotFrame: gen7OldFrame,
+                hasExplicitSlotSnapshot: true
+            )
+        )
+        #expect(stateWithStaleGen7ExplicitSlot.displayedFrame == nil, "关闭前第 7 代旧帧绝不能绕过第 8 代重开门槛显示")
+        #expect(stateWithStaleGen7ExplicitSlot.isAwaitingFreshFrame == true)
+
+        let stateFromSessionBeforeGen8Frame = try #require(controller.windowPresentationState(for: devA.id))
+        #expect(stateFromSessionBeforeGen8Frame.displayedFrame == nil)
+        #expect(stateFromSessionBeforeGen8Frame.isAwaitingFreshFrame == true)
+
+        // 3. 随后收到第 8 代首帧（frameID = 1）并呈现，窗口立即通过校验并显示第 8 代新画面
+        let gen8FirstFrame = try #require(
+            await controller.ingestGeneratedFrame(
+                for: devA.id,
+                sourceSize: devA.nativeSize,
+                frameTag: "MARK-A-GEN8-NEW#1",
+                explicitFrameID: 1
+            )
+        )
+        #expect(gen8FirstFrame.session.generation == 8)
+        #expect(gen8FirstFrame.frameID == 1)
+        #expect(controller.isFrameEligibleForCurrentWindowSession(gen8FirstFrame, deviceID: devA.id) == true)
+        clock.advance(nanoseconds: 5_000_000)
+        #expect(
+            await controller.receivePresentationReceipt(
+                PresentationReceipt(
+                    binding: bindingGen8,
+                    session: gen8FirstFrame.session,
+                    frameID: gen8FirstFrame.frameID,
+                    geometryID: gen8FirstFrame.geometryID,
+                    producedAtNanoseconds: gen8FirstFrame.producedAtNanoseconds,
+                    presentedAtNanoseconds: clock.nowNanoseconds()
+                )
+            ) == true
+        )
+
+        let stateAfterGen8FirstFrame = try #require(
+            controller.windowPresentationState(
+                for: devA.id,
+                slotFrame: gen8FirstFrame,
+                hasExplicitSlotSnapshot: true
+            )
+        )
+        #expect(stateAfterGen8FirstFrame.displayedFrame?.session.generation == 8)
+        #expect(stateAfterGen8FirstFrame.displayedFrame?.frameTag == "MARK-A-GEN8-NEW#1")
+        #expect(stateAfterGen8FirstFrame.isAwaitingFreshFrame == false)
+    }
 }
