@@ -20,6 +20,7 @@
 | 正在推进的跨 PR 阶段任务、验收命令与中途记录 | [docs/exec-plans/active/](docs/exec-plans/README.md) | 阶段完成后移入 `completed/`；涉及架构或硬边界变化时回写架构说明或 ADR |
 | 各项真机能力的当前状态、风险与最新证据 | [docs/validation/README.md](docs/validation/README.md) | 脱敏实测放同目录，并在开发方案的「验证进度」追加一行 |
 | 易混概念与代码命名口径 | [docs/glossary.md](docs/glossary.md) | 无 |
+| 离线验证技能与功能地图（Agent 开工与交付前必读） | [.agents/skills/verify-flyn/SKILL.md](.agents/skills/verify-flyn/SKILL.md) | 新增功能或验证路径时同步更新 [.agents/skills/verify-flyn/features/README.md](.agents/skills/verify-flyn/features/README.md) |
 | 开发规矩与人工确认边界 | [AGENTS.md](AGENTS.md)（[CLAUDE.md](CLAUDE.md) 引用它） | 无 |
 
 ## 需要先问人

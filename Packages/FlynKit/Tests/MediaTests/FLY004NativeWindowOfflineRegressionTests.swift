@@ -856,4 +856,74 @@ struct FLY004NativeWindowOfflineRegressionTests {
         #expect(stateAfterGen8FirstFrame.displayedFrame?.frameTag == "MARK-A-GEN8-NEW#1")
         #expect(stateAfterGen8FirstFrame.isAwaitingFreshFrame == false)
     }
+
+    // MARK: - F-092：NativeVideoSurfaceView 卸载后重绑必须恢复 MTKView.delegate
+
+    @Test("F-092 回归：NativeVideoSurfaceView 经 teardownSurface 卸载后，bindToSession 必须恢复 MTKView.delegate 并可正常提交新代次画面")
+    func f092_nativeVideoSurfaceViewRestoresMTKViewDelegateAfterTeardownAndRebind() async throws {
+        let clock = ManualClock(initialNanoseconds: 20_000_000_000)
+        let deviceID = UUID()
+        let viewport = CGSize(width: 360, height: 780)
+        let surface = NativeVideoSurfaceView(
+            windowID: "win-rebind-test",
+            deviceID: deviceID,
+            viewportSize: viewport,
+            clock: clock
+        )
+        let renderer = try #require(surface.renderer)
+        #expect(surface.delegate === renderer)
+
+        // 1. 绑定第 1 代会话并提交首帧
+        let gen1 = SessionKey(deviceID: deviceID, generation: 1)
+        surface.bindToSession(gen1, windowID: "win-rebind-test", clearDisplayedFrame: true)
+        let size = PixelSize(width: 540, height: 1170)
+        let pb1 = try Self.makeTaggedBGRAPixelBuffer(size: size, marker: Self.markerPreCloseOld)
+        let snap1 = FrameSnapshot(
+            session: gen1,
+            frameID: 1,
+            geometryID: 1,
+            sourceSize: size,
+            orientation: .portrait0,
+            frameTag: "GEN1-BEFORE-TEARDOWN",
+            receivedAtNanoseconds: clock.nowNanoseconds()
+        )
+        #expect(surface.submitFrameOnMainThread(PresentedFrame(pixelBuffer: pb1, snapshot: snap1, formatGeneration: 1), frameTag: snap1.frameTag))
+        #expect(surface.committedFrameSnapshot?.frameTag == "GEN1-BEFORE-TEARDOWN")
+
+        // 2. 卸载视图：必须断开 MTKView.delegate 并拒绝后续帧
+        surface.teardownSurface(clearDisplayedFrame: true)
+        #expect(surface.isTornDown == true)
+        #expect(surface.delegate == nil)
+        #expect(surface.committedFrameSnapshot == nil)
+
+        // 3. 复用同一视图重绑第 2 代会话：必须恢复 MTKView.delegate === renderer，拦截第 1 代迟到帧并显示第 2 代新帧
+        let gen2 = SessionKey(deviceID: deviceID, generation: 2)
+        surface.bindToSession(gen2, windowID: "win-rebind-test", clearDisplayedFrame: true)
+        #expect(surface.isTornDown == false)
+        #expect(surface.delegate === renderer, "teardownSurface 清空 delegate 后，bindToSession 必须重新绑定 self.delegate = self.renderer")
+
+        let staleRejected = surface.submitFrameOnMainThread(
+            PresentedFrame(pixelBuffer: pb1, snapshot: snap1, formatGeneration: 1),
+            frameTag: "GEN1-STALE-AFTER-REBIND"
+        )
+        #expect(staleRejected == false)
+
+        let pb2 = try Self.makeTaggedBGRAPixelBuffer(size: size, marker: Self.markerPostReopenNew)
+        let snap2 = FrameSnapshot(
+            session: gen2,
+            frameID: 1,
+            geometryID: 2,
+            sourceSize: size,
+            orientation: .portrait0,
+            frameTag: "GEN2-AFTER-REBIND",
+            receivedAtNanoseconds: clock.nowNanoseconds()
+        )
+        #expect(surface.submitFrameOnMainThread(PresentedFrame(pixelBuffer: pb2, snapshot: snap2, formatGeneration: 2), frameTag: snap2.frameTag))
+        #expect(surface.committedFrameSnapshot?.frameTag == "GEN2-AFTER-REBIND")
+
+        let rendered = try surface.renderOffscreenSnapshot()
+        let rect = try #require(rendered.contentRectInPixels)
+        let center = try #require(rendered.colorAtPixel(x: Int(rect.midX), y: Int(rect.midY)))
+        #expect(Self.markerPostReopenNew.matches((b: center.b, g: center.g, r: center.r, a: center.a)))
+    }
 }
