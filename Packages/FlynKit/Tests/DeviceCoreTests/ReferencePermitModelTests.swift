@@ -75,7 +75,7 @@ struct ReferencePermitModelTests {
 
     // MARK: - 1. 评审核心反例与边界规格验证（覆盖全部 P0/P1/P2 红线）
 
-    @Test("核心反例 1–21：不可重绑连接、重复旧帧/跨代旧画面阻断、markRecovered 降级撤权、真实帧呈现与清除防重放、第 0 步零盲区及全部 P0/P1/P2 红线")
+    @Test("核心反例 1–25：换代清证明与画布、视频中断界限、deliveryUnknown 违规写入审计、中段快照初始化与全部 P0/P1/P2 红线")
     func coreCounterexamplesEnforcedByReferenceModel() throws {
         // (1) P0-1 + P1-5：E1 签发令牌后换到 E2，E1 令牌绝不能写入 E2，E1 关闭后不可重用；
         // 且 attachNewConnection(E2) 必须清空 controlReady、bindingProof、置 requiresFreshFrameForControl=true 并撤权！
@@ -685,6 +685,203 @@ struct ReferencePermitModelTests {
             #expect(fail?.stepIndex == 0)
             #expect(fail?.invariant == "INV-6-ExpectedGuardEnforced", "第 0 步违规必须零盲区捕获，实际：\(String(describing: fail))")
         }
+
+        // (22) R3 P1-1：全部 5 种会话换代路径（setViewOnly(true)、invalidateBinding、invalidateSessionAndBeginReconnect、stopMirroring、disconnect）
+        // 必须同时清空 bindingProof 与 expectedSurfaceBinding，绝不允许 G2 沿用 G1 同机证明或 G1 画布绑定。
+        do {
+            let genBumpActions: [(name: String, action: RefPermitAction, needsReattach: Bool, needsLeaveViewOnly: Bool)] = [
+                ("setViewOnly(true)", .setViewOnly(true), false, true),
+                ("invalidateBinding", .invalidateBinding, false, false),
+                ("invalidateSessionAndBeginReconnect", .invalidateSessionAndBeginReconnect(keepVideoFrozen: true), false, false),
+                ("stopMirroring", .stopMirroring, true, false),
+                ("disconnect", .disconnect, true, false)
+            ]
+
+            for entry in genBumpActions {
+                // 分支 A：给新证明但不重新绑定画布 -> G1 旧画布呈现回执必被拒，无法授权。
+                do {
+                    var (model, _) = makeReadyModel(policy: .explicitGrantRequired, bindingRequired: true, requiresPresentation: true)
+                    var tracker = StandaloneInvariantTracker(initialSnapshot: model.snapshot)
+                    let outBump = model.apply(entry.action)
+                    #expect(tracker.observeStep(subject: model, action: entry.action, outcome: outBump, stepIndex: 0) == nil)
+                    #expect(model.snapshot.sessionGeneration == 2, "\(entry.name) 应推进到 G2")
+                    #expect(model.snapshot.bindingProofID == nil, "\(entry.name) 换代必须清空旧同机证明")
+                    #expect(model.snapshot.expectedSurfaceBinding == nil, "\(entry.name) 换代必须移除旧画布绑定")
+
+                    if entry.needsLeaveViewOnly {
+                        _ = model.apply(.setViewOnly(false))
+                    }
+                    if entry.needsReattach {
+                        _ = model.apply(.attachNewConnection(connectionID: UUID()))
+                    }
+                    let connEpoch = model.snapshot.connectionEpoch
+                    #expect(model.apply(.acceptFrame(sessionGeneration: 2, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340))) == .boolResult(true))
+                    let freshProof = RefBindingProof(proofID: UUID(), verifiedAtNanoseconds: model.snapshot.nowNanoseconds, validForNanoseconds: nil)
+                    #expect(model.apply(.setBindingProof(freshProof, expectedSession: 2, expectedConnectionEpoch: connEpoch)) == .boolResult(true))
+                    // 未调用 bindSurface，直接提交 G1 旧画布回执必须被拒！
+                    let oldSurfaceReceipt = RefPresentationReceipt(
+                        binding: Self.surface1,
+                        sessionGeneration: 2,
+                        frameID: 1,
+                        geometryID: model.snapshot.geometryID,
+                        producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                        presentedAtNanoseconds: model.snapshot.nowNanoseconds + 5_000_000
+                    )
+                    #expect(model.apply(.recordPresentation(oldSurfaceReceipt)) == .boolResult(false), "\(entry.name) 换代后未重绑画布时旧画布回执必须被拒")
+                    _ = model.apply(.enableControl(capabilities: [.video, .capture, .tap], expectedSession: 2, expectedConnectionEpoch: connEpoch))
+                    #expect(model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 2, expectedConnectionEpoch: connEpoch, expectedAuthSequence: model.snapshot.authorizationState.sequence)) == .optionalUInt64Result(nil))
+                }
+
+                // 分支 B：重新绑定新画布但不给 G2 同机证明 -> 无法沿用 G1 证明授权。
+                do {
+                    var (model, _) = makeReadyModel(policy: .explicitGrantRequired, bindingRequired: true, requiresPresentation: true)
+                    _ = model.apply(entry.action)
+                    if entry.needsLeaveViewOnly {
+                        _ = model.apply(.setViewOnly(false))
+                    }
+                    if entry.needsReattach {
+                        _ = model.apply(.attachNewConnection(connectionID: UUID()))
+                    }
+                    let connEpoch = model.snapshot.connectionEpoch
+                    #expect(model.apply(.acceptFrame(sessionGeneration: 2, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340))) == .boolResult(true))
+                    #expect(model.apply(.bindSurface(Self.surface2, allowTrustedCancel: false)) == .boolResult(true))
+                    let newSurfaceReceipt = RefPresentationReceipt(
+                        binding: Self.surface2,
+                        sessionGeneration: 2,
+                        frameID: 1,
+                        geometryID: model.snapshot.geometryID,
+                        producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                        presentedAtNanoseconds: model.snapshot.nowNanoseconds + 6_000_000
+                    )
+                    #expect(model.apply(.recordPresentation(newSurfaceReceipt)) == .boolResult(true))
+                    _ = model.apply(.enableControl(capabilities: [.video, .capture, .tap], expectedSession: 2, expectedConnectionEpoch: connEpoch))
+                    #expect(model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 2, expectedConnectionEpoch: connEpoch, expectedAuthSequence: model.snapshot.authorizationState.sequence)) == .optionalUInt64Result(nil), "\(entry.name) 换代后未提供 G2 证明不得授权")
+                }
+            }
+        }
+
+        // (23) R3 P1-2：视频中断建立新的画面资格边界，中断后收到同分辨率同方向新帧 6 时，迟到的中断前帧 5 呈现回执必须被拒！
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .explicitGrantRequired, requiresPresentationEvidence: true, initialScreenLockState: .unlocked)
+            var model = ReferencePermitModel(config: cfg)
+            var tracker = StandaloneInvariantTracker(initialSnapshot: model.snapshot)
+            let conn1 = UUID()
+            let preSteps: [RefPermitAction] = [
+                .attachNewConnection(connectionID: conn1),
+                .bindSurface(Self.surface1, allowTrustedCancel: false),
+                .acceptFrame(sessionGeneration: 1, frameID: 5, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340))
+            ]
+            for (idx, act) in preSteps.enumerated() {
+                let out = model.apply(act)
+                #expect(tracker.observeStep(subject: model, action: act, outcome: out, stepIndex: idx) == nil)
+            }
+            let preInterruptionGeo = model.snapshot.geometryID
+            let preInterruptionReceipt = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 5,
+                geometryID: preInterruptionGeo,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 10
+            )
+            // t=20ns 发生视频中断
+            _ = model.apply(.advanceClock(nanoseconds: 20))
+            let outInt = model.apply(.videoInterrupted)
+            #expect(tracker.observeStep(subject: model, action: .videoInterrupted, outcome: outInt, stepIndex: 3) == nil)
+            #expect(model.snapshot.requiresFreshFrameForControl == true)
+            #expect(model.snapshot.controlReady == false)
+            #expect(model.snapshot.acceptedFrameIDsForCurrentGeometry.isEmpty)
+
+            // 经过 1 秒收到同尺寸同方向帧 6 -> geometryID 必须递增，仅帧 6 具备呈现资格
+            _ = model.apply(.advanceClock(nanoseconds: 1_000_000_000))
+            let frame6Act = RefPermitAction.acceptFrame(sessionGeneration: 1, frameID: 6, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340))
+            let outF6 = model.apply(frame6Act)
+            #expect(outF6 == .boolResult(true))
+            #expect(tracker.observeStep(subject: model, action: frame6Act, outcome: outF6, stepIndex: 4) == nil)
+            #expect(model.snapshot.geometryID > preInterruptionGeo)
+
+            // 迟到的中断前帧 5 回执（无论是旧 geometryID 还是伪造为新 geometryID）都必须被拒！
+            #expect(model.apply(.recordPresentation(preInterruptionReceipt)) == .boolResult(false))
+            let forgedGeoFrame5 = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 5,
+                geometryID: model.snapshot.geometryID,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 10
+            )
+            #expect(model.apply(.recordPresentation(forgedGeoFrame5)) == .boolResult(false))
+
+            // 只有中断后新接收的帧 6 呈现回执方可恢复呈现与授权。
+            let frame6Receipt = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 6,
+                geometryID: model.snapshot.geometryID,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 20
+            )
+            let outP6 = model.apply(.recordPresentation(frame6Receipt))
+            #expect(outP6 == .boolResult(true))
+            #expect(tracker.observeStep(subject: model, action: .recordPresentation(frame6Receipt), outcome: outP6, stepIndex: 5) == nil)
+        }
+
+        // (24) R3 P1-3：锁屏后 TOCTOU 违规写入即使返回 deliveryUnknown 或 notSent（committedRecords=0），独立追踪器也必须立即捕获 INV-2-ScreenLockBlocked！
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            for outcome in [RefWriteOutcome.deliveryUnknown(reason: "partial write"), RefWriteOutcome.notSent(reason: "broken pipe")] {
+                let steps: [SymbolicPermitStep] = [
+                    .attachNewConnection(connTag: 1),
+                    .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                    .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                    .issueToken(tokenSlot: 1, intentTag: 1, kind: .home, ctxOverride: SymbolicContextOverride()),
+                    .setNextWriteOutcome(outcome),
+                    .consumeTokenSlotWithPreemption(tokenSlot: 1, preemption: .lockScreen)
+                ]
+                #expect(SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: nil)
+                } == nil)
+                let fail = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: .releaseLockBeforeSendTOCTOU)
+                }
+                #expect(fail?.invariant == "INV-2-ScreenLockBlocked", "写入返回 \(outcome) 时独立追踪器必须捕获锁屏违规写入，实际：\(String(describing: fail))")
+            }
+        }
+
+        // (25) R3 P2-1：同一几何依次接收帧 5、6 后从中段快照初始化 StandaloneInvariantTracker，第 0 步交付合法历史帧 5 回执零误报，虚构帧 2 仍被拒。
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .explicitGrantRequired, requiresPresentationEvidence: true, initialScreenLockState: .unlocked)
+            var model = ReferencePermitModel(config: cfg)
+            _ = model.apply(.attachNewConnection(connectionID: UUID()))
+            _ = model.apply(.bindSurface(Self.surface1, allowTrustedCancel: false))
+            _ = model.apply(.acceptFrame(sessionGeneration: 1, frameID: 5, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
+            _ = model.apply(.acceptFrame(sessionGeneration: 1, frameID: 6, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
+
+            // 从中段快照初始化追踪器
+            var midstreamTracker = StandaloneInvariantTracker(initialSnapshot: model.snapshot)
+            let frame5Receipt = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 5,
+                geometryID: model.snapshot.geometryID,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 1_000
+            )
+            let out5 = model.apply(.recordPresentation(frame5Receipt))
+            #expect(out5 == .boolResult(true))
+            #expect(midstreamTracker.observeStep(subject: model, action: .recordPresentation(frame5Receipt), outcome: out5, stepIndex: 0) == nil, "中段快照初始化追踪器不得误报合法历史帧 5")
+
+            // 虚构帧 2 仍被参考模型拒绝
+            let fabricated2 = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 2,
+                geometryID: model.snapshot.geometryID,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 2_000
+            )
+            #expect(model.apply(.recordPresentation(fabricated2)) == .boolResult(false))
+        }
     }
 
     // MARK: - 2. 64 种子 + seed=1310 永久回归随机交错差分对账（无缺陷主体 0 误报）
@@ -998,7 +1195,7 @@ struct ReferencePermitModelTests {
             for worker in 0..<workerCount {
                 readyGroup.enter()
                 doneGroup.enter()
-                DispatchQueue.global(qos: .userInteractive).async {
+                DispatchQueue.global(qos: .default).async {
                     readyGroup.leave()
                     startSemaphore.wait()
                     let t0 = DispatchTime.now().uptimeNanoseconds
@@ -1079,7 +1276,7 @@ struct ReferencePermitModelTests {
             for (idx, act) in actions.enumerated() {
                 readyGroup.enter()
                 doneGroup.enter()
-                DispatchQueue.global(qos: .userInteractive).async {
+                DispatchQueue.global(qos: .default).async {
                     readyGroup.leave()
                     startSemaphore.wait()
                     let t0 = DispatchTime.now().uptimeNanoseconds

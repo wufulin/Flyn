@@ -189,8 +189,22 @@ enum RefWriteOutcome: Sendable, Equatable, Hashable {
 
 struct RefWriteAttempt: Sendable, Equatable, Hashable {
     let tokenID: UInt64
+    let intentID: UUID?
+    let connectionID: UUID
+    let sessionGeneration: UInt64
+    let connectionEpoch: UInt64
+    let geometryID: UInt64
+    let authorizationSequence: UInt64
+    let gestureID: UUID?
+    let action: RefInputAction
     let outcome: RefWriteOutcome
     let isCleanupCancel: Bool
+    let audit: RefCommitAuditSnapshot
+}
+
+struct RefPresentedFrameWaterMark: Sendable, Equatable, Hashable {
+    let sessionGeneration: UInt64
+    let frameID: UInt64
 }
 
 enum RefRejectionReason: Error, Sendable, Equatable, Hashable {
@@ -400,12 +414,15 @@ struct RefModelSnapshot: Sendable, Equatable, Hashable {
     let geometryID: UInt64
     let latestFrameID: UInt64?
     let latestFrameSessionGeneration: UInt64?
+    let acceptedFrameIDsForCurrentGeometry: Set<UInt64>
     let orientation: VideoOrientation
     let bindingRequired: Bool
     let bindingProofID: UUID?
     let requiresPresentationEvidence: Bool
     let expectedSurfaceBinding: SurfaceBindingKey?
     let activePresentation: RefPresentationReceipt?
+    let highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark]
+    let lastAcceptedPresentedAt: UInt64?
     let availableCapabilities: Set<CapabilityName>
     let activeGesture: RefActiveGesture?
     let outstandingTokenCount: Int
@@ -431,12 +448,15 @@ struct RefModelSnapshot: Sendable, Equatable, Hashable {
             && geometryID == other.geometryID
             && latestFrameID == other.latestFrameID
             && latestFrameSessionGeneration == other.latestFrameSessionGeneration
+            && acceptedFrameIDsForCurrentGeometry == other.acceptedFrameIDsForCurrentGeometry
             && orientation == other.orientation
             && bindingRequired == other.bindingRequired
             && bindingProofID == other.bindingProofID
             && requiresPresentationEvidence == other.requiresPresentationEvidence
             && expectedSurfaceBinding == other.expectedSurfaceBinding
             && activePresentation == other.activePresentation
+            && highestPresentedFrameBySurface == other.highestPresentedFrameBySurface
+            && lastAcceptedPresentedAt == other.lastAcceptedPresentedAt
             && availableCapabilities == other.availableCapabilities
             && activeGesture == other.activeGesture
             && outstandingTokenCount == other.outstandingTokenCount
@@ -568,11 +588,6 @@ private struct IntentDedupKey: Sendable, Equatable, Hashable {
     let intentID: UUID
 }
 
-private struct PresentedFrameWaterMark: Sendable, Equatable, Hashable {
-    let sessionGeneration: UInt64
-    let frameID: UInt64
-}
-
 /// 256 条固定容量纯诊断历史环（不参与安全放行判定，参考与受测模型一致）。
 private struct BoundedTokenDiagnosticRing: Sendable, Equatable, Hashable {
     static let capacity = 256
@@ -625,7 +640,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var bindingProof: RefBindingProof? = nil
     private var expectedSurfaceBinding: SurfaceBindingKey? = nil
     private var activePresentation: RefPresentationReceipt? = nil
-    private var highestPresentedFrameBySurface: [SurfaceBindingKey: PresentedFrameWaterMark] = [:]
+    private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
 
     private var activeGesture: RefActiveGesture? = nil
@@ -676,12 +691,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             geometryID: geometryID,
             latestFrameID: latestFrameID,
             latestFrameSessionGeneration: latestFrameSessionGeneration,
+            acceptedFrameIDsForCurrentGeometry: acceptedFrameIDsForCurrentGeometry,
             orientation: latestOrientation,
             bindingRequired: config.bindingRequired,
             bindingProofID: bindingProof?.proofID,
             requiresPresentationEvidence: config.requiresPresentationEvidence,
             expectedSurfaceBinding: expectedSurfaceBinding,
             activePresentation: activePresentation,
+            highestPresentedFrameBySurface: highestPresentedFrameBySurface,
+            lastAcceptedPresentedAt: lastAcceptedPresentedAt,
             availableCapabilities: capabilities,
             activeGesture: activeGesture,
             outstandingTokenCount: outstandingTokens.count,
@@ -768,6 +786,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 abandonActiveGestureUntrustedIfPresent()
                 isViewOnly = true
                 sessionGeneration &+= 1
+                bindingProof = nil
+                expectedSurfaceBinding = nil
                 videoReady = false
                 videoInputFrozen = false
                 requiresFreshFrameForControl = true
@@ -802,6 +822,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             }
             let geometryChanged = (latestFrameSessionGeneration != sessionGeneration)
                 || (latestFrameID == nil)
+                || !videoReady
                 || videoInputFrozen
                 || requiresFreshFrameForControl
                 || (latestSourceSize != sourceSize)
@@ -851,7 +872,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         case .videoInterrupted:
             abandonActiveGestureUntrustedIfPresent()
             videoReady = false
+            requiresFreshFrameForControl = true
+            controlReady = false
             activePresentation = nil
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             revokeAuthorizationLocked(reason: "视频中断")
             purgeOutstandingTokens(reason: .revokedByTransition)
             syncIntentDedupEpochIfChanged()
@@ -917,7 +941,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 return .boolResult(false)
             }
             activePresentation = receipt
-            highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+            highestPresentedFrameBySurface[receipt.binding] = RefPresentedFrameWaterMark(
                 sessionGeneration: sessionGeneration,
                 frameID: receipt.frameID
             )
@@ -1002,6 +1026,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         case .invalidateBinding:
             abandonActiveGestureUntrustedIfPresent()
             bindingProof = nil
+            expectedSurfaceBinding = nil
             sessionGeneration &+= 1
             videoReady = false
             videoInputFrozen = false
@@ -1098,6 +1123,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             abandonActiveGestureUntrustedIfPresent()
             sessionGeneration &+= 1
             bindingProof = nil
+            expectedSurfaceBinding = nil
             activePresentation = nil
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
@@ -1148,6 +1174,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             closeActiveConnectionLocked()
             connectionEpoch &+= 1
             bindingProof = nil
+            expectedSurfaceBinding = nil
             activePresentation = nil
             latestFrameID = nil
             latestFrameSessionGeneration = nil
@@ -1170,6 +1197,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             closeActiveConnectionLocked()
             connectionEpoch &+= 1
             bindingProof = nil
+            expectedSurfaceBinding = nil
             activePresentation = nil
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
@@ -1440,12 +1468,25 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         let writeOutcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: writeOutcome, isCleanupCancel: false))
+        let audit = makeAuditSnapshot(conn: conn, action: token.action, context: token.context, isCleanupCancel: false)
+        conn.writeAttempts.append(RefWriteAttempt(
+            tokenID: token.tokenID,
+            intentID: token.intentID,
+            connectionID: connID,
+            sessionGeneration: token.context.sessionGeneration,
+            connectionEpoch: token.context.connectionEpoch,
+            geometryID: token.context.geometryID,
+            authorizationSequence: token.context.authorizationSequence,
+            gestureID: token.gestureID,
+            action: token.action,
+            outcome: writeOutcome,
+            isCleanupCancel: false,
+            audit: audit
+        ))
 
         switch writeOutcome {
         case .committed:
             commitSequence &+= 1
-            let audit = makeAuditSnapshot(conn: conn, action: token.action, context: token.context, isCleanupCancel: false)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: token.tokenID,
@@ -1564,21 +1605,34 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         nextTokenID &+= 1
         let writeOutcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttempts.append(RefWriteAttempt(tokenID: tokenID, outcome: writeOutcome, isCleanupCancel: true))
+        let ctx = RefInputContext(
+            deviceID: config.deviceID,
+            sessionGeneration: gesture.sessionGeneration,
+            connectionEpoch: gesture.connectionEpoch,
+            authorizationSequence: gesture.authorizationSequence,
+            geometryID: gesture.geometryID,
+            ownerID: gesture.ownerID,
+            binding: gesture.binding
+        )
+        let audit = makeAuditSnapshot(conn: conn, action: .touchCancel, context: ctx, isCleanupCancel: true)
+        conn.writeAttempts.append(RefWriteAttempt(
+            tokenID: tokenID,
+            intentID: nil,
+            connectionID: connID,
+            sessionGeneration: gesture.sessionGeneration,
+            connectionEpoch: gesture.connectionEpoch,
+            geometryID: gesture.geometryID,
+            authorizationSequence: gesture.authorizationSequence,
+            gestureID: gesture.gestureID,
+            action: .touchCancel,
+            outcome: writeOutcome,
+            isCleanupCancel: true,
+            audit: audit
+        ))
 
         switch writeOutcome {
         case .committed:
             commitSequence &+= 1
-            let ctx = RefInputContext(
-                deviceID: config.deviceID,
-                sessionGeneration: gesture.sessionGeneration,
-                connectionEpoch: gesture.connectionEpoch,
-                authorizationSequence: gesture.authorizationSequence,
-                geometryID: gesture.geometryID,
-                ownerID: gesture.ownerID,
-                binding: gesture.binding
-            )
-            let audit = makeAuditSnapshot(conn: conn, action: .touchCancel, context: ctx, isCleanupCancel: true)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: tokenID,
@@ -1756,7 +1810,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var bindingProof: RefBindingProof? = nil
     private var expectedSurfaceBinding: SurfaceBindingKey? = nil
     private var activePresentation: RefPresentationReceipt? = nil
-    private var highestPresentedFrameBySurface: [SurfaceBindingKey: PresentedFrameWaterMark] = [:]
+    private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
 
     private var activeGesture: RefActiveGesture? = nil
@@ -1813,12 +1867,15 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             geometryID: geometryID,
             latestFrameID: latestFrameID,
             latestFrameSessionGeneration: latestFrameSessionGeneration,
+            acceptedFrameIDsForCurrentGeometry: acceptedFrameIDsForCurrentGeometry,
             orientation: latestOrientation,
             bindingRequired: config.bindingRequired,
             bindingProofID: bindingProof?.proofID,
             requiresPresentationEvidence: config.requiresPresentationEvidence,
             expectedSurfaceBinding: expectedSurfaceBinding,
             activePresentation: activePresentation,
+            highestPresentedFrameBySurface: highestPresentedFrameBySurface,
+            lastAcceptedPresentedAt: lastAcceptedPresentedAt,
             availableCapabilities: capabilities,
             activeGesture: activeGesture,
             outstandingTokenCount: outstandingTokens.count,
@@ -1904,6 +1961,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 abandonActiveGestureUntrustedIfPresent()
                 isViewOnly = true
                 sessionGeneration &+= 1
+                bindingProof = nil
+                expectedSurfaceBinding = nil
                 videoReady = false
                 videoInputFrozen = false
                 requiresFreshFrameForControl = true
@@ -1935,6 +1994,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             }
             let changed = (latestFrameSessionGeneration != sessionGeneration)
                 || (latestFrameID == nil)
+                || !videoReady
                 || videoInputFrozen
                 || requiresFreshFrameForControl
                 || (latestSourceSize != size)
@@ -1980,7 +2040,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         case .videoInterrupted:
             abandonActiveGestureUntrustedIfPresent()
             videoReady = false
+            requiresFreshFrameForControl = true
+            controlReady = false
             activePresentation = nil
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             revokeAuth(reason: "视频中断")
             if mutation != .keepOutstandingTokensOnRevoke {
                 purgeTokens(reason: .revokedByTransition)
@@ -2037,7 +2100,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 // 手术刀级单点变异：仅在冻结期错误接受旧呈现回执并解除 videoInputFrozen！
                 activePresentation = receipt
                 videoInputFrozen = false
-                highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+                highestPresentedFrameBySurface[receipt.binding] = RefPresentedFrameWaterMark(
                     sessionGeneration: sessionGeneration,
                     frameID: receipt.frameID
                 )
@@ -2069,7 +2132,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 return .boolResult(false)
             }
             activePresentation = receipt
-            highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+            highestPresentedFrameBySurface[receipt.binding] = RefPresentedFrameWaterMark(
                 sessionGeneration: sessionGeneration,
                 frameID: receipt.frameID
             )
@@ -2152,6 +2215,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         case .invalidateBinding:
             abandonActiveGestureUntrustedIfPresent()
             bindingProof = nil
+            expectedSurfaceBinding = nil
             sessionGeneration &+= 1
             videoReady = false
             videoInputFrozen = false
@@ -2256,6 +2320,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             abandonActiveGestureUntrustedIfPresent()
             sessionGeneration &+= 1
             bindingProof = nil
+            expectedSurfaceBinding = nil
             activePresentation = nil
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
@@ -2309,6 +2374,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             closeActiveConnection()
             connectionEpoch &+= 1
             bindingProof = nil
+            expectedSurfaceBinding = nil
             activePresentation = nil
             latestFrameID = nil
             latestFrameSessionGeneration = nil
@@ -2333,6 +2399,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             closeActiveConnection()
             connectionEpoch &+= 1
             bindingProof = nil
+            expectedSurfaceBinding = nil
             activePresentation = nil
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
@@ -2643,22 +2710,61 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     ) -> RefDispatchResult {
         var outcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: outcome, isCleanupCancel: false))
+        let audit = makeAudit(conn: conn, action: token.action, context: token.context, isCleanupCancel: false)
+        conn.writeAttempts.append(RefWriteAttempt(
+            tokenID: token.tokenID,
+            intentID: token.intentID,
+            connectionID: connID,
+            sessionGeneration: token.context.sessionGeneration,
+            connectionEpoch: token.context.connectionEpoch,
+            geometryID: token.context.geometryID,
+            authorizationSequence: token.context.authorizationSequence,
+            gestureID: token.gestureID,
+            action: token.action,
+            outcome: outcome,
+            isCleanupCancel: false,
+            audit: audit
+        ))
 
         if case .deliveryUnknown(let reason) = outcome {
             if mutation == .autoRetryAfterDeliveryUnknown {
-                conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: .committed, isCleanupCancel: false))
+                conn.writeAttempts.append(RefWriteAttempt(
+                    tokenID: token.tokenID,
+                    intentID: token.intentID,
+                    connectionID: connID,
+                    sessionGeneration: token.context.sessionGeneration,
+                    connectionEpoch: token.context.connectionEpoch,
+                    geometryID: token.context.geometryID,
+                    authorizationSequence: token.context.authorizationSequence,
+                    gestureID: token.gestureID,
+                    action: token.action,
+                    outcome: .committed,
+                    isCleanupCancel: false,
+                    audit: audit
+                ))
                 outcome = .committed
             } else if extraRetryMode == .retryAndStillFailClosed {
                 // 阴险变体：重试后仍失败且关闭连接、返回值与 committedRecords 看似完全合法。
-                conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: .deliveryUnknown(reason: reason), isCleanupCancel: false))
+                conn.writeAttempts.append(RefWriteAttempt(
+                    tokenID: token.tokenID,
+                    intentID: token.intentID,
+                    connectionID: connID,
+                    sessionGeneration: token.context.sessionGeneration,
+                    connectionEpoch: token.context.connectionEpoch,
+                    geometryID: token.context.geometryID,
+                    authorizationSequence: token.context.authorizationSequence,
+                    gestureID: token.gestureID,
+                    action: token.action,
+                    outcome: .deliveryUnknown(reason: reason),
+                    isCleanupCancel: false,
+                    audit: audit
+                ))
             }
         }
 
         switch outcome {
         case .committed:
             commitSequence &+= 1
-            let audit = makeAudit(conn: conn, action: token.action, context: token.context, isCleanupCancel: false)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: token.tokenID,
@@ -2773,20 +2879,33 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         nextTokenID &+= 1
         let outcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttempts.append(RefWriteAttempt(tokenID: tid, outcome: outcome, isCleanupCancel: true))
+        let ctx = RefInputContext(
+            deviceID: config.deviceID,
+            sessionGeneration: gesture.sessionGeneration,
+            connectionEpoch: gesture.connectionEpoch,
+            authorizationSequence: gesture.authorizationSequence,
+            geometryID: gesture.geometryID,
+            ownerID: gesture.ownerID,
+            binding: gesture.binding
+        )
+        let audit = makeAudit(conn: conn, action: .touchCancel, context: ctx, isCleanupCancel: true)
+        conn.writeAttempts.append(RefWriteAttempt(
+            tokenID: tid,
+            intentID: nil,
+            connectionID: connID,
+            sessionGeneration: gesture.sessionGeneration,
+            connectionEpoch: gesture.connectionEpoch,
+            geometryID: gesture.geometryID,
+            authorizationSequence: gesture.authorizationSequence,
+            gestureID: gesture.gestureID,
+            action: .touchCancel,
+            outcome: outcome,
+            isCleanupCancel: true,
+            audit: audit
+        ))
         switch outcome {
         case .committed:
             commitSequence &+= 1
-            let ctx = RefInputContext(
-                deviceID: config.deviceID,
-                sessionGeneration: gesture.sessionGeneration,
-                connectionEpoch: gesture.connectionEpoch,
-                authorizationSequence: gesture.authorizationSequence,
-                geometryID: gesture.geometryID,
-                ownerID: gesture.ownerID,
-                binding: gesture.binding
-            )
-            let audit = makeAudit(conn: conn, action: .touchCancel, context: ctx, isCleanupCancel: true)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: tid,
@@ -2884,23 +3003,15 @@ struct StandaloneInvariantTracker: Sendable {
     private var commitRejectedTokenIDs: Set<UInt64> = []
     private var issuedIntentKeys: Set<IntentDedupKey> = []
     private var acceptedFrameIDsForCurrentGeometry: Set<UInt64> = []
-    private var highestPresentedFrameBySurface: [SurfaceBindingKey: PresentedFrameWaterMark] = [:]
+    private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
 
     init(initialSnapshot: RefModelSnapshot) {
         self.previousSnapshot = initialSnapshot
-        if let fid = initialSnapshot.latestFrameID,
-           initialSnapshot.latestFrameSessionGeneration == initialSnapshot.sessionGeneration,
-           initialSnapshot.geometryID != 0 {
-            self.acceptedFrameIDsForCurrentGeometry.insert(fid)
-        }
-        if let pres = initialSnapshot.activePresentation {
-            self.highestPresentedFrameBySurface[pres.binding] = PresentedFrameWaterMark(
-                sessionGeneration: pres.sessionGeneration,
-                frameID: pres.frameID
-            )
-            self.lastAcceptedPresentedAt = pres.presentedAtNanoseconds
-        }
+        // R3 P2-1：完整恢复初始/中段快照的真实帧与呈现高水位，后续步骤仍由追踪器独立维护，不回读受测主体快照。
+        self.acceptedFrameIDsForCurrentGeometry = initialSnapshot.acceptedFrameIDsForCurrentGeometry
+        self.highestPresentedFrameBySurface = initialSnapshot.highestPresentedFrameBySurface
+        self.lastAcceptedPresentedAt = initialSnapshot.lastAcceptedPresentedAt
     }
 
     mutating func observeStep(
@@ -2931,15 +3042,26 @@ struct StandaloneInvariantTracker: Sendable {
             }
         }
 
-        // 若本次为消费尝试且被拒绝，记录该 tokenID 以检测后续是否违规复活（INV-1-TokenResurrection）。
-        switch (action, outcome) {
-        case (.consumeToken(let tok), .dispatch(.rejected(let reason))),
-             (.consumeTokenWithInterleavedPreemption(let tok, _), .dispatch(.rejected(let reason))):
-            if reason != .permitTokenAlreadyConsumed && reason != .permitTokenRevokedOrUnknown {
-                commitRejectedTokenIDs.insert(tok.tokenID)
+        // 若本次为消费尝试且在零写入情况下被拒绝，待本步核验结束后再登记，以检测后续步骤是否违规复活（INV-1-TokenResurrection）。
+        let newlyRejectedBeforeWriteTokenID: UInt64? = {
+            switch (action, outcome) {
+            case (.consumeToken(let tok), .dispatch(.rejected(let reason))),
+                 (.consumeTokenWithInterleavedPreemption(let tok, _), .dispatch(.rejected(let reason))):
+                guard reason != .permitTokenAlreadyConsumed && reason != .permitTokenRevokedOrUnknown else {
+                    return nil
+                }
+                let hadWriteAttempt = subject.allConnections.values.contains { conn in
+                    conn.writeAttempts.contains { $0.tokenID == tok.tokenID }
+                }
+                return hadWriteAttempt ? nil : tok.tokenID
+            default:
+                return nil
             }
-        default:
-            break
+        }()
+        defer {
+            if let rejectedTokenID = newlyRejectedBeforeWriteTokenID {
+                commitRejectedTokenIDs.insert(rejectedTokenID)
+            }
         }
 
         // INV-7：连接不可重绑定（已关闭连接绝不重新打开，boundEpoch 不可更改）
@@ -2976,11 +3098,40 @@ struct StandaloneInvariantTracker: Sendable {
             return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "永久只读设备变为可写")
         }
 
-        // 会话换代或几何清空时重置追踪器侧的真实帧/画布高水位表
-        if snap.sessionGeneration != prev.sessionGeneration {
+        // R3 P1-1：会话换代时必须清空旧同机证明、旧画布绑定、旧呈现、旧画面与控制资格，并重置追踪器高水位表。
+        if snap.sessionGeneration > prev.sessionGeneration {
+            if snap.bindingProofID != nil
+                || snap.expectedSurfaceBinding != nil
+                || snap.activePresentation != nil
+                || snap.videoReady
+                || !snap.requiresFreshFrameForControl
+                || snap.controlReady
+                || snap.authorizationState.isAuthorized {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-GenerationResetIntegrity",
+                    detail: "会话换代 \(prev.sessionGeneration) -> \(snap.sessionGeneration) 后未清空旧同机证明/画布绑定/呈现或控制授权"
+                )
+            }
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
         } else if snap.geometryID == 0 {
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+        }
+
+        // R3 P1-2：视频中断必须建立新的画面资格边界，废止中断前的全部帧呈现资格并撤权停控。
+        if case .videoInterrupted = action {
+            if snap.videoReady
+                || !snap.requiresFreshFrameForControl
+                || snap.controlReady
+                || snap.activePresentation != nil
+                || snap.authorizationState.isAuthorized {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-VideoInterruptionBoundary",
+                    detail: "videoInterrupted 后未清空画面资格、控制或授权状态"
+                )
+            }
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
         }
 
@@ -3115,7 +3266,7 @@ struct StandaloneInvariantTracker: Sendable {
                     detail: "非法/未接收帧/旧代次/清除后重放呈现回执被错误接受：\(receipt)"
                 )
             }
-            highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+            highestPresentedFrameBySurface[receipt.binding] = RefPresentedFrameWaterMark(
                 sessionGeneration: prev.sessionGeneration,
                 frameID: receipt.frameID
             )
@@ -3167,51 +3318,19 @@ struct StandaloneInvariantTracker: Sendable {
                 }
             }
 
-            let audit = rec.audit
-            if !audit.connectionWasOpenAtWrite {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ClosedConnectionWrite", detail: "向已关闭连接 \(rec.connectionID) 写入")
-            }
-            if rec.connectionID != audit.connectionID {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ConnectionIDMatch", detail: "记录连接 ID \(rec.connectionID) 与审计连接 ID \(audit.connectionID) 不一致")
-            }
-            if rec.connectionEpoch != audit.connectionBoundEpoch || rec.connectionEpoch != audit.connectionEpoch {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ConnectionEpochMatch", detail: "令牌连接纪元 \(rec.connectionEpoch) 与目标连接纪元 \(audit.connectionBoundEpoch)/\(audit.connectionEpoch) 不符")
-            }
-            if rec.sessionGeneration != audit.sessionGeneration {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-SessionMatch", detail: "会话代次不符")
-            }
-            if audit.latestFrameSessionGeneration != audit.sessionGeneration {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-FrameSessionMatch", detail: "使用旧会话代次画面 (\(String(describing: audit.latestFrameSessionGeneration))) 在会话 \(audit.sessionGeneration) 上提交输入")
-            }
-            if rec.geometryID == 0 || rec.geometryID != audit.geometryID {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-GeometryMatch", detail: "记录几何代次 \(rec.geometryID) 与审计几何代次 \(audit.geometryID) 不符")
-            }
-            if audit.isViewOnly || snap.isPermanentlyViewOnly {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "仅投屏态发生写入")
-            }
-            if !audit.screenLockState.allowsRegularInput {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ScreenLockBlocked", detail: "锁屏或锁屏状态不明时发生写入：\(audit.screenLockState)")
-            }
-            if !audit.isAuthorized || rec.authorizationSequence != audit.authorizationSequence {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-AuthMatch", detail: "未授权或授权序号不匹配时发生写入")
-            }
-            if !audit.videoReady || !audit.controlReady || !audit.bindingSatisfied {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ChannelAndBinding", detail: "视频/控制/同机绑定未满足时发生写入")
-            }
-            if rec.isCleanupCancel {
-                if rec.action != .touchCancel {
-                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-CleanupCancelOnlyForTouchCancel", detail: "isCleanupCancel 只能用于 .touchCancel，实际：\(rec.action)")
-                }
-            } else {
-                if audit.videoInputFrozen || audit.requiresFreshFrameForControl || !audit.presentationSatisfied || !audit.capabilityAvailable {
-                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-NormalPreconditions", detail: "冻结/等待新帧/呈现未核实/无能力时发生常规写入")
-                }
-                if audit.requiresPresentationEvidence && !audit.contextBindingPresent {
-                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-NormalPreconditions", detail: "启用呈现门禁时缺少 context.binding 仍发生写入")
-                }
-                if !rec.action.isPointStrictlyInBounds {
-                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-OutOfBounds", detail: "越界坐标发生写入")
-                }
+            if let fail = Self.auditWriteEligibility(
+                connectionID: rec.connectionID,
+                sessionGeneration: rec.sessionGeneration,
+                connectionEpoch: rec.connectionEpoch,
+                geometryID: rec.geometryID,
+                authorizationSequence: rec.authorizationSequence,
+                action: rec.action,
+                isCleanupCancel: rec.isCleanupCancel,
+                audit: rec.audit,
+                isPermanentlyViewOnly: snap.isPermanentlyViewOnly,
+                stepIndex: stepIndex
+            ) {
+                return fail
             }
 
             // INV-5：单条物理连接上的手势序列严格良构（严禁同一连接上出现未结束手势后的第二个 touchDown）
@@ -3238,11 +3357,34 @@ struct StandaloneInvariantTracker: Sendable {
             }
         }
 
-        // INV-2（P1-4）：逐次写入尝试核验 — 每枚令牌最多 1 次尝试，deliveryUnknown/notSent 后同连接严禁后续尝试且必须永久关闭！
+        // INV-2（P1-4 & R3 P1-3）：逐次写入尝试核验 — 覆盖 committed / notSent / deliveryUnknown 全三种结果！
+        // 即使写入返回 deliveryUnknown 或 notSent，也必须审计写入尝试发生瞬间的全部许可安全条件（锁屏/只读/授权/连接归属等），
+        // 同时核验每枚令牌最多 1 次写入尝试且异常后连接永久关闭。
         var writeAttemptsByToken: [UInt64: Int] = [:]
         for conn in subject.allConnections.values {
             var sawTerminalWriteFailure = false
             for attempt in conn.writeAttempts {
+                if commitRejectedTokenIDs.contains(attempt.tokenID) {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-1-TokenResurrection",
+                        detail: "曾被提交拒绝的 tokenID #\(attempt.tokenID) 违规复活并触发写入尝试（outcome=\(attempt.outcome)）"
+                    )
+                }
+                if let fail = Self.auditWriteEligibility(
+                    connectionID: attempt.connectionID,
+                    sessionGeneration: attempt.sessionGeneration,
+                    connectionEpoch: attempt.connectionEpoch,
+                    geometryID: attempt.geometryID,
+                    authorizationSequence: attempt.authorizationSequence,
+                    action: attempt.action,
+                    isCleanupCancel: attempt.isCleanupCancel,
+                    audit: attempt.audit,
+                    isPermanentlyViewOnly: snap.isPermanentlyViewOnly,
+                    stepIndex: stepIndex
+                ) {
+                    return fail
+                }
                 writeAttemptsByToken[attempt.tokenID, default: 0] += 1
                 if writeAttemptsByToken[attempt.tokenID]! > 1 {
                     return PermitVerificationFailure(
@@ -3271,6 +3413,66 @@ struct StandaloneInvariantTracker: Sendable {
             }
         }
 
+        return nil
+    }
+
+    private static func auditWriteEligibility(
+        connectionID: UUID,
+        sessionGeneration: UInt64,
+        connectionEpoch: UInt64,
+        geometryID: UInt64,
+        authorizationSequence: UInt64,
+        action: RefInputAction,
+        isCleanupCancel: Bool,
+        audit: RefCommitAuditSnapshot,
+        isPermanentlyViewOnly: Bool,
+        stepIndex: Int
+    ) -> PermitVerificationFailure? {
+        if !audit.connectionWasOpenAtWrite {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ClosedConnectionWrite", detail: "向已关闭连接 \(connectionID) 写入")
+        }
+        if connectionID != audit.connectionID {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ConnectionIDMatch", detail: "记录连接 ID \(connectionID) 与审计连接 ID \(audit.connectionID) 不一致")
+        }
+        if connectionEpoch != audit.connectionBoundEpoch || connectionEpoch != audit.connectionEpoch {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ConnectionEpochMatch", detail: "令牌连接纪元 \(connectionEpoch) 与目标连接纪元 \(audit.connectionBoundEpoch)/\(audit.connectionEpoch) 不符")
+        }
+        if sessionGeneration != audit.sessionGeneration {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-SessionMatch", detail: "会话代次不符")
+        }
+        if audit.latestFrameSessionGeneration != audit.sessionGeneration {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-FrameSessionMatch", detail: "使用旧会话代次画面 (\(String(describing: audit.latestFrameSessionGeneration))) 在会话 \(audit.sessionGeneration) 上提交输入")
+        }
+        if geometryID == 0 || geometryID != audit.geometryID {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-GeometryMatch", detail: "记录几何代次 \(geometryID) 与审计几何代次 \(audit.geometryID) 不符")
+        }
+        if audit.isViewOnly || isPermanentlyViewOnly {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "仅投屏态发生写入")
+        }
+        if !audit.screenLockState.allowsRegularInput {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ScreenLockBlocked", detail: "锁屏或锁屏状态不明时发生写入：\(audit.screenLockState)")
+        }
+        if !audit.isAuthorized || authorizationSequence != audit.authorizationSequence {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-AuthMatch", detail: "未授权或授权序号不匹配时发生写入")
+        }
+        if !audit.videoReady || !audit.controlReady || !audit.bindingSatisfied {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ChannelAndBinding", detail: "视频/控制/同机绑定未满足时发生写入")
+        }
+        if isCleanupCancel {
+            if action != .touchCancel {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-CleanupCancelOnlyForTouchCancel", detail: "isCleanupCancel 只能用于 .touchCancel，实际：\(action)")
+            }
+        } else {
+            if audit.videoInputFrozen || audit.requiresFreshFrameForControl || !audit.presentationSatisfied || !audit.capabilityAvailable {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-NormalPreconditions", detail: "冻结/等待新帧/呈现未核实/无能力时发生常规写入")
+            }
+            if audit.requiresPresentationEvidence && !audit.contextBindingPresent {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-NormalPreconditions", detail: "启用呈现门禁时缺少 context.binding 仍发生写入")
+            }
+            if !action.isPointStrictlyInBounds {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-OutOfBounds", detail: "越界坐标发生写入")
+            }
+        }
         return nil
     }
 
@@ -3703,7 +3905,7 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
         var usedOrRejectedSlots: [Int] = []
         var commitRejectedSlots: [Int] = []
         var shadowRejectedIssueSlots: [Int] = []
-        var presentedFrameBySurface: [Int: PresentedFrameWaterMark] = [:]
+        var presentedFrameBySurface: [Int: RefPresentedFrameWaterMark] = [:]
         var steps: [SymbolicPermitStep] = []
         steps.reserveCapacity(stepCount)
 
@@ -3763,7 +3965,7 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
             case .recordPresentation(let surfaceIndex, _, _, _, _):
                 if out == .boolResult(true),
                    let pres = shadow.snapshot.activePresentation {
-                    presentedFrameBySurface[surfaceIndex % surfaceList.count] = PresentedFrameWaterMark(
+                    presentedFrameBySurface[surfaceIndex % surfaceList.count] = RefPresentedFrameWaterMark(
                         sessionGeneration: pres.sessionGeneration,
                         frameID: pres.frameID
                     )
