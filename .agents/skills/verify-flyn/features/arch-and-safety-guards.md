@@ -6,7 +6,8 @@ Flyn enforces its module DAG, hot-path concurrency boundaries, fail-closed input
 
 - `guard-module-dag` verifies `DeviceCore -> Media -> AndroidBridge / AppleBridge` dependency direction in `Package.swift` and Swift imports, with zero cross-bridge coupling and zero direct subprocess spawns from `App/Flyn/`.
 - `guard-hot-path-sync` rejects `await`, `async`, and `Task` spawns inside input critical sections and video decode/render hot paths (ADR 0006).
-- `guard-crash-ban` rejects `try!` and unexpected `fatalError(` outside `init(coder:)` across `Packages/FlynKit/Sources/`.
+- `guard-crash-ban` rejects `try!` and unexpected `fatalError(` outside `init(coder:)` across both `Packages/FlynKit/Sources/` and `App/Flyn/`.
+- `guard-no-main-or-core-blocking` rejects `Thread.sleep`, POSIX `sleep`/`usleep`/`nanosleep`, `DispatchQueue.main.sync`, `DispatchSemaphore`, `waitUntilExit()`, and `RunLoop.run()` inside `App/Flyn/`, and rejects synchronous sleep calls and `DispatchQueue.main` coupling inside `Packages/FlynKit/Sources/DeviceCore/`.
 - `guard-docs-and-skill-map` validates all local Markdown relative links and verifies `.agents/skills/verify-flyn/` frontmatter, executable helper, and 4-section Feature Map contract.
 
 ## How to get to it (user POV)
