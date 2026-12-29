@@ -128,38 +128,41 @@ cmd_drive() {
   exit_code=0
 
   cd "$REPO_ROOT"
-  # Swift 6.4+ defaults to SwiftBuild per-target test linking where AppleBridgeTests's
+  # Swift 6.4+ (and 7+) defaults to SwiftBuild per-target test linking where AppleBridgeTests's
   # WorkspaceViewModel symlink needs --build-system native until decoupled.
+  # Use Bash 3.2 set -u safe expansion (${arr[@]+"${arr[@]}"}) for Swift <6.4 hosts (e.g., Mac mini).
   local swift_test_extra=()
-  if swift --version 2>&1 | grep -qE "Swift version 6\.([4-9]|[1-9][0-9])"; then
+  local swift_test_extra_desc=""
+  if swift --version 2>&1 | grep -qE "Swift version (6\.([4-9]|[1-9][0-9])|([7-9]|[1-9][0-9]+)\.)"; then
     swift_test_extra=(--build-system native)
+    swift_test_extra_desc=" --build-system native"
   fi
 
   case "$FEATURE" in
     video-surface)
-      cmd_desc="swift test ${swift_test_extra[*]} --package-path Packages/FlynKit --filter FLY004NativeWindowOfflineRegressionTests|MediaPipelineTests"
-      offline_env swift test "${swift_test_extra[@]}" --package-path Packages/FlynKit --filter "FLY004NativeWindowOfflineRegressionTests|MediaPipelineTests" >"$stdout_log" 2>"$stderr_log" || exit_code=$?
+      cmd_desc="swift test${swift_test_extra_desc} --package-path Packages/FlynKit --filter FLY004NativeWindowOfflineRegressionTests|MediaPipelineTests"
+      offline_env swift test ${swift_test_extra[@]+"${swift_test_extra[@]}"} --package-path Packages/FlynKit --filter "FLY004NativeWindowOfflineRegressionTests|MediaPipelineTests" >"$stdout_log" 2>"$stderr_log" || exit_code=$?
       ;;
     android-usb-offline)
-      cmd_desc="swift test ${swift_test_extra[*]} --package-path Packages/FlynKit --filter AndroidBridgeTests"
-      offline_env swift test "${swift_test_extra[@]}" --package-path Packages/FlynKit --filter "AndroidBridgeTests" >"$stdout_log" 2>"$stderr_log" || exit_code=$?
+      cmd_desc="swift test${swift_test_extra_desc} --package-path Packages/FlynKit --filter AndroidBridgeTests"
+      offline_env swift test ${swift_test_extra[@]+"${swift_test_extra[@]}"} --package-path Packages/FlynKit --filter "AndroidBridgeTests" >"$stdout_log" 2>"$stderr_log" || exit_code=$?
       ;;
     iphone-mirroring-offline)
-      cmd_desc="swift test ${swift_test_extra[*]} --package-path Packages/FlynKit --filter AppleBridgeTests"
-      offline_env swift test "${swift_test_extra[@]}" --package-path Packages/FlynKit --filter "AppleBridgeTests" >"$stdout_log" 2>"$stderr_log" || exit_code=$?
+      cmd_desc="swift test${swift_test_extra_desc} --package-path Packages/FlynKit --filter AppleBridgeTests"
+      offline_env swift test ${swift_test_extra[@]+"${swift_test_extra[@]}"} --package-path Packages/FlynKit --filter "AppleBridgeTests" >"$stdout_log" 2>"$stderr_log" || exit_code=$?
       ;;
     workspace-and-prototype)
-      cmd_desc="node scripts/check-prototype.cjs && swift test ${swift_test_extra[*]} --package-path Packages/FlynKit --filter IndependentBorderlessWindowsTests|FLYN006|OfflineDualWindowRegressionTests"
+      cmd_desc="node scripts/check-prototype.cjs && swift test${swift_test_extra_desc} --package-path Packages/FlynKit --filter IndependentBorderlessWindowsTests|FLYN006|OfflineDualWindowRegressionTests"
       {
         offline_env node scripts/check-prototype.cjs
-        offline_env swift test "${swift_test_extra[@]}" --package-path Packages/FlynKit --filter "IndependentBorderlessWindowsTests|FLYN006|OfflineDualWindowRegressionTests"
+        offline_env swift test ${swift_test_extra[@]+"${swift_test_extra[@]}"} --package-path Packages/FlynKit --filter "IndependentBorderlessWindowsTests|FLYN006|OfflineDualWindowRegressionTests"
       } >"$stdout_log" 2>"$stderr_log" || exit_code=$?
       ;;
     arch-guardrails)
-      cmd_desc="node scripts/check-docs.cjs && swift test ${swift_test_extra[*]} --package-path Packages/FlynKit --filter ArchitectureBoundaryAndInvariantGuardTests"
+      cmd_desc="node scripts/check-docs.cjs && swift test${swift_test_extra_desc} --package-path Packages/FlynKit --filter ArchitectureBoundaryAndInvariantGuardTests"
       {
         offline_env node scripts/check-docs.cjs
-        offline_env swift test "${swift_test_extra[@]}" --package-path Packages/FlynKit --filter "ArchitectureBoundaryAndInvariantGuardTests"
+        offline_env swift test ${swift_test_extra[@]+"${swift_test_extra[@]}"} --package-path Packages/FlynKit --filter "ArchitectureBoundaryAndInvariantGuardTests"
       } >"$stdout_log" 2>"$stderr_log" || exit_code=$?
       ;;
     native-build)

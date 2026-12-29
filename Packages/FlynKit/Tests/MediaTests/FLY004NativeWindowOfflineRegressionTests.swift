@@ -857,9 +857,9 @@ struct FLY004NativeWindowOfflineRegressionTests {
         #expect(stateAfterGen8FirstFrame.isAwaitingFreshFrame == false)
     }
 
-    // MARK: - F-092：NativeVideoSurfaceView 卸载后重绑必须恢复 MTKView.delegate
+    // MARK: - F-092：NativeVideoSurfaceView 卸载后重绑必须恢复 MTKView.delegate（覆盖同代次关窗重开与跨代次重连）
 
-    @Test("F-092 回归：NativeVideoSurfaceView 经 teardownSurface 卸载后，bindToSession 必须恢复 MTKView.delegate 并可正常提交新代次画面")
+    @Test("F-092 回归：NativeVideoSurfaceView 经 teardownSurface 卸载后，同代次重绑（不断线关窗重开）与跨代次重绑均须恢复 MTKView.delegate 并正常渲染新帧")
     func f092_nativeVideoSurfaceViewRestoresMTKViewDelegateAfterTeardownAndRebind() async throws {
         let clock = ManualClock(initialNanoseconds: 20_000_000_000)
         let deviceID = UUID()
@@ -890,21 +890,60 @@ struct FLY004NativeWindowOfflineRegressionTests {
         #expect(surface.submitFrameOnMainThread(PresentedFrame(pixelBuffer: pb1, snapshot: snap1, formatGeneration: 1), frameTag: snap1.frameTag))
         #expect(surface.committedFrameSnapshot?.frameTag == "GEN1-BEFORE-TEARDOWN")
 
-        // 2. 卸载视图：必须断开 MTKView.delegate 并拒绝后续帧
+        // 2. 场景 A（不断线关窗重开 / 同代次重绑）：卸载视图后再次绑定同一个 gen1 会话
         surface.teardownSurface(clearDisplayedFrame: true)
         #expect(surface.isTornDown == true)
         #expect(surface.delegate == nil)
         #expect(surface.committedFrameSnapshot == nil)
 
-        // 3. 复用同一视图重绑第 2 代会话：必须恢复 MTKView.delegate === renderer，拦截第 1 代迟到帧并显示第 2 代新帧
+        surface.bindToSession(gen1, windowID: "win-rebind-same-gen", clearDisplayedFrame: true)
+        #expect(surface.isTornDown == false)
+        #expect(surface.delegate === renderer, "同代次关窗重开重绑必须恢复 self.delegate === self.renderer")
+
+        // 关窗前的旧帧号（frameID <= 1）迟到到达时必须被拦截
+        let sameGenStaleRejected = surface.submitFrameOnMainThread(
+            PresentedFrame(pixelBuffer: pb1, snapshot: snap1, formatGeneration: 1),
+            frameTag: "GEN1-PRE-CLOSE-STALE"
+        )
+        #expect(sameGenStaleRejected == false, "关窗前同代次旧帧号迟到回调必须被拦截")
+
+        // 重开窗口后的同代次新帧（gen1, frameID: 2, formatGeneration: 1）必须被正常接收并渲染，绝不可因 UInt64.max 水位线锁死而黑屏
+        let pbSameGenReopen = try Self.makeTaggedBGRAPixelBuffer(size: size, marker: Self.markerDeviceBFirst)
+        let snap1Frame2 = FrameSnapshot(
+            session: gen1,
+            frameID: 2,
+            geometryID: 1,
+            sourceSize: size,
+            orientation: .portrait0,
+            frameTag: "GEN1-AFTER-SAME-SESSION-REOPEN",
+            receivedAtNanoseconds: clock.nowNanoseconds()
+        )
+        #expect(
+            surface.submitFrameOnMainThread(
+                PresentedFrame(pixelBuffer: pbSameGenReopen, snapshot: snap1Frame2, formatGeneration: 1),
+                frameTag: snap1Frame2.frameTag
+            ),
+            "不断线关窗重开后，同会话代次的新帧必须正常提交上屏"
+        )
+        #expect(surface.committedFrameSnapshot?.frameTag == "GEN1-AFTER-SAME-SESSION-REOPEN")
+        let renderedSameGen = try surface.renderOffscreenSnapshot()
+        let rectSameGen = try #require(renderedSameGen.contentRectInPixels)
+        let centerSameGen = try #require(renderedSameGen.colorAtPixel(x: Int(rectSameGen.midX), y: Int(rectSameGen.midY)))
+        #expect(Self.markerDeviceBFirst.matches((b: centerSameGen.b, g: centerSameGen.g, r: centerSameGen.r, a: centerSameGen.a)))
+
+        // 3. 场景 B（断线重连 / 跨代次重绑）：再次卸载并重绑第 2 代会话，必须恢复 delegate、拦截第 1 代旧帧并渲染第 2 代新帧
+        surface.teardownSurface(clearDisplayedFrame: true)
+        #expect(surface.isTornDown == true)
+        #expect(surface.delegate == nil)
+
         let gen2 = SessionKey(deviceID: deviceID, generation: 2)
         surface.bindToSession(gen2, windowID: "win-rebind-test", clearDisplayedFrame: true)
         #expect(surface.isTornDown == false)
         #expect(surface.delegate === renderer, "teardownSurface 清空 delegate 后，bindToSession 必须重新绑定 self.delegate = self.renderer")
 
         let staleRejected = surface.submitFrameOnMainThread(
-            PresentedFrame(pixelBuffer: pb1, snapshot: snap1, formatGeneration: 1),
-            frameTag: "GEN1-STALE-AFTER-REBIND"
+            PresentedFrame(pixelBuffer: pbSameGenReopen, snapshot: snap1Frame2, formatGeneration: 1),
+            frameTag: "GEN1-STALE-AFTER-GEN2-REBIND"
         )
         #expect(staleRejected == false)
 
