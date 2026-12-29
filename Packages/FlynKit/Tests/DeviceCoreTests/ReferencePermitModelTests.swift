@@ -3,7 +3,7 @@ import Foundation
 import Testing
 import os
 
-@Suite("ReferencePermitModel 独立规格、反例缩减、线性化与 10 项变异自检")
+@Suite("ReferencePermitModel 独立规格、符号反例缩减、线性化与 10 项强制变异自检")
 struct ReferencePermitModelTests {
 
     private static let testDeviceID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
@@ -26,7 +26,8 @@ struct ReferencePermitModelTests {
     private func makeReadyModel(
         policy: RefAuthPolicy = .explicitGrantRequired,
         bindingRequired: Bool = false,
-        requiresPresentation: Bool = false
+        requiresPresentation: Bool = false,
+        maxTrackedIntentsPerEpoch: Int = 256
     ) -> (model: ReferencePermitModel, conn1: UUID) {
         let cfg = RefModelConfig(
             deviceID: Self.testDeviceID,
@@ -36,7 +37,8 @@ struct ReferencePermitModelTests {
             authorizationPolicy: policy,
             bindingRequired: bindingRequired,
             requiresPresentationEvidence: requiresPresentation,
-            initialScreenLockState: .unknown(reason: "初始未知")
+            initialScreenLockState: .unknown(reason: "初始未知"),
+            maxTrackedIntentsPerEpoch: maxTrackedIntentsPerEpoch
         )
         var model = ReferencePermitModel(config: cfg)
         let conn1 = UUID(uuidString: "c0000001-0000-0000-0000-000000000001")!
@@ -59,27 +61,32 @@ struct ReferencePermitModelTests {
             )
             _ = model.apply(.recordPresentation(receipt))
         }
-        _ = model.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+        _ = model.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
         if policy == .explicitGrantRequired || !model.snapshot.authorizationState.isAuthorized {
-            _ = model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: nil))
+            _ = model.apply(.grantAuthorization(
+                ownerID: Self.ownerA,
+                expectedSession: 1,
+                expectedConnectionEpoch: 1,
+                expectedAuthSequence: model.snapshot.authorizationState.sequence
+            ))
         }
         return (model, conn1)
     }
 
-    // MARK: - 1. 评审核心反例规格验证（9 类红线）
+    // MARK: - 1. 评审核心反例与边界规格验证（覆盖全部 P0/P1/P2 红线）
 
-    @Test("核心反例 1–9：不可重绑连接、固定上下文、Burn-Before-Verify 不复活、持久撤权、护栏防迟到恢复、锁屏 fail-closed、deliveryUnknown 与清理取消策略")
+    @Test("核心反例 1–15：不可重绑连接与重连清态、固定上下文、Burn-Before-Verify、非可选护栏、去重 fail-closed、deliveryUnknown 阴险重试捕获与边界不变量")
     func coreCounterexamplesEnforcedByReferenceModel() throws {
-        // (1) P0-1：E1 签发令牌后换到 E2，E1 令牌绝不能写入 E2，且 E1 关闭后不可重用同一 connectionID。
+        // (1) P0-1 + P1-5：E1 签发令牌后换到 E2，E1 令牌绝不能写入 E2，E1 关闭后不可重用；
+        // 且 attachNewConnection(E2) 必须清空 controlReady、bindingProof、置 requiresFreshFrameForControl=true 并撤权！
         do {
-            var (model, conn1) = makeReadyModel()
+            var (model, conn1) = makeReadyModel(policy: .authorizedUntilRevoked, bindingRequired: true)
             let intent1 = RefInputIntent(
                 intentID: UUID(),
                 context: model.snapshot.currentInputContext(),
                 gestureID: nil,
                 sequence: 1,
                 action: .tap(u: 0.5, v: 0.5),
-                requiredCapabilityOverride: nil,
                 enqueuedAtNanoseconds: model.snapshot.nowNanoseconds
             )
             guard case .issuedToken(.success(let tokE1)) = model.apply(.issueToken(intent1)) else {
@@ -89,8 +96,23 @@ struct ReferencePermitModelTests {
             let conn2 = UUID(uuidString: "c0000002-0000-0000-0000-000000000002")!
             _ = model.apply(.attachNewConnection(connectionID: conn2))
             #expect(model.allConnections[conn1]?.isOpen == false)
+            #expect(model.snapshot.controlReady == false, "重连 E2 绝不能继承 E1 的 controlReady")
+            #expect(model.snapshot.bindingProofID == nil, "重连 E2 绝不能继承 E1 的 bindingProof")
+            #expect(model.snapshot.requiresFreshFrameForControl == true, "重连 E2 必须等待新画面核对")
+            #expect(model.snapshot.authorizationState.isAuthorized == false, "重连 E2 必须撤权等待重新授权")
             #expect(model.apply(.consumeToken(tokE1)) == .dispatch(.rejected(.permitTokenRevokedOrUnknown)))
             #expect(model.allConnections[conn2]?.committedRecords.isEmpty == true)
+
+            // 即使立即按 E2 上下文构造新操作，在未完成新帧 + 新绑定 + enableControl + 重新授权前也必须被拒。
+            let premIntentE2 = RefInputIntent(
+                intentID: UUID(),
+                context: model.snapshot.currentInputContext(),
+                gestureID: nil,
+                sequence: 2,
+                action: .tap(u: 0.5, v: 0.5),
+                enqueuedAtNanoseconds: model.snapshot.nowNanoseconds
+            )
+            #expect(model.apply(.issueToken(premIntentE2)) == .issuedToken(.failure(.unauthorizedOrRevoked)))
 
             // 试图复用已关闭的 conn1 ID 必须被拒绝（不可重绑定）。
             let epochBefore = model.snapshot.connectionEpoch
@@ -99,7 +121,7 @@ struct ReferencePermitModelTests {
             #expect(model.snapshot.activeConnectionID == conn2)
         }
 
-        // (2) P0-2：E1 上产生的 InputContext 即使在 E2 恢复就绪后才请求签发，也必须被拒（绝不漂移到 E2）。
+        // (2) P0-2：E1 上产生的 InputContext 即使在 E2 完成新帧、控制就绪并重新授权后才请求签发，仍必须被拒。
         do {
             var (model, _) = makeReadyModel(policy: .authorizedUntilRevoked)
             let intentFromE1 = RefInputIntent(
@@ -108,13 +130,14 @@ struct ReferencePermitModelTests {
                 gestureID: nil,
                 sequence: 1,
                 action: .tap(u: 0.4, v: 0.4),
-                requiredCapabilityOverride: nil,
                 enqueuedAtNanoseconds: model.snapshot.nowNanoseconds
             )
             let conn2 = UUID(uuidString: "c0000003-0000-0000-0000-000000000003")!
             _ = model.apply(.attachNewConnection(connectionID: conn2))
-            let issueOnE2 = model.apply(.issueToken(intentFromE1))
-            #expect(issueOnE2 == .issuedToken(.failure(.staleConnectionEpoch)))
+            _ = model.apply(.acceptFrame(sessionGeneration: 1, frameID: 2, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
+            _ = model.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 2))
+            _ = model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 2, expectedAuthSequence: model.snapshot.authorizationState.sequence))
+            #expect(model.apply(.issueToken(intentFromE1)) == .issuedToken(.failure(.staleConnectionEpoch)))
             #expect(model.allConnections[conn2]?.committedRecords.isEmpty == true)
         }
 
@@ -124,21 +147,18 @@ struct ReferencePermitModelTests {
             let ctx = model.snapshot.currentInputContext()
             let g1 = UUID()
             let g2 = UUID()
-            let down1Intent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g1, sequence: 1, action: .touchDown(u: 0.2, v: 0.2), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
-            let down2Intent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g2, sequence: 2, action: .touchDown(u: 0.6, v: 0.6), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let down1Intent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g1, sequence: 1, action: .touchDown(u: 0.2, v: 0.2), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let down2Intent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g2, sequence: 2, action: .touchDown(u: 0.6, v: 0.6), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             guard case .issuedToken(.success(let down1Tok)) = model.apply(.issueToken(down1Intent)),
                   case .issuedToken(.success(let down2Tok)) = model.apply(.issueToken(down2Intent)) else {
                 Issue.record("预期两枚 Down 令牌在无手势时均可签发")
                 return
             }
-            // Step 3: 消费 Down-1 成功
             if case .dispatch(.committed) = model.apply(.consumeToken(down1Tok)) {} else {
                 Issue.record("预期 Down-1 成功")
             }
-            // Step 4: 消费 Down-2 被拒绝（已有活跃手势），同时被 Burn-Before-Verify 永久销毁
             #expect(model.apply(.consumeToken(down2Tok)) == .dispatch(.rejected(.gestureMismatch)))
-            // Step 5: 签发并消费 Up-1 结束手势
-            let up1Intent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g1, sequence: 3, action: .touchUp(u: 0.3, v: 0.3), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let up1Intent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g1, sequence: 3, action: .touchUp(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             guard case .issuedToken(.success(let up1Tok)) = model.apply(.issueToken(up1Intent)) else {
                 Issue.record("预期 Up-1 签发成功")
                 return
@@ -146,77 +166,126 @@ struct ReferencePermitModelTests {
             if case .dispatch(.committed) = model.apply(.consumeToken(up1Tok)) {} else {
                 Issue.record("预期 Up-1 提交成功")
             }
-            // Step 6: 再次消费 Down-2 绝不允许复活！
             #expect(model.apply(.consumeToken(down2Tok)) == .dispatch(.rejected(.permitTokenRevokedOrUnknown)))
             #expect(model.globalCommittedRecords.count == 2)
         }
 
-        // (4) P1-2：同一 intentID 禁止重复签发
+        // (4) P1-2 + P1-9：同纪元 intentID 去重绝不依赖调用方时间戳静默淘汰；满额 fail-closed 返回 .permitCapacityExceeded，刷新纪元后清空。
         do {
-            var (model, _) = makeReadyModel()
-            let intent = RefInputIntent(
-                intentID: UUID(),
-                context: model.snapshot.currentInputContext(),
-                gestureID: nil,
-                sequence: 1,
-                action: .tap(u: 0.5, v: 0.5),
-                requiredCapabilityOverride: nil,
-                enqueuedAtNanoseconds: model.snapshot.nowNanoseconds
-            )
-            if case .issuedToken(.success) = model.apply(.issueToken(intent)) {} else {
-                Issue.record("首次签发应成功")
+            var (model, _) = makeReadyModel(maxTrackedIntentsPerEpoch: 4)
+            let ctx = model.snapshot.currentInputContext()
+            let firstID = UUID()
+            for idx in 1...4 {
+                let id = idx == 1 ? firstID : UUID()
+                let intent = RefInputIntent(intentID: id, context: ctx, gestureID: nil, sequence: UInt64(idx), action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: 100 + UInt64(idx))
+                if case .issuedToken(.success(let tok)) = model.apply(.issueToken(intent)) {
+                    _ = model.apply(.consumeToken(tok))
+                } else {
+                    Issue.record("第 \(idx) 条应成功签发")
+                }
             }
-            #expect(model.apply(.issueToken(intent)) == .issuedToken(.failure(.duplicateIntent)))
+            // 同纪元内重放第一条 ID（即使伪造极大的 enqueuedAtNanoseconds）仍必须被判 .duplicateIntent！
+            let replayFirst = RefInputIntent(intentID: firstID, context: ctx, gestureID: nil, sequence: 5, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: UInt64.max - 1)
+            #expect(model.apply(.issueToken(replayFirst)) == .issuedToken(.failure(.duplicateIntent)))
+            // 第 5 条不同 ID 超过容量上限 -> fail-closed 返回 .permitCapacityExceeded（绝不静默淘汰 firstID）！
+            let fifthNew = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 6, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: 999_999)
+            #expect(model.apply(.issueToken(fifthNew)) == .issuedToken(.failure(.permitCapacityExceeded)))
+
+            // 撤权并重新授权（刷新纪元）后，去重表重置，新纪元意图可正常签发，旧纪元意图因 authSeq 过期被拒。
+            _ = model.apply(.revokeAuthorization(allowTrustedCancel: false, reason: "刷新纪元"))
+            _ = model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: model.snapshot.authorizationState.sequence))
+            #expect(model.apply(.issueToken(fifthNew)) == .issuedToken(.failure(.unauthorizedOrRevoked)))
+            let freshCtx = model.snapshot.currentInputContext()
+            let newEpochIntent = RefInputIntent(intentID: UUID(), context: freshCtx, gestureID: nil, sequence: 7, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            if case .issuedToken(.success) = model.apply(.issueToken(newEpochIntent)) {} else {
+                Issue.record("新纪元意图应可成功签发")
+            }
         }
 
-        // (5) P0-4：即使在 authorizedUntilRevoked 模式下，撤权后仍持续禁控；迟到的旧 session/connectionEpoch 控制恢复被拒
+        // (5) P0-4 + P1-6：持久撤权 + 全套非可选预期护栏 + markRecovered(controlReady: false) 权威降级。
         do {
             var (model, _) = makeReadyModel(policy: .authorizedUntilRevoked)
-            _ = model.apply(.revokeAuthorization(allowTrustedCancel: false, reason: "显式撤权"))
+            // markRecovered(controlReady: false) 必须明确关闭控制并撤权，不可悄悄保持 controlReady == true。
+            let downgraded = model.apply(.markRecovered(controlReady: false, bindingProof: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            #expect(downgraded == .boolResult(true))
+            #expect(model.snapshot.controlReady == false)
+            #expect(model.snapshot.authorizationState.isAuthorized == false)
+
             // 即使读取撤权后的最新 authorizationSequence，仍必须被拒！
-            let intentAfterRevoke = RefInputIntent(
-                intentID: UUID(),
-                context: model.snapshot.currentInputContext(),
-                gestureID: nil,
-                sequence: 2,
-                action: .tap(u: 0.5, v: 0.5),
-                requiredCapabilityOverride: nil,
-                enqueuedAtNanoseconds: model.snapshot.nowNanoseconds
-            )
+            let intentAfterRevoke = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 2, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             #expect(model.apply(.issueToken(intentAfterRevoke)) == .issuedToken(.failure(.unauthorizedOrRevoked)))
 
-            // 推进会话代次后，旧 session=1 的迟到 updateControl(ready: true) 必须被拒。
+            // 推进会话代次后，旧 session=1 的迟到 enableControl / setBindingProof / markRecovered / grantAuthorization 全部被拒。
             _ = model.apply(.invalidateSessionAndBeginReconnect(keepVideoFrozen: true))
             #expect(model.snapshot.sessionGeneration == 2)
-            #expect(model.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1)) == .boolResult(false))
+            #expect(model.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1)) == .boolResult(false))
+            #expect(model.apply(.setBindingProof(RefBindingProof(proofID: UUID(), verifiedAtNanoseconds: 1, validForNanoseconds: nil), expectedSession: 1, expectedConnectionEpoch: 1)) == .boolResult(false))
+            #expect(model.apply(.markRecovered(controlReady: true, bindingProof: nil, expectedSession: 1, expectedConnectionEpoch: 1)) == .boolResult(false))
+            #expect(model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: model.snapshot.authorizationState.sequence)) == .optionalUInt64Result(nil))
             #expect(model.snapshot.controlReady == false)
         }
 
-        // (6) 锁屏 fail-closed：初始 .unknown 阻断，手动 .locked 阻断并清待消费令牌
+        // (6) P1-7：单项能力严格按 action.requiredCapability 核验（无 override 旁路）。
+        do {
+            var (model, _) = makeReadyModel()
+            _ = model.apply(.enableControl(capabilities: [.video, .capture, .tap], expectedSession: 1, expectedConnectionEpoch: 1))
+            let ctx = model.snapshot.currentInputContext()
+            let homeIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 1, action: .home, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            #expect(model.apply(.issueToken(homeIntent)) == .issuedToken(.failure(.capabilityUnavailable(.home))))
+            let tapIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 2, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            if case .issuedToken(.success) = model.apply(.issueToken(tapIntent)) {} else {
+                Issue.record("已开放的 .tap 能力应正常通过")
+            }
+        }
+
+        // (7) 锁屏 fail-closed + P1-8：初始 .unknown 阻断；锁屏时禁止发 touchCancel 且关闭受污染连接防后续重叠。
         do {
             let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unknown(reason: "未知"))
             var model = ReferencePermitModel(config: cfg)
-            _ = model.apply(.attachNewConnection(connectionID: UUID()))
+            let conn1 = UUID()
+            _ = model.apply(.attachNewConnection(connectionID: conn1))
             _ = model.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
-            _ = model.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
-            let intentWhileUnknown = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .tap(u: 0.5, v: 0.5), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            _ = model.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            let intentWhileUnknown = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             #expect(model.apply(.issueToken(intentWhileUnknown)) == .issuedToken(.failure(.screenLocked)))
 
             _ = model.apply(.setScreenLock(.unlocked))
-            let intentUnlocked = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 2, action: .tap(u: 0.5, v: 0.5), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
-            guard case .issuedToken(.success(let tok)) = model.apply(.issueToken(intentUnlocked)) else {
+            let g1 = UUID()
+            let downIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: g1, sequence: 2, action: .touchDown(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            guard case .issuedToken(.success(let downTok)) = model.apply(.issueToken(downIntent)) else {
                 Issue.record("解锁后应可签发")
                 return
             }
-            _ = model.apply(.setScreenLock(.locked(reason: "手动锁屏")))
-            #expect(model.snapshot.outstandingTokenCount == 0)
-            #expect(model.apply(.consumeToken(tok)) == .dispatch(.rejected(.permitTokenRevokedOrUnknown)))
+            _ = model.apply(.consumeToken(downTok))
+            // 锁屏 -> 严禁发 touchCancel，且因为有未释放远端手势，物理连接 conn1 被污染关闭、connectionEpoch 递增！
+            _ = model.apply(.setScreenLock(.locked(reason: "侧边键锁屏")))
+            #expect(model.allConnections[conn1]?.committedRecords.count == 1)
+            #expect(model.allConnections[conn1]?.isOpen == false, "存在未释放手势时锁屏必须关闭受污染物理连接")
+            #expect(model.snapshot.connectionEpoch == 2)
+            #expect(model.snapshot.activeGesture == nil)
         }
 
-        // (7) P1-4：deliveryUnknown 永久关闭连接、递增纪元、清零令牌且禁止重放
+        // (8) P1-8：cancelActiveGesture(channelTrusted: false) 存在活跃手势时不发 touchCancel，但必须关闭受污染连接防同连接手势重叠。
         do {
             var (model, conn1) = makeReadyModel()
-            let intent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .tap(u: 0.5, v: 0.5), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let g1 = UUID()
+            let downIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: g1, sequence: 1, action: .touchDown(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            guard case .issuedToken(.success(let downTok)) = model.apply(.issueToken(downIntent)) else {
+                Issue.record("预期签发成功")
+                return
+            }
+            _ = model.apply(.consumeToken(downTok))
+            _ = model.apply(.cancelActiveGesture(channelTrusted: false))
+            #expect(model.allConnections[conn1]?.committedRecords.count == 1)
+            #expect(model.allConnections[conn1]?.isOpen == false)
+            #expect(model.snapshot.activeConnectionID == nil)
+            #expect(model.snapshot.connectionEpoch == 2)
+        }
+
+        // (9) P1-4：deliveryUnknown 永久关闭连接并禁重放；额外验证阴险重试变体（重试仍失败且关连接）被独立不变量与差分双捕获！
+        do {
+            var (model, conn1) = makeReadyModel()
+            let intent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             guard case .issuedToken(.success(let tok)) = model.apply(.issueToken(intent)) else {
                 Issue.record("预期签发成功")
                 return
@@ -231,20 +300,44 @@ struct ReferencePermitModelTests {
             #expect(model.snapshot.connectionEpoch == 2)
             #expect(model.snapshot.controlReady == false)
             #expect(model.apply(.consumeToken(tok)) == .dispatch(.rejected(.permitTokenAlreadyConsumed)))
+
+            // 阴险变体：retryAndStillFailClosed（重试后依然返回 deliveryUnknown 且关闭连接、committedRecords 为空）
+            let sneakySteps: [SymbolicPermitStep] = [
+                .attachNewConnection(connTag: 1),
+                .setScreenLock(.unlocked),
+                .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                .grantAuthorization(ownerIndex: 0, staleSessionGuard: false, staleConnGuard: false, staleAuthGuard: false),
+                .issueToken(tokenSlot: 1, intentTag: 1, kind: .tapInBounds, ctxOverride: SymbolicContextOverride()),
+                .setNextWriteOutcome(.deliveryUnknown(reason: "部分写入")),
+                .consumeTokenSlot(tokenSlot: 1)
+            ]
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .explicitGrantRequired, initialScreenLockState: .unknown(reason: "初始"))
+            let cleanFail = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: sneakySteps) {
+                MutantPermitModel(config: $0, mutation: nil, extraRetryMode: .none)
+            }
+            #expect(cleanFail == nil)
+            let sneakyStandalone = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: sneakySteps) {
+                MutantPermitModel(config: $0, mutation: nil, extraRetryMode: .retryAndStillFailClosed)
+            }
+            #expect(sneakyStandalone?.invariant == "INV-2-NoRetryAfterDeliveryUnknown", "独立不变量必须捕获阴险失败重试，实际：\(String(describing: sneakyStandalone))")
+            let sneakyDiff = SymbolicTraceRunner.runDifferential(config: cfg, steps: sneakySteps) {
+                MutantPermitModel(config: $0, mutation: nil, extraRetryMode: .retryAndStillFailClosed)
+            }
+            #expect(sneakyDiff != nil)
         }
 
-        // (8) P1-5：拖动中撤销 .drag 能力时允许对可信通道发清理 touchCancel；但锁屏时禁止发 touchCancel
+        // (10) P1-5 + P2-5：撤销 .drag 能力时允许对可信通道发清理 touchCancel；若清理写入遇 deliveryUnknown，enableControl 不得把 controlReady 写回 true！
         do {
             var (model, conn1) = makeReadyModel()
             let g1 = UUID()
-            let downIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: g1, sequence: 1, action: .touchDown(u: 0.3, v: 0.3), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let downIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: g1, sequence: 1, action: .touchDown(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             guard case .issuedToken(.success(let downTok)) = model.apply(.issueToken(downIntent)) else {
                 Issue.record("预期签发成功")
                 return
             }
             _ = model.apply(.consumeToken(downTok))
-            // 撤掉 .drag 能力 -> 触发清理 touchCancel（共 2 条记录：touchDown + cleanup touchCancel）
-            _ = model.apply(.updateControl(ready: true, capabilities: [.video, .capture, .tap, .home], expectedSession: 1, expectedConnectionEpoch: 1))
+            #expect(model.apply(.enableControl(capabilities: [.video, .capture, .tap, .home], expectedSession: 1, expectedConnectionEpoch: 1)) == .boolResult(true))
             let recs = model.allConnections[conn1]?.committedRecords ?? []
             #expect(recs.count == 2)
             #expect(recs[1].action == .touchCancel && recs[1].isCleanupCancel == true)
@@ -252,24 +345,147 @@ struct ReferencePermitModelTests {
         do {
             var (model, conn1) = makeReadyModel()
             let g1 = UUID()
-            let downIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: g1, sequence: 1, action: .touchDown(u: 0.3, v: 0.3), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let downIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: g1, sequence: 1, action: .touchDown(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
             guard case .issuedToken(.success(let downTok)) = model.apply(.issueToken(downIntent)) else {
                 Issue.record("预期签发成功")
                 return
             }
             _ = model.apply(.consumeToken(downTok))
-            // 锁屏 -> 严禁发 touchCancel（仍仅 1 条 touchDown，本地手势清空）
-            _ = model.apply(.setScreenLock(.locked(reason: "侧边键锁屏")))
-            #expect(model.allConnections[conn1]?.committedRecords.count == 1)
-            #expect(model.snapshot.activeGesture == nil)
+            _ = model.apply(.setNextWriteOutcome(.deliveryUnknown(reason: "清理取消写入中断")))
+            let res = model.apply(.enableControl(capabilities: [.video, .capture, .tap, .home], expectedSession: 1, expectedConnectionEpoch: 1))
+            #expect(res == .boolResult(false), "清理取消触发连接故障时 enableControl 必须返回 false")
+            #expect(model.allConnections[conn1]?.isOpen == false)
+            #expect(model.snapshot.activeConnectionID == nil)
+            #expect(model.snapshot.controlReady == false, "连接故障后绝不可把 controlReady 覆盖为 true")
+        }
+
+        // (11) P2-1：重复 attachNewConnection(existingID) 属于 no-op，即使仍有未消费令牌也不误报 INV-4。
+        do {
+            let steps: [SymbolicPermitStep] = [
+                .attachNewConnection(connTag: 1),
+                .setScreenLock(.unlocked),
+                .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                .grantAuthorization(ownerIndex: 0, staleSessionGuard: false, staleConnGuard: false, staleAuthGuard: false),
+                .issueToken(tokenSlot: 1, intentTag: 1, kind: .tapInBounds, ctxOverride: SymbolicContextOverride()),
+                .attachNewConnection(connTag: 1) // no-op 重复 attach
+            ]
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .explicitGrantRequired, initialScreenLockState: .unknown(reason: "初始"))
+            #expect(SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) { ReferencePermitModel(config: $0) } == nil)
+        }
+
+        // (12) P2-3：呈现门禁拒绝虚构未来帧号、拒绝空 context.binding，且冻结恢复后的新帧递增 geometryID 拒绝旧呈现回执。
+        do {
+            var (model, _) = makeReadyModel(requiresPresentation: true)
+            let futureReceipt = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 999,
+                geometryID: model.snapshot.geometryID,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 5_000_000
+            )
+            #expect(model.apply(.recordPresentation(futureReceipt)) == .boolResult(false), "虚构未来帧号必须被拒")
+
+            var nilBindingCtx = model.snapshot.currentInputContext()
+            nilBindingCtx = RefInputContext(
+                deviceID: nilBindingCtx.deviceID,
+                sessionGeneration: nilBindingCtx.sessionGeneration,
+                connectionEpoch: nilBindingCtx.connectionEpoch,
+                authorizationSequence: nilBindingCtx.authorizationSequence,
+                geometryID: nilBindingCtx.geometryID,
+                ownerID: nilBindingCtx.ownerID,
+                binding: nil
+            )
+            let missingBindingIntent = RefInputIntent(intentID: UUID(), context: nilBindingCtx, gestureID: nil, sequence: 1, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            #expect(model.apply(.issueToken(missingBindingIntent)) == .issuedToken(.failure(.presentationPendingOrMismatch)))
+
+            // 冻结后收到同分辨率新帧也会推进 geometryID，杜绝冻结前旧几何回执复用。
+            let oldGeo = model.snapshot.geometryID
+            _ = model.apply(.freezeVideoForRotation(allowTrustedCancel: false))
+            _ = model.apply(.acceptFrame(sessionGeneration: 1, frameID: 2, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
+            #expect(model.snapshot.geometryID > oldGeo)
+            let staleGeoReceipt = RefPresentationReceipt(
+                binding: Self.surface1,
+                sessionGeneration: 1,
+                frameID: 2,
+                geometryID: oldGeo,
+                producedAtNanoseconds: model.snapshot.nowNanoseconds,
+                presentedAtNanoseconds: model.snapshot.nowNanoseconds + 10_000_000
+            )
+            #expect(model.apply(.recordPresentation(staleGeoReceipt)) == .boolResult(false))
+        }
+
+        // (13) P2-4：Gen 1 帧号到达 50 后重建会话进入 Gen 2（keepVideoFrozen: true），Gen 2 新帧从 frameID=1 起算必须被接受！
+        do {
+            var (model, _) = makeReadyModel()
+            #expect(model.apply(.acceptFrame(sessionGeneration: 1, frameID: 50, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340))) == .boolResult(true))
+            _ = model.apply(.invalidateSessionAndBeginReconnect(keepVideoFrozen: true))
+            #expect(model.snapshot.sessionGeneration == 2)
+            #expect(model.apply(.acceptFrame(sessionGeneration: 2, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340))) == .boolResult(true))
+            #expect(model.snapshot.videoReady == true)
+            #expect(model.snapshot.latestFrameID == 1)
+            #expect(model.snapshot.latestFrameSessionGeneration == 2)
+        }
+
+        // (14) P2-6：260 次令牌消费后重放 token #1，ReferencePermitModel 与无变异 MutantPermitModel 行为 100% 一致（共享 256 诊断环）。
+        do {
+            let cfg = RefModelConfig(
+                deviceID: Self.testDeviceID,
+                authorizationPolicy: .explicitGrantRequired,
+                initialScreenLockState: .unlocked,
+                maxTrackedIntentsPerEpoch: 300
+            )
+            var refModel = ReferencePermitModel(config: cfg)
+            var mutModel = MutantPermitModel(config: cfg, mutation: nil)
+            let conn1 = UUID()
+            let setup: [RefPermitAction] = [
+                .attachNewConnection(connectionID: conn1),
+                .acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)),
+                .enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1),
+                .grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: 0)
+            ]
+            for act in setup {
+                #expect(refModel.apply(act) == mutModel.apply(act))
+            }
+            var firstToken: RefPermitToken?
+            for idx in 1...260 {
+                let intent = RefInputIntent(intentID: UUID(), context: refModel.snapshot.currentInputContext(), gestureID: nil, sequence: UInt64(idx), action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: refModel.snapshot.nowNanoseconds)
+                let r1 = refModel.apply(.issueToken(intent))
+                let r2 = mutModel.apply(.issueToken(intent))
+                #expect(r1 == r2)
+                if case .issuedToken(.success(let tok)) = r1 {
+                    if idx == 1 { firstToken = tok }
+                    #expect(refModel.apply(.consumeToken(tok)) == mutModel.apply(.consumeToken(tok)))
+                }
+            }
+            let tok1 = try #require(firstToken)
+            let replayRef = refModel.apply(.consumeToken(tok1))
+            let replayMut = mutModel.apply(.consumeToken(tok1))
+            #expect(replayRef == .dispatch(.rejected(.permitTokenRevokedOrUnknown)))
+            #expect(replayRef == replayMut)
+        }
+
+        // (15) P2-8：RefActiveGesture 的 Equatable 与 Hashable 满足 0.0 == -0.0 => hashValue 相等契约。
+        do {
+            let gid = UUID()
+            let gPos = RefActiveGesture(gestureID: gid, sessionGeneration: 1, connectionEpoch: 1, geometryID: 1, ownerID: Self.ownerA, authorizationSequence: 1, binding: nil, lastPoint: (0.0, -0.0))
+            let gNeg = RefActiveGesture(gestureID: gid, sessionGeneration: 1, connectionEpoch: 1, geometryID: 1, ownerID: Self.ownerA, authorizationSequence: 1, binding: nil, lastPoint: (-0.0, 0.0))
+            #expect(gPos == gNeg)
+            #expect(gPos.hashValue == gNeg.hashValue)
         }
     }
 
-    // MARK: - 2. 64 种子随机交错差分对账（无缺陷主体 0 误报）
+    // MARK: - 2. 64 种子 + seed=1310 永久回归随机交错差分对账（无缺陷主体 0 误报）
 
-    @Test("确定性随机交错差分对账：无缺陷模型在全部种子与模式组合下 0 违规")
+    @Test("确定性随机交错差分对账：无缺陷模型在 FLYN_FUZZ_SEED、64 默认种子及 seed=1310 永久回归种子下 0 违规")
     func cleanModelPassesSeededRandomizedInterleaving() {
-        let seeds = PermitFuzzEnvironment.configuredSeeds(defaultCount: 64)
+        var seeds = PermitFuzzEnvironment.configuredSeeds(defaultCount: 64)
+        // 永久回归护栏：把曾暴露 P1-8 的 seed=1310 固定纳入必跑集合。
+        if !seeds.contains(1310) {
+            seeds.append(1310)
+        }
+
         let configs: [RefModelConfig] = [
             RefModelConfig(authorizationPolicy: .explicitGrantRequired, bindingRequired: false, requiresPresentationEvidence: true),
             RefModelConfig(authorizationPolicy: .authorizedUntilRevoked, bindingRequired: true, requiresPresentationEvidence: false),
@@ -277,67 +493,68 @@ struct ReferencePermitModelTests {
         ]
 
         for (cfgIdx, cfg) in configs.enumerated() {
-            let generator = RandomizedTraceGenerator(config: cfg)
-            let subset = cfgIdx == 0 ? seeds : Array(seeds.prefix(16))
-            for seed in subset {
-                let trace = generator.generateTrace(seed: seed ^ UInt64(cfgIdx + 1), stepCount: 200)
-                if let failure = PermitOracleInvariantChecker.runDifferentialTrace(
+            let generator = RandomizedSymbolicTraceGenerator(config: cfg)
+            for seed in seeds {
+                let steps = generator.generateSteps(seed: seed ^ UInt64(cfgIdx + 1), stepCount: 220)
+                if let failure = SymbolicTraceRunner.runDifferential(
                     config: cfg,
-                    actions: trace,
+                    steps: steps,
                     makeSubject: { MutantPermitModel(config: $0, mutation: nil) }
                 ) {
-                    Issue.record("无缺陷模型在 seed=\(seed) 出现误报：\(failure)")
+                    Issue.record("无缺陷模型在 cfg=\(cfgIdx) seed=\(seed) 出现误报：\(failure)")
                 }
             }
         }
     }
 
-    // MARK: - 3. 10 项强制变异测试 + Delta-Debugging 自动缩减验证
+    // MARK: - 3. 10 项强制变异测试 — 独立不变量真实见证 + 谓词保持型符号缩减（与 FLYN_FUZZ_SEED 解耦）
 
-    @Test("10 项强制变异自检：全部 10 类故意缺陷均被随机交错/反例引擎 100% 捕获并成功自动缩减")
-    func allTenMandatoryMutationsAreCaughtAndShrunk() {
-        let baseConfig = RefModelConfig(
-            deviceID: Self.testDeviceID,
-            initialOwnerID: Self.ownerA,
-            isViewOnly: false,
-            isPermanentlyViewOnly: false,
-            authorizationPolicy: .explicitGrantRequired,
-            bindingRequired: true,
-            requiresPresentationEvidence: true,
-            initialScreenLockState: .unknown(reason: "初始未知")
-        )
-        let probeSeeds = PermitFuzzEnvironment.configuredSeeds(defaultCount: 32)
+    @Test("10 项强制变异自检：全部 10 类故意缺陷均由独立不变量（零差分依赖）直接捕获目标违规并完成无漂移符号缩减")
+    func allTenMandatoryMutationsAreCaughtByStandaloneInvariantsAndShrunk() {
+        // 故意使用固定语料而非 FLYN_FUZZ_SEED，确保 FLYN_FUZZ_SEED=1 等单种子调试不会导致变异测试假失败。
+        let corpusSeeds = PermitFuzzEnvironment.defaultCorpus(count: 64)
+        let candidateConfigs: [(RefModelConfig, UInt64)] = [
+            (
+                RefModelConfig(
+                    deviceID: Self.testDeviceID,
+                    initialOwnerID: Self.ownerA,
+                    isViewOnly: false,
+                    isPermanentlyViewOnly: false,
+                    authorizationPolicy: .explicitGrantRequired,
+                    bindingRequired: true,
+                    requiresPresentationEvidence: true,
+                    initialScreenLockState: .unknown(reason: "初始未知")
+                ),
+                0
+            ),
+            (
+                RefModelConfig(
+                    deviceID: Self.testDeviceID,
+                    initialOwnerID: Self.ownerA,
+                    authorizationPolicy: .authorizedUntilRevoked,
+                    bindingRequired: false,
+                    requiresPresentationEvidence: false,
+                    initialScreenLockState: .unlocked
+                ),
+                777
+            )
+        ]
 
         for mutation in PermitModelMutation.allCases {
-            var caughtTrace: [RefPermitAction]? = nil
+            var caughtSteps: [SymbolicPermitStep]? = nil
             var caughtConfig: RefModelConfig? = nil
             var caughtFailure: PermitVerificationFailure? = nil
 
-            let candidateConfigs: [(RefModelConfig, UInt64)] = [
-                (baseConfig, 0),
-                (
-                    RefModelConfig(
-                        deviceID: Self.testDeviceID,
-                        initialOwnerID: Self.ownerA,
-                        authorizationPolicy: .authorizedUntilRevoked,
-                        bindingRequired: false,
-                        requiresPresentationEvidence: false,
-                        initialScreenLockState: .unlocked
-                    ),
-                    777
-                )
-            ]
-
             outerLoop: for (cfg, seedOffset) in candidateConfigs {
-                let gen = RandomizedTraceGenerator(config: cfg)
-                for seed in probeSeeds {
-                    let trace = gen.generateTrace(seed: seed &+ seedOffset, stepCount: 240)
-                    if let failure = PermitOracleInvariantChecker.runDifferentialTrace(
+                let gen = RandomizedSymbolicTraceGenerator(config: cfg)
+                for seed in corpusSeeds {
+                    let steps = gen.generateSteps(seed: seed &+ seedOffset, stepCount: 240)
+                    if let failure = SymbolicTraceRunner.runStandaloneInvariants(
                         config: cfg,
-                        actions: trace,
+                        steps: steps,
                         makeSubject: { MutantPermitModel(config: $0, mutation: mutation) }
-                    ) {
-                        caughtTrace = trace
+                    ), mutation.matchesStandaloneInvariant(failure.invariant) {
+                        caughtSteps = steps
                         caughtConfig = cfg
                         caughtFailure = failure
                         break outerLoop
@@ -345,44 +562,69 @@ struct ReferencePermitModelTests {
                 }
             }
 
-            #expect(caughtFailure != nil, "机器反例引擎未能捕获强制变异：\(mutation.rawValue)")
-            if let trace = caughtTrace, let cfg = caughtConfig {
-                let shrunk = DeltaDebuggingShrinker.shrink(actions: trace) { subTrace in
-                    PermitOracleInvariantChecker.runDifferentialTrace(
-                        config: cfg,
-                        actions: subTrace,
-                        makeSubject: { MutantPermitModel(config: $0, mutation: mutation) }
-                    )
-                }
-                #expect(shrunk != nil, "变异 \(mutation.rawValue) 缩减失败")
+            #expect(
+                caughtFailure != nil,
+                "独立不变量引擎未在随机符号语料中捕获强制变异 \(mutation.rawValue) 的目标不变量 \(mutation.requiredStandaloneInvariantPrefixes)"
+            )
+
+            if let steps = caughtSteps, let cfg = caughtConfig {
+                let shrunk = DeltaDebuggingShrinker.shrink(
+                    steps: steps,
+                    test: { subSteps in
+                        SymbolicTraceRunner.runStandaloneInvariants(
+                            config: cfg,
+                            steps: subSteps,
+                            makeSubject: { MutantPermitModel(config: $0, mutation: mutation) }
+                        )
+                    },
+                    preservesFailure: { fail in
+                        mutation.matchesStandaloneInvariant(fail.invariant)
+                    }
+                )
+                #expect(shrunk != nil, "变异 \(mutation.rawValue) 符号缩减失败")
                 if let shrunk {
-                    #expect(shrunk.shrunkActions.count <= trace.count)
-                    // 严格因果核对：同一条缩减后的最小反例，在无缺陷主体上必须 100% 通过，在变异主体上必失败！
-                    let cleanCheck = PermitOracleInvariantChecker.runDifferentialTrace(
+                    #expect(shrunk.shrunkSteps.count <= steps.count)
+                    #expect(
+                        mutation.matchesStandaloneInvariant(shrunk.failure.invariant),
+                        "缩减后失败不变量发生漂移（mutation=\(mutation.rawValue), actual=\(shrunk.failure.invariant)）"
+                    )
+                    // 严格因果核对：同一条缩减后的符号反例，在无缺陷主体上独立不变量与差分对账均 100% 通过！
+                    let cleanStandalone = SymbolicTraceRunner.runStandaloneInvariants(
                         config: cfg,
-                        actions: shrunk.shrunkActions,
+                        steps: shrunk.shrunkSteps,
                         makeSubject: { MutantPermitModel(config: $0, mutation: nil) }
                     )
-                    #expect(cleanCheck == nil, "缩减后的最小反例在无缺陷主体上必须通过（mutation=\(mutation.rawValue)），实际：\(String(describing: cleanCheck))")
-                    let mutantCheck = PermitOracleInvariantChecker.runDifferentialTrace(
+                    #expect(cleanStandalone == nil, "缩减后的最小反例在无缺陷主体上必须通过独立不变量检查，实际：\(String(describing: cleanStandalone))")
+                    let cleanDiff = SymbolicTraceRunner.runDifferential(
                         config: cfg,
-                        actions: shrunk.shrunkActions,
+                        steps: shrunk.shrunkSteps,
+                        makeSubject: { MutantPermitModel(config: $0, mutation: nil) }
+                    )
+                    #expect(cleanDiff == nil, "缩减后的最小反例在无缺陷主体上必须通过差分对账，实际：\(String(describing: cleanDiff))")
+
+                    // 在变异主体上必须稳定复现同一目标独立不变量。
+                    let mutantCheck = SymbolicTraceRunner.runStandaloneInvariants(
+                        config: cfg,
+                        steps: shrunk.shrunkSteps,
                         makeSubject: { MutantPermitModel(config: $0, mutation: mutation) }
                     )
-                    #expect(mutantCheck != nil, "缩减后的最小反例必须稳定复现变异 \(mutation.rawValue)")
+                    #expect(
+                        mutantCheck.map { mutation.matchesStandaloneInvariant($0.invariant) } == true,
+                        "缩减后的最小反例必须稳定复现 \(mutation.rawValue) 的目标安全不变量，实际：\(String(describing: mutantCheck))"
+                    )
                 }
             }
         }
     }
 
-    // MARK: - 4. Wing-Gong 短历史线性化校验器正反例自检
+    // MARK: - 4. Wing-Gong 短历史线性化校验器正反例及预算耗尽 .inconclusive 自检（P1-10）
 
-    @Test("短历史线性化校验器：接受合法乱序/并发历史，准确拒绝双消费、撤权后偷发与跨连接泄漏")
-    func linearizabilityCheckerAcceptsValidAndRejectsNonLinearizableHistories() {
+    @Test("短历史线性化校验器：接受合法并发历史，拒绝双消费/撤权偷发/跨连接泄漏，预算耗尽返回 .inconclusive 而非误判 .nonLinearizable")
+    func linearizabilityCheckerAcceptsValidRejectsInvalidAndReportsInconclusiveOnBudget() {
         var (baseModel, conn1) = makeReadyModel()
         let ctx = baseModel.snapshot.currentInputContext()
-        let i1 = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 1, action: .tap(u: 0.2, v: 0.2), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: baseModel.snapshot.nowNanoseconds)
-        let i2 = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 2, action: .tap(u: 0.8, v: 0.8), requiredCapabilityOverride: nil, enqueuedAtNanoseconds: baseModel.snapshot.nowNanoseconds)
+        let i1 = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 1, action: .tap(u: 0.2, v: 0.2), enqueuedAtNanoseconds: baseModel.snapshot.nowNanoseconds)
+        let i2 = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 2, action: .tap(u: 0.8, v: 0.8), enqueuedAtNanoseconds: baseModel.snapshot.nowNanoseconds)
         guard case .issuedToken(.success(let t1)) = baseModel.apply(.issueToken(i1)),
               case .issuedToken(.success(let t2)) = baseModel.apply(.issueToken(i2)) else {
             Issue.record("准备两枚令牌失败")
@@ -404,7 +646,7 @@ struct ReferencePermitModelTests {
         ]
         #expect(LinearizabilityChecker.verify(initialModel: baseModel, history: validRaceHistory) == .linearizable(witnessOrder: [1, 2, 3]))
 
-        // 反例 A：同一枚令牌 T1 被两个并发线程都声称提交成功（双消费）-> 必判不可线性化！
+        // 反例 A：双消费 -> .nonLinearizable
         let doubleConsumeHistory: [ConcurrentHistoryOp] = [
             ConcurrentHistoryOp(id: 1, invokeTimeNs: 10, returnTimeNs: 25, action: .consumeToken(t1), observedOutcome: .dispatch(.committed(commitSequence: 1, sequence: 1, connectionID: conn1))),
             ConcurrentHistoryOp(id: 2, invokeTimeNs: 12, returnTimeNs: 28, action: .consumeToken(t1), observedOutcome: .dispatch(.committed(commitSequence: 2, sequence: 1, connectionID: conn1)))
@@ -413,7 +655,7 @@ struct ReferencePermitModelTests {
             Issue.record("双消费历史必须被判不可线性化")
         }
 
-        // 反例 B：撤权在 t=20 已返回，之后 t=30 才开始调用的 T1 却报告 committed（违反实时偏序）-> 必判不可线性化！
+        // 反例 B：撤权完成后偷发 -> .nonLinearizable
         let postRevokeCommitHistory: [ConcurrentHistoryOp] = [
             ConcurrentHistoryOp(id: 1, invokeTimeNs: 10, returnTimeNs: 20, action: .revokeAuthorization(allowTrustedCancel: false, reason: "撤权"), observedOutcome: .uint64Result(2)),
             ConcurrentHistoryOp(id: 2, invokeTimeNs: 30, returnTimeNs: 40, action: .consumeToken(t1), observedOutcome: .dispatch(.committed(commitSequence: 1, sequence: 1, connectionID: conn1)))
@@ -422,7 +664,7 @@ struct ReferencePermitModelTests {
             Issue.record("撤权完成后的偷发必须被判不可线性化")
         }
 
-        // 反例 C：换连接到 conn2 完成后，T1（E1 令牌）却声称提交到了 conn2（跨连接泄漏）-> 必判不可线性化！
+        // 反例 C：跨连接泄漏 -> .nonLinearizable
         let conn2 = UUID(uuidString: "c0000009-0000-0000-0000-000000000009")!
         let crossConnLeakHistory: [ConcurrentHistoryOp] = [
             ConcurrentHistoryOp(id: 1, invokeTimeNs: 10, returnTimeNs: 20, action: .attachNewConnection(connectionID: conn2), observedOutcome: .uint64Result(2)),
@@ -430,6 +672,53 @@ struct ReferencePermitModelTests {
         ]
         if case .nonLinearizable = LinearizabilityChecker.verify(initialModel: baseModel, history: crossConnLeakHistory) {} else {
             Issue.record("E1 令牌写入 E2 必须被判不可线性化")
+        }
+
+        // P1-10：16 个完全重叠操作的合法历史在预算受限时必须返回 .inconclusive（绝不可伪报 .nonLinearizable）！
+        let (budgetBase, _) = makeReadyModel()
+        let probeIntent = RefInputIntent(
+            intentID: UUID(),
+            context: budgetBase.snapshot.currentInputContext(),
+            gestureID: nil,
+            sequence: 99,
+            action: .tap(u: 0.5, v: 0.5),
+            enqueuedAtNanoseconds: budgetBase.snapshot.nowNanoseconds
+        )
+        var probeModel = budgetBase
+        let expectedIssueOutcome = probeModel.apply(.issueToken(probeIntent))
+        let issueOp = ConcurrentHistoryOp(
+            id: 100,
+            invokeTimeNs: 10,
+            returnTimeNs: 100,
+            action: .issueToken(probeIntent),
+            observedOutcome: expectedIssueOutcome
+        )
+        let clockOps: [ConcurrentHistoryOp] = (1...15).map { idx in
+            ConcurrentHistoryOp(
+                id: idx,
+                invokeTimeNs: 10,
+                returnTimeNs: 100,
+                action: .advanceClock(nanoseconds: 1),
+                observedOutcome: .unit
+            )
+        }
+        // 把必须先执行的 issueOp 放最后，小预算下搜索提前触顶 -> 必须报告 .inconclusive！
+        let budgetedResult = LinearizabilityChecker.verify(
+            initialModel: budgetBase,
+            history: clockOps + [issueOp],
+            maxExploredNodes: 500
+        )
+        if case .inconclusive = budgetedResult {} else {
+            Issue.record("合法历史触及搜索预算上限时必须返回 .inconclusive，实际：\(budgetedResult)")
+        }
+        // 同一逻辑历史换序使见证优先命中 -> 必须报告 .linearizable！
+        let resolvedResult = LinearizabilityChecker.verify(
+            initialModel: budgetBase,
+            history: [issueOp] + clockOps,
+            maxExploredNodes: 500
+        )
+        if case .linearizable = resolvedResult {} else {
+            Issue.record("同一合法历史在见证可达时必须返回 .linearizable，实际：\(resolvedResult)")
         }
     }
 
@@ -452,8 +741,8 @@ struct ReferencePermitModelTests {
             let conn1 = UUID()
             _ = subject.apply(.attachNewConnection(connectionID: conn1))
             _ = subject.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
-            _ = subject.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
-            _ = subject.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: nil))
+            _ = subject.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            _ = subject.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: 0))
 
             let ctx = subject.snapshot.currentInputContext()
             let intent = RefInputIntent(
@@ -462,7 +751,6 @@ struct ReferencePermitModelTests {
                 gestureID: nil,
                 sequence: UInt64(round + 1),
                 action: .tap(u: 0.5, v: 0.5),
-                requiredCapabilityOverride: nil,
                 enqueuedAtNanoseconds: subject.snapshot.nowNanoseconds
             )
             guard case .issuedToken(.success(let token)) = subject.apply(.issueToken(intent)) else {
@@ -470,12 +758,11 @@ struct ReferencePermitModelTests {
                 return
             }
 
-            // 构造对齐此初始状态的独立 ReferencePermitModel（准备完再并发抢同一枚令牌）。
             var initOracle = ReferencePermitModel(config: cfg)
             _ = initOracle.apply(.attachNewConnection(connectionID: conn1))
             _ = initOracle.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
-            _ = initOracle.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
-            _ = initOracle.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: nil))
+            _ = initOracle.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            _ = initOracle.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: 0))
             _ = initOracle.apply(.issueToken(intent))
 
             let workerCount = 8
@@ -530,14 +817,14 @@ struct ReferencePermitModelTests {
             let conn2 = UUID()
             _ = subject.apply(.attachNewConnection(connectionID: conn1))
             _ = subject.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
-            _ = subject.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
-            _ = subject.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: nil))
+            _ = subject.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            _ = subject.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: 0))
 
             var initOracle = ReferencePermitModel(config: cfg)
             _ = initOracle.apply(.attachNewConnection(connectionID: conn1))
             _ = initOracle.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
-            _ = initOracle.apply(.updateControl(ready: true, capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
-            _ = initOracle.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: nil))
+            _ = initOracle.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            _ = initOracle.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: 0))
 
             let ctx = subject.snapshot.currentInputContext()
             var actions: [RefPermitAction] = []
@@ -548,7 +835,6 @@ struct ReferencePermitModelTests {
                     gestureID: nil,
                     sequence: UInt64(round * 10 + idx),
                     action: .tap(u: 0.2 * Double(idx), v: 0.5),
-                    requiredCapabilityOverride: nil,
                     enqueuedAtNanoseconds: subject.snapshot.nowNanoseconds
                 )
                 guard case .issuedToken(.success(let tok)) = subject.apply(.issueToken(intent)) else {

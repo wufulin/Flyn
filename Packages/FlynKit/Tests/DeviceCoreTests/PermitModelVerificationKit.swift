@@ -35,6 +35,12 @@ struct SplitMix64: Sendable {
 }
 
 enum PermitFuzzEnvironment {
+    static func defaultCorpus(count: Int = 64) -> [UInt64] {
+        (0..<max(1, count)).map { idx in
+            UInt64(0xF1A9_2026_0000_0001) &+ UInt64(idx) &* 0x9E37_79B9
+        }
+    }
+
     static func configuredSeeds(defaultCount: Int = 64) -> [UInt64] {
         let env = ProcessInfo.processInfo.environment
         if let rawSeed = env["FLYN_FUZZ_SEED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -47,9 +53,7 @@ enum PermitFuzzEnvironment {
             }
         }
         let rounds = env["FLYN_FUZZ_ROUNDS"].flatMap(Int.init).map { max(1, $0) } ?? defaultCount
-        return (0..<rounds).map { idx in
-            UInt64(0xF1A9_2026_0000_0001) &+ UInt64(idx) &* 0x9E37_79B9
-        }
+        return defaultCorpus(count: rounds)
     }
 }
 
@@ -63,6 +67,14 @@ enum RefScreenLockState: Sendable, Equatable, Hashable {
     var allowsRegularInput: Bool {
         if case .unlocked = self { return true }
         return false
+    }
+
+    var categoryCode: Int {
+        switch self {
+        case .unlocked: return 0
+        case .locked: return 1
+        case .unknown: return 2
+        }
     }
 }
 
@@ -143,17 +155,17 @@ enum RefInputAction: Sendable, Equatable, Hashable {
     }
 }
 
+/// 不可变用户输入意图：不提供任何绕过单项能力校验的 override 字段。
 struct RefInputIntent: Sendable, Equatable, Hashable {
     let intentID: UUID
     let context: RefInputContext
     let gestureID: UUID?
     let sequence: UInt64
     let action: RefInputAction
-    let requiredCapabilityOverride: CapabilityName?
     let enqueuedAtNanoseconds: UInt64
 
-    var effectiveCapability: CapabilityName {
-        requiredCapabilityOverride ?? action.requiredCapability
+    var requiredCapability: CapabilityName {
+        action.requiredCapability
     }
 }
 
@@ -175,6 +187,12 @@ enum RefWriteOutcome: Sendable, Equatable, Hashable {
     case deliveryUnknown(reason: String)
 }
 
+struct RefWriteAttempt: Sendable, Equatable, Hashable {
+    let tokenID: UInt64
+    let outcome: RefWriteOutcome
+    let isCleanupCancel: Bool
+}
+
 enum RefRejectionReason: Error, Sendable, Equatable, Hashable {
     case deviceMismatch
     case viewOnlyBlocked
@@ -194,7 +212,6 @@ enum RefRejectionReason: Error, Sendable, Equatable, Hashable {
     case gestureMismatch
     case outOfBounds
     case duplicateIntent
-    case staleIntent
     case permitCapacityExceeded
     case permitTokenAlreadyConsumed
     case permitTokenRevokedOrUnknown
@@ -267,12 +284,11 @@ struct RefActiveGesture: Sendable, Equatable, Hashable {
         hasher.combine(ownerID)
         hasher.combine(authorizationSequence)
         hasher.combine(binding)
-        hasher.combine(lastPoint.u.bitPattern)
-        hasher.combine(lastPoint.v.bitPattern)
+        hasher.combine(lastPoint.u)
+        hasher.combine(lastPoint.v)
     }
 }
 
-/// 原子提交审计快照：记录该条命令真正落地连接瞬间的完整状态，用于独立不变量核验。
 struct RefCommitAuditSnapshot: Sendable, Equatable, Hashable {
     let stateRevision: UInt64
     let sessionGeneration: UInt64
@@ -290,6 +306,8 @@ struct RefCommitAuditSnapshot: Sendable, Equatable, Hashable {
     let controlReady: Bool
     let bindingSatisfied: Bool
     let presentationSatisfied: Bool
+    let requiresPresentationEvidence: Bool
+    let contextBindingPresent: Bool
     let geometryID: UInt64
     let capabilityAvailable: Bool
     let isCleanupCancel: Bool
@@ -315,9 +333,16 @@ struct RefConnectionLog: Sendable, Equatable, Hashable {
     let connectionID: UUID
     let boundEpoch: UInt64
     var isOpen: Bool
-    var writeAttemptCount: Int
+    var writeAttempts: [RefWriteAttempt]
     var committedRecords: [RefDispatchRecord]
-    var unknownWriteCount: Int
+
+    var writeAttemptCount: Int { writeAttempts.count }
+    var unknownWriteCount: Int {
+        writeAttempts.filter {
+            if case .deliveryUnknown = $0.outcome { return true }
+            return false
+        }.count
+    }
 }
 
 struct RefModelConfig: Sendable, Equatable, Hashable {
@@ -353,7 +378,7 @@ struct RefModelConfig: Sendable, Equatable, Hashable {
         self.requiresPresentationEvidence = requiresPresentationEvidence
         self.initialScreenLockState = initialScreenLockState
         self.maxOutstandingTokens = max(1, maxOutstandingTokens)
-        self.maxTrackedIntentsPerEpoch = max(4, maxTrackedIntentsPerEpoch)
+        self.maxTrackedIntentsPerEpoch = max(1, maxTrackedIntentsPerEpoch)
     }
 }
 
@@ -373,6 +398,7 @@ struct RefModelSnapshot: Sendable, Equatable, Hashable {
     let controlReady: Bool
     let geometryID: UInt64
     let latestFrameID: UInt64?
+    let latestFrameSessionGeneration: UInt64?
     let orientation: VideoOrientation
     let bindingRequired: Bool
     let bindingProofID: UUID?
@@ -386,21 +412,14 @@ struct RefModelSnapshot: Sendable, Equatable, Hashable {
     let nowNanoseconds: UInt64
 
     func semanticallyMatches(_ other: RefModelSnapshot) -> Bool {
-        func lockCategory(_ s: RefScreenLockState) -> Int {
-            switch s {
-            case .unlocked: return 0
-            case .locked: return 1
-            case .unknown: return 2
-            }
-        }
-        return stateRevision == other.stateRevision
+        stateRevision == other.stateRevision
             && deviceID == other.deviceID
             && sessionGeneration == other.sessionGeneration
             && connectionEpoch == other.connectionEpoch
             && activeConnectionID == other.activeConnectionID
             && isViewOnly == other.isViewOnly
             && isPermanentlyViewOnly == other.isPermanentlyViewOnly
-            && lockCategory(screenLockState) == lockCategory(other.screenLockState)
+            && screenLockState.categoryCode == other.screenLockState.categoryCode
             && authorizationState.isAuthorized == other.authorizationState.isAuthorized
             && authorizationState.sequence == other.authorizationState.sequence
             && authorizationState.ownerID == other.authorizationState.ownerID
@@ -410,6 +429,7 @@ struct RefModelSnapshot: Sendable, Equatable, Hashable {
             && controlReady == other.controlReady
             && geometryID == other.geometryID
             && latestFrameID == other.latestFrameID
+            && latestFrameSessionGeneration == other.latestFrameSessionGeneration
             && orientation == other.orientation
             && bindingRequired == other.bindingRequired
             && bindingProofID == other.bindingProofID
@@ -446,7 +466,15 @@ enum RefCleanupCancelTrigger: Sendable, Equatable, Hashable {
     case forbiddenUntrusted
 }
 
+enum RefCleanupCancelOutcome: Sendable, Equatable, Hashable {
+    case skipped
+    case committed
+    case connectionFaulted
+}
+
 /// 驱动参考模型、变异模型及 PR 2 真实状态机的统一动作代数。
+/// 区分安全降级（`disableControl`）与权限提升（`enableControl` / `setBindingProof` / `markRecovered` / `grantAuthorization`），
+/// 全部权限提升动作强制携带非可选的预期会话代次与连接纪元护栏（P1-6）。
 enum RefPermitAction: Sendable, Equatable, Hashable {
     case advanceClock(nanoseconds: UInt64)
     case attachNewConnection(connectionID: UUID)
@@ -460,19 +488,18 @@ enum RefPermitAction: Sendable, Equatable, Hashable {
     case bindSurface(SurfaceBindingKey, allowTrustedCancel: Bool)
     case clearPresentation(clearExpectedBinding: Bool, allowTrustedCancel: Bool)
     case recordPresentation(RefPresentationReceipt)
-    case updateControl(
-        ready: Bool,
-        capabilities: Set<CapabilityName>?,
-        expectedSession: UInt64?,
-        expectedConnectionEpoch: UInt64?
-    )
-    case setBindingProof(RefBindingProof, expectedSession: UInt64?, expectedConnectionEpoch: UInt64?)
+    /// 安全降级：随时可关闭控制或下调能力，无需预期护栏。
+    case disableControl(capabilities: Set<CapabilityName>?)
+    /// 权限提升：必须携带非可选预期会话代次与连接纪元。
+    case enableControl(capabilities: Set<CapabilityName>?, expectedSession: UInt64, expectedConnectionEpoch: UInt64)
+    case setBindingProof(RefBindingProof, expectedSession: UInt64, expectedConnectionEpoch: UInt64)
     case invalidateBinding
+    /// 权限提升：必须携带非可选预期会话代次、连接纪元与授权序号。
     case grantAuthorization(
         ownerID: UUID,
-        expectedSession: UInt64?,
-        expectedConnectionEpoch: UInt64?,
-        expectedAuthSequence: UInt64?
+        expectedSession: UInt64,
+        expectedConnectionEpoch: UInt64,
+        expectedAuthSequence: UInt64
     )
     case revokeAuthorization(allowTrustedCancel: Bool, reason: String)
     case claimOwnership(ownerID: UUID, humanTakeover: Bool)
@@ -480,15 +507,15 @@ enum RefPermitAction: Sendable, Equatable, Hashable {
     case markRecovered(
         controlReady: Bool,
         bindingProof: RefBindingProof?,
-        expectedSession: UInt64?,
-        expectedConnectionEpoch: UInt64?
+        expectedSession: UInt64,
+        expectedConnectionEpoch: UInt64
     )
     case stopMirroring
     case disconnect
     case cancelActiveGesture(channelTrusted: Bool)
     case issueToken(RefInputIntent)
     case consumeToken(RefPermitToken)
-    /// 模拟「令牌已签发、进入提交前发生并发抢占」窗口；用于捕获检验后放锁再写入（TOCTOU）缺陷。
+    /// 模拟「已签发令牌进入提交前发生并发抢占」窗口；参考与变异模型均执行同一抢占事件，仅 TOCTOU 变异体会在抢占后不复检直接写入。
     case consumeTokenWithInterleavedPreemption(RefPermitToken, preemption: RefPreemptionEvent)
 }
 
@@ -509,7 +536,7 @@ enum RefActionOutcome: Sendable, Equatable, Hashable {
     case dispatch(RefDispatchResult)
 }
 
-// MARK: - 3. 统一可插拔测试主体协议（PR 1 接参考/变异模型，PR 2 接真实 DevicePermitStateMachine）
+// MARK: - 3. 统一可插拔测试主体协议
 
 protocol PermitModelSubject: Sendable {
     var snapshot: RefModelSnapshot { get }
@@ -518,21 +545,51 @@ protocol PermitModelSubject: Sendable {
     mutating func apply(_ action: RefPermitAction) -> RefActionOutcome
 }
 
+private enum RefTokenDiagnosticState: Sendable, Equatable, Hashable {
+    case consumed
+    case rejectedOnCommit
+    case revokedByTransition
+    case deliveryUnknown
+}
+
+private struct IntentEpochKey: Sendable, Equatable, Hashable {
+    var gen: UInt64
+    var conn: UInt64
+    var auth: UInt64
+    var geo: UInt64
+}
+
+/// 256 条固定容量纯诊断历史环（不参与安全放行判定，参考与受测模型一致）。
+private struct BoundedTokenDiagnosticRing: Sendable, Equatable, Hashable {
+    static let capacity = 256
+    private var entries: [UInt64: RefTokenDiagnosticState] = [:]
+    private var order: [UInt64] = []
+
+    mutating func record(_ tokenID: UInt64, state: RefTokenDiagnosticState) {
+        if entries[tokenID] == nil {
+            order.append(tokenID)
+            if order.count > Self.capacity {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+        entries[tokenID] = state
+    }
+
+    func lookup(_ tokenID: UInt64) -> RefTokenDiagnosticState? {
+        entries[tokenID]
+    }
+}
+
 // MARK: - 4. 独立纯值参考状态机（ReferencePermitModel — 规范真相源，零生产代码复用）
 
 struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
-    private enum TokenTerminalState: Sendable, Equatable, Hashable {
-        case consumed
-        case rejectedOnCommit
-        case revokedByTransition
-        case deliveryUnknown
-    }
-
     private let config: RefModelConfig
     private var stateRevision: UInt64 = 1
     private var nowNanoseconds: UInt64 = 10_000_000_000
     private var sessionGeneration: UInt64 = 1
     private var connectionEpoch: UInt64 = 0
+    private var hasEverAttachedConnection: Bool = false
     private var activeConnectionID: UUID? = nil
     private var connections: [UUID: RefConnectionLog] = [:]
     private var nextWriteOutcome: RefWriteOutcome = .committed
@@ -547,6 +604,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var capabilities: Set<CapabilityName>
     private var geometryID: UInt64 = 0
     private var latestFrameID: UInt64? = nil
+    private var latestFrameSessionGeneration: UInt64? = nil
     private var latestSourceSize: PixelSize = PixelSize(width: 0, height: 0)
     private var latestOrientation: VideoOrientation = .unknown
     private var bindingProof: RefBindingProof? = nil
@@ -557,19 +615,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var activeGesture: RefActiveGesture? = nil
     private var nextTokenID: UInt64 = 1
     private var outstandingTokens: [UInt64: RefPermitToken] = [:]
-    private var recentTokenDiagnostics: [UInt64: TokenTerminalState] = [:]
-    private var recentTokenOrder: [UInt64] = []
+    private var tokenDiagnostics = BoundedTokenDiagnosticRing()
 
-    private struct IntentEpochKey: Sendable, Equatable, Hashable {
-        var gen: UInt64
-        var conn: UInt64
-        var auth: UInt64
-        var geo: UInt64
-    }
-
-    private var issuedIntentEpoch: IntentEpochKey = IntentEpochKey(gen: 1, conn: 0, auth: 0, geo: 0)
-    private var issuedIntentTimestamps: [UUID: UInt64] = [:]
-    private var intentDedupFloorNs: UInt64 = 0
+    private var issuedIntentEpoch: IntentEpochKey
+    private var issuedIntentIDs: Set<UUID> = []
 
     private var commitSequence: UInt64 = 0
     private var committedLog: [RefDispatchRecord] = []
@@ -610,6 +659,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             controlReady: controlReady,
             geometryID: geometryID,
             latestFrameID: latestFrameID,
+            latestFrameSessionGeneration: latestFrameSessionGeneration,
             orientation: latestOrientation,
             bindingRequired: config.bindingRequired,
             bindingProofID: bindingProof?.proofID,
@@ -634,10 +684,12 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .unit
 
         case .attachNewConnection(let connectionID):
-            // 不可重绑定约束：已存在过的 connectionID 绝不允许重新打开！
+            // 不可重绑定（INV-7）：曾用过的 connectionID 绝不可重新打开。
             if connections[connectionID] != nil {
                 return .uint64Result(connectionEpoch)
             }
+            let isReconnect = hasEverAttachedConnection
+            hasEverAttachedConnection = true
             closeActiveConnectionLocked()
             connectionEpoch &+= 1
             activeConnectionID = connectionID
@@ -645,10 +697,16 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 connectionID: connectionID,
                 boundEpoch: connectionEpoch,
                 isOpen: true,
-                writeAttemptCount: 0,
-                committedRecords: [],
-                unknownWriteCount: 0
+                writeAttempts: [],
+                committedRecords: []
             )
+            // P1-5：新连接绝不继承旧连接的 controlReady 或 bindingProof；重连后须重新核对新画面与授权。
+            controlReady = false
+            bindingProof = nil
+            if isReconnect {
+                requiresFreshFrameForControl = true
+                revokeAuthorizationLocked(reason: "新控制连接需重新核对与授权")
+            }
             purgeOutstandingTokens(reason: .revokedByTransition)
             activeGesture = nil
             syncIntentDedupEpochIfChanged()
@@ -657,10 +715,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .detachConnection(let allowTrustedCancel, _):
             if allowTrustedCancel {
-                attemptCleanupTouchCancel(trigger: .explicitCancel)
+                _ = attemptCleanupTouchCancel(trigger: .explicitCancel)
             }
             closeActiveConnectionLocked()
             connectionEpoch &+= 1
+            controlReady = false
+            bindingProof = nil
+            revokeAuthorizationLocked(reason: "控制连接已断开")
             purgeOutstandingTokens(reason: .revokedByTransition)
             activeGesture = nil
             syncIntentDedupEpochIfChanged()
@@ -674,10 +735,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         case .setScreenLock(let newLockState):
             screenLockState = newLockState
             if !newLockState.allowsRegularInput {
-                // 锁屏或状态不明：严禁发送 touchCancel，立刻撤权并清空令牌与手势。
+                // 锁屏或状态不明：严禁发 touchCancel；若存在未闭合远端手势则关闭受污染连接（P1-8）。
+                abandonActiveGestureUntrustedIfPresent()
                 revokeAuthorizationLocked(reason: "锁屏或状态不明")
                 purgeOutstandingTokens(reason: .revokedByTransition)
-                activeGesture = nil
             }
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
@@ -688,13 +749,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 return .boolResult(false)
             }
             if enableViewOnly {
+                abandonActiveGestureUntrustedIfPresent()
                 isViewOnly = true
                 sessionGeneration &+= 1
                 controlReady = false
                 capabilities = capabilities.intersection([.video, .capture])
                 revokeAuthorizationLocked(reason: "仅投屏")
                 purgeOutstandingTokens(reason: .revokedByTransition)
-                activeGesture = nil
                 syncIntentDedupEpochIfChanged()
                 stateRevision &+= 1
                 return .boolResult(true)
@@ -705,23 +766,34 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             }
 
         case .acceptFrame(let frameSessionGen, let frameID, let orientation, let sourceSize):
-            guard frameSessionGen == sessionGeneration else {
+            guard frameSessionGen == sessionGeneration, frameID > 0 else {
                 return .boolResult(false)
             }
-            if let prevID = latestFrameID, frameID < prevID {
+            // P2-4：仅在同一会话代次内拒绝倒退帧号，新会话代次首帧可从 1 起算。
+            if latestFrameSessionGeneration == sessionGeneration,
+               let prevID = latestFrameID,
+               frameID < prevID {
                 return .boolResult(false)
             }
-            let geometryChanged = (latestFrameID == nil)
+            let geometryChanged = (latestFrameSessionGeneration != sessionGeneration)
+                || (latestFrameID == nil)
+                || videoInputFrozen
+                || requiresFreshFrameForControl
                 || (latestSourceSize != sourceSize)
                 || (latestOrientation != orientation)
             if geometryChanged {
-                attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze)
+                let cancelRes = attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze)
+                if cancelRes != .committed {
+                    abandonActiveGestureUntrustedIfPresent()
+                } else {
+                    activeGesture = nil
+                }
                 activePresentation = nil
-                activeGesture = nil
                 purgeOutstandingTokens(reason: .revokedByTransition)
                 geometryID &+= 1
             }
             latestFrameID = frameID
+            latestFrameSessionGeneration = sessionGeneration
             latestSourceSize = sourceSize
             latestOrientation = orientation
             videoReady = true
@@ -735,23 +807,26 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .freezeVideoForRotation(let allowTrustedCancel):
             if allowTrustedCancel {
-                attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze)
+                let res = attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             if !isViewOnly {
                 videoInputFrozen = true
             }
             activePresentation = nil
-            activeGesture = nil
             purgeOutstandingTokens(reason: .revokedByTransition)
+            syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .unit
 
         case .videoInterrupted:
+            abandonActiveGestureUntrustedIfPresent()
             videoReady = false
             activePresentation = nil
             revokeAuthorizationLocked(reason: "视频中断")
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .unit
@@ -759,20 +834,25 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         case .bindSurface(let binding, let allowTrustedCancel):
             guard binding.deviceID == config.deviceID else { return .boolResult(false) }
             if allowTrustedCancel {
-                attemptCleanupTouchCancel(trigger: .surfaceRebind)
+                let res = attemptCleanupTouchCancel(trigger: .surfaceRebind)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             expectedSurfaceBinding = binding
             activePresentation = nil
             revokeAuthorizationLocked(reason: "画布重绑")
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .boolResult(true)
 
         case .clearPresentation(let clearExpectedBinding, let allowTrustedCancel):
             if allowTrustedCancel {
-                attemptCleanupTouchCancel(trigger: .surfaceRebind)
+                let res = attemptCleanupTouchCancel(trigger: .surfaceRebind)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             activePresentation = nil
             if clearExpectedBinding {
@@ -780,16 +860,20 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             }
             revokeAuthorizationLocked(reason: "呈现凭据清空")
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .boolResult(true)
 
         case .recordPresentation(let receipt):
+            // P2-3：必须匹配已接收的真实帧范围（frameID > 0 && frameID <= latestFrameID），拒绝虚构未来帧号。
             guard let expected = expectedSurfaceBinding,
                   receipt.binding == expected,
                   receipt.binding.deviceID == config.deviceID,
                   receipt.sessionGeneration == sessionGeneration,
+                  latestFrameSessionGeneration == sessionGeneration,
+                  let currentFrameID = latestFrameID,
+                  receipt.frameID > 0,
+                  receipt.frameID <= currentFrameID,
                   videoReady,
                   !videoInputFrozen,
                   geometryID != 0,
@@ -812,48 +896,73 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             stateRevision &+= 1
             return .boolResult(true)
 
-        case .updateControl(let ready, let newCaps, let expectedSession, let expectedConnEpoch):
-            if let expectedSession, expectedSession != sessionGeneration {
-                return .boolResult(false)
+        case .disableControl(let newCaps):
+            if let newCaps {
+                let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
+                if willDropDrag {
+                    let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped)
+                    if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                }
+                capabilities = isViewOnly ? newCaps.intersection([.video, .capture]) : newCaps
             }
-            if let expectedConnEpoch, expectedConnEpoch != connectionEpoch {
-                return .boolResult(false)
-            }
-            if isViewOnly {
-                controlReady = false
+            abandonActiveGestureUntrustedIfPresent()
+            controlReady = false
+            revokeAuthorizationLocked(reason: "控制已关闭")
+            purgeOutstandingTokens(reason: .revokedByTransition)
+            syncIntentDedupEpochIfChanged()
+            stateRevision &+= 1
+            return .boolResult(true)
+
+        case .enableControl(let newCaps, let expectedSession, let expectedConnEpoch):
+            guard expectedSession == sessionGeneration,
+                  expectedConnEpoch == connectionEpoch,
+                  !isViewOnly,
+                  isActiveConnectionOpen else {
                 return .boolResult(false)
             }
             if let newCaps {
-                let hadDrag = capabilities.contains(.drag)
-                let willDropDrag = hadDrag && !newCaps.contains(.drag)
+                let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
                 if willDropDrag {
-                    attemptCleanupTouchCancel(trigger: .dragCapabilityDropped)
-                    activeGesture = nil
+                    let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped)
+                    if res == .connectionFaulted {
+                        // P2-5：清理取消触发写入故障后绝不能再把 controlReady 写回 true！
+                        capabilities = newCaps
+                        controlReady = false
+                        activeGesture = nil
+                        purgeOutstandingTokens(reason: .revokedByTransition)
+                        syncIntentDedupEpochIfChanged()
+                        stateRevision &+= 1
+                        return .boolResult(false)
+                    } else if res != .committed {
+                        abandonActiveGestureUntrustedIfPresent()
+                        if !isActiveConnectionOpen {
+                            capabilities = newCaps
+                            controlReady = false
+                            purgeOutstandingTokens(reason: .revokedByTransition)
+                            syncIntentDedupEpochIfChanged()
+                            stateRevision &+= 1
+                            return .boolResult(false)
+                        }
+                    } else {
+                        activeGesture = nil
+                    }
                 }
                 capabilities = newCaps
             }
-            if ready && requiresFreshFrameForControl {
+            if requiresFreshFrameForControl {
                 controlReady = false
             } else {
-                controlReady = ready
+                controlReady = true
             }
-            if !controlReady {
-                revokeAuthorizationLocked(reason: "控制未就绪")
-                purgeOutstandingTokens(reason: .revokedByTransition)
-                activeGesture = nil
-            } else {
-                // 能力变更也可能使既有在途令牌失效，保守清空未消费令牌。
-                purgeOutstandingTokens(reason: .revokedByTransition)
-            }
+            purgeOutstandingTokens(reason: .revokedByTransition)
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .boolResult(true)
 
         case .setBindingProof(let proof, let expectedSession, let expectedConnEpoch):
-            if let expectedSession, expectedSession != sessionGeneration {
-                return .boolResult(false)
-            }
-            if let expectedConnEpoch, expectedConnEpoch != connectionEpoch {
+            guard expectedSession == sessionGeneration,
+                  expectedConnEpoch == connectionEpoch,
+                  isActiveConnectionOpen else {
                 return .boolResult(false)
             }
             bindingProof = proof
@@ -862,28 +971,22 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .boolResult(true)
 
         case .invalidateBinding:
+            abandonActiveGestureUntrustedIfPresent()
             bindingProof = nil
             sessionGeneration &+= 1
             activePresentation = nil
             controlReady = false
             revokeAuthorizationLocked(reason: "同机证明失效")
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .unit
 
         case .grantAuthorization(let ownerID, let expectedSession, let expectedConnEpoch, let expectedAuthSeq):
-            if let expectedSession, expectedSession != sessionGeneration {
-                return .optionalUInt64Result(nil)
-            }
-            if let expectedConnEpoch, expectedConnEpoch != connectionEpoch {
-                return .optionalUInt64Result(nil)
-            }
-            if let expectedAuthSeq, expectedAuthSeq != authorizationState.sequence {
-                return .optionalUInt64Result(nil)
-            }
-            guard !isViewOnly,
+            guard expectedSession == sessionGeneration,
+                  expectedConnEpoch == connectionEpoch,
+                  expectedAuthSeq == authorizationState.sequence,
+                  !isViewOnly,
                   !config.isPermanentlyViewOnly,
                   screenLockState.allowsRegularInput,
                   videoReady,
@@ -903,53 +1006,57 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                     return .optionalUInt64Result(nil)
                 }
             }
+            if activeGesture != nil {
+                let res = attemptCleanupTouchCancel(trigger: .ownerTakeover)
+                if res != .committed {
+                    abandonActiveGestureUntrustedIfPresent()
+                    revokeAuthorizationLocked(reason: "重新授权前未能可信结束手势")
+                    purgeOutstandingTokens(reason: .revokedByTransition)
+                    syncIntentDedupEpochIfChanged()
+                    stateRevision &+= 1
+                    return .optionalUInt64Result(nil)
+                }
+                activeGesture = nil
+            }
             let nextSeq = authorizationState.sequence &+ 1
             authorizationState = .authorized(sequence: nextSeq, ownerID: ownerID)
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .optionalUInt64Result(nextSeq)
 
         case .revokeAuthorization(let allowTrustedCancel, let reason):
             if allowTrustedCancel {
-                attemptCleanupTouchCancel(trigger: .targetSwitchOrFocusLoss)
+                let res = attemptCleanupTouchCancel(trigger: .targetSwitchOrFocusLoss)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             revokeAuthorizationLocked(reason: reason)
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .uint64Result(authorizationState.sequence)
 
         case .claimOwnership(let newOwnerID, let humanTakeover):
-            if authorizationState.ownerID == newOwnerID && authorizationState.isAuthorized {
+            if authorizationState.ownerID == newOwnerID && authorizationState.isAuthorized && !humanTakeover {
                 return .uint64Result(authorizationState.sequence)
             }
-            attemptCleanupTouchCancel(trigger: .ownerTakeover)
+            let res = attemptCleanupTouchCancel(trigger: .ownerTakeover)
+            if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
             let nextSeq = authorizationState.sequence &+ 1
-            if humanTakeover {
-                // 先撤权清空再按策略处理：在明确授权态下切到新操作者（如果当前处于已授权态且非只读/未锁屏），
-                // 若当前已撤权则保持撤权不偷渡授权。
-                if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput {
-                    authorizationState = .authorized(sequence: nextSeq &+ 1, ownerID: newOwnerID)
-                } else {
-                    authorizationState = .revoked(sequence: nextSeq, reason: "人工接管撤权")
-                }
+            if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput && isActiveConnectionOpen {
+                authorizationState = .authorized(sequence: humanTakeover ? (nextSeq &+ 1) : nextSeq, ownerID: newOwnerID)
             } else {
-                if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput {
-                    authorizationState = .authorized(sequence: nextSeq, ownerID: newOwnerID)
-                } else {
-                    authorizationState = .revoked(sequence: nextSeq, reason: "所有权切换撤权")
-                }
+                authorizationState = .revoked(sequence: nextSeq, reason: humanTakeover ? "人工接管撤权" : "所有权切换撤权")
             }
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .uint64Result(authorizationState.sequence)
 
         case .invalidateSessionAndBeginReconnect(let keepVideoFrozen):
+            abandonActiveGestureUntrustedIfPresent()
             sessionGeneration &+= 1
             bindingProof = nil
             activePresentation = nil
@@ -958,30 +1065,39 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             controlReady = false
             if !keepVideoFrozen {
                 latestFrameID = nil
+                latestFrameSessionGeneration = nil
                 geometryID = 0
             }
             revokeAuthorizationLocked(reason: "会话重建")
             purgeOutstandingTokens(reason: .revokedByTransition)
-            activeGesture = nil
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .uint64Result(sessionGeneration)
 
         case .markRecovered(let wantsControlReady, let newProof, let expectedSession, let expectedConnEpoch):
-            if let expectedSession, expectedSession != sessionGeneration {
-                return .boolResult(false)
-            }
-            if let expectedConnEpoch, expectedConnEpoch != connectionEpoch {
+            guard expectedSession == sessionGeneration,
+                  expectedConnEpoch == connectionEpoch,
+                  isActiveConnectionOpen else {
                 return .boolResult(false)
             }
             if let newProof {
                 bindingProof = newProof
             }
-            if !isViewOnly && wantsControlReady && !requiresFreshFrameForControl {
+            if !wantsControlReady || isViewOnly {
+                if controlReady {
+                    abandonActiveGestureUntrustedIfPresent()
+                    revokeAuthorizationLocked(reason: "恢复态未开放控制")
+                }
+                controlReady = false
+            } else if !requiresFreshFrameForControl {
                 if !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true) {
                     controlReady = true
+                } else {
+                    controlReady = false
                 }
             }
+            purgeOutstandingTokens(reason: .revokedByTransition)
+            syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .boolResult(true)
 
@@ -992,6 +1108,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             bindingProof = nil
             activePresentation = nil
             latestFrameID = nil
+            latestFrameSessionGeneration = nil
             geometryID = 0
             videoReady = false
             videoInputFrozen = false
@@ -1022,10 +1139,14 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .cancelActiveGesture(let channelTrusted):
             if channelTrusted {
-                attemptCleanupTouchCancel(trigger: .explicitCancel)
+                let res = attemptCleanupTouchCancel(trigger: .explicitCancel)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                // P1-8：未可信发送取消却存在活跃手势时，远端指头态不明 -> 必须关闭受污染连接并递增纪元！
+                abandonActiveGestureUntrustedIfPresent()
             }
-            activeGesture = nil
             purgeOutstandingTokens(reason: .revokedByTransition)
+            syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .unit
 
@@ -1036,13 +1157,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .dispatch(consumeAndCommitLocked(token: token))
 
         case .consumeTokenWithInterleavedPreemption(let token, let preemption):
-            // 原子参考模型中：抢占若发生在提交前，提交必须看到抢占后的新状态并拒绝。
+            // 原子参考语义：抢占事件严格发生在原子提交之前，提交必须看到新状态并拒绝。
             applyPreemption(preemption)
             return .dispatch(consumeAndCommitLocked(token: token))
         }
     }
 
-    // MARK: - 独立参考模型内部规则（单源纯值规格）
+    // MARK: - 独立参考模型内部规则
 
     private var isActiveConnectionOpen: Bool {
         guard let id = activeConnectionID, let log = connections[id] else { return false }
@@ -1070,25 +1191,26 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         activeConnectionID = nil
     }
 
+    /// 当远端存在未以 `.committed` 释放的活跃手势而必须放弃时，该物理连接指针状态已脏 -> fail-closed 立即关闭并递增连接纪元。
+    private mutating func abandonActiveGestureUntrustedIfPresent() {
+        guard activeGesture != nil else { return }
+        activeGesture = nil
+        if isActiveConnectionOpen {
+            closeActiveConnectionLocked()
+            connectionEpoch &+= 1
+            controlReady = false
+            bindingProof = nil
+        }
+    }
+
     private mutating func revokeAuthorizationLocked(reason: String) {
         let nextSeq = authorizationState.sequence &+ 1
         authorizationState = .revoked(sequence: nextSeq, reason: reason)
     }
 
-    private mutating func recordTokenDiagnostic(_ tokenID: UInt64, state: TokenTerminalState) {
-        if recentTokenDiagnostics[tokenID] == nil {
-            recentTokenOrder.append(tokenID)
-            if recentTokenOrder.count > 256 {
-                let evicted = recentTokenOrder.removeFirst()
-                recentTokenDiagnostics.removeValue(forKey: evicted)
-            }
-        }
-        recentTokenDiagnostics[tokenID] = state
-    }
-
-    private mutating func purgeOutstandingTokens(reason: TokenTerminalState) {
+    private mutating func purgeOutstandingTokens(reason: RefTokenDiagnosticState) {
         for tokenID in outstandingTokens.keys {
-            recordTokenDiagnostic(tokenID, state: reason)
+            tokenDiagnostics.record(tokenID, state: reason)
         }
         outstandingTokens.removeAll(keepingCapacity: false)
     }
@@ -1097,8 +1219,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         let current = IntentEpochKey(gen: sessionGeneration, conn: connectionEpoch, auth: authorizationState.sequence, geo: geometryID)
         if current != issuedIntentEpoch {
             issuedIntentEpoch = current
-            issuedIntentTimestamps.removeAll(keepingCapacity: false)
-            intentDedupFloorNs = 0
+            issuedIntentIDs.removeAll(keepingCapacity: false)
         }
     }
 
@@ -1122,43 +1243,28 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         context: RefInputContext,
         bindingProofID: UUID?,
         gestureID: UUID?,
-        action: RefInputAction,
-        requiredCapability: CapabilityName
+        action: RefInputAction
     ) -> RefRejectionReason? {
-        if context.deviceID != config.deviceID {
-            return .deviceMismatch
-        }
-        if isViewOnly {
-            return .viewOnlyBlocked
-        }
-        if !screenLockState.allowsRegularInput {
-            return .screenLocked
-        }
-        if context.sessionGeneration != sessionGeneration {
-            return .staleSession
-        }
+        if context.deviceID != config.deviceID { return .deviceMismatch }
+        if isViewOnly { return .viewOnlyBlocked }
+        if !screenLockState.allowsRegularInput { return .screenLocked }
+        if context.sessionGeneration != sessionGeneration { return .staleSession }
         guard let connID = activeConnectionID,
               let conn = connections[connID],
               conn.isOpen,
               conn.boundEpoch == connectionEpoch else {
             return .transportDisconnected
         }
-        if context.connectionEpoch != connectionEpoch {
-            return .staleConnectionEpoch
-        }
+        if context.connectionEpoch != connectionEpoch { return .staleConnectionEpoch }
         guard case .authorized(let authSeq, let activeOwnerID) = authorizationState,
               context.authorizationSequence == authSeq else {
             return .unauthorizedOrRevoked
         }
-        if activeOwnerID != context.ownerID {
-            return .ownerMismatch
-        }
+        if activeOwnerID != context.ownerID { return .ownerMismatch }
         if !videoReady || videoInputFrozen || requiresFreshFrameForControl || latestFrameID == nil {
             return .videoNotReady
         }
-        if !controlReady {
-            return .controlNotReady
-        }
+        if !controlReady { return .controlNotReady }
         if config.bindingRequired {
             guard let proof = bindingProof, proof.isValid(at: nowNanoseconds) else {
                 return .bindingMissingOrExpired
@@ -1167,20 +1273,19 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 return .bindingMissingOrExpired
             }
         }
-        if !capabilities.contains(requiredCapability) {
-            return .capabilityUnavailable(requiredCapability)
+        let requiredCap = action.requiredCapability
+        if !capabilities.contains(requiredCap) {
+            return .capabilityUnavailable(requiredCap)
         }
         if geometryID == 0 || !latestOrientation.isKnown || !latestSourceSize.isValid {
             return .unknownGeometry
         }
-        if context.geometryID != geometryID {
-            return .geometryMismatch
-        }
+        if context.geometryID != geometryID { return .geometryMismatch }
         if config.requiresPresentationEvidence {
-            guard isPresentationValid else {
-                return .presentationPendingOrMismatch
-            }
-            if let ctxBinding = context.binding, ctxBinding != activePresentation?.binding {
+            // P2-3：启用呈现门禁时，context.binding 不得为 nil，且必须严格等于当前有效呈现绑定。
+            guard isPresentationValid,
+                  let ctxBinding = context.binding,
+                  ctxBinding == activePresentation?.binding else {
                 return .presentationPendingOrMismatch
             }
         } else if let ctxBinding = context.binding, let activePres = activePresentation, ctxBinding != activePres.binding {
@@ -1211,9 +1316,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         case .tap, .hold, .home, .back, .keyDown, .commitText:
             break
         }
-        if !action.isPointStrictlyInBounds {
-            return .outOfBounds
-        }
+        if !action.isPointStrictlyInBounds { return .outOfBounds }
         return nil
     }
 
@@ -1224,34 +1327,20 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             context: intent.context,
             bindingProofID: bindingProof?.proofID,
             gestureID: intent.gestureID,
-            action: intent.action,
-            requiredCapability: intent.effectiveCapability
+            action: intent.action
         ) {
             return .failure(rejection)
         }
 
-        if intent.enqueuedAtNanoseconds < intentDedupFloorNs {
-            return .failure(.staleIntent)
-        }
-        if issuedIntentTimestamps[intent.intentID] != nil {
+        // P1-9：同纪元严格防重，绝不依赖调用方时间戳做静默淘汰；达上限 fail-closed 要求刷新纪元。
+        if issuedIntentIDs.contains(intent.intentID) {
             return .failure(.duplicateIntent)
         }
         if outstandingTokens.count >= config.maxOutstandingTokens {
             return .failure(.permitCapacityExceeded)
         }
-        if issuedIntentTimestamps.count >= config.maxTrackedIntentsPerEpoch {
-            let sortedTimes = issuedIntentTimestamps.values.sorted()
-            if let minTs = sortedTimes.first, let maxTs = sortedTimes.last, minTs < maxTs {
-                let cutoff = sortedTimes[sortedTimes.count / 2]
-                let strictCutoff = cutoff < maxTs ? cutoff : minTs
-                intentDedupFloorNs = strictCutoff &+ 1
-                issuedIntentTimestamps = issuedIntentTimestamps.filter { $0.value > strictCutoff }
-                if intent.enqueuedAtNanoseconds < intentDedupFloorNs {
-                    return .failure(.staleIntent)
-                }
-            } else {
-                return .failure(.permitCapacityExceeded)
-            }
+        if issuedIntentIDs.count >= config.maxTrackedIntentsPerEpoch {
+            return .failure(.permitCapacityExceeded)
         }
 
         let tokenID = nextTokenID
@@ -1263,11 +1352,11 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             bindingProofID: bindingProof?.proofID,
             gestureID: intent.gestureID,
             action: intent.action,
-            requiredCapability: intent.effectiveCapability,
+            requiredCapability: intent.requiredCapability,
             sequence: intent.sequence,
             issuedAtNanoseconds: nowNanoseconds
         )
-        issuedIntentTimestamps[intent.intentID] = intent.enqueuedAtNanoseconds
+        issuedIntentIDs.insert(intent.intentID)
         outstandingTokens[tokenID] = token
         stateRevision &+= 1
         return .success(token)
@@ -1277,10 +1366,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         if token.context.deviceID != config.deviceID {
             return .rejected(.deviceMismatch)
         }
-        // Burn-Before-Verify：先原子取出并销毁，杜绝被拒令牌复活（P1-1）。
+        // Burn-Before-Verify：先原子取出并永久销毁，杜绝被拒令牌复活。
         guard let stored = outstandingTokens.removeValue(forKey: token.tokenID),
               stored == token else {
-            if let diag = recentTokenDiagnostics[token.tokenID], diag == .consumed || diag == .deliveryUnknown {
+            if let diag = tokenDiagnostics.lookup(token.tokenID), diag == .consumed || diag == .deliveryUnknown {
                 return .rejected(.permitTokenAlreadyConsumed)
             }
             return .rejected(.permitTokenRevokedOrUnknown)
@@ -1290,28 +1379,27 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             context: token.context,
             bindingProofID: token.bindingProofID,
             gestureID: token.gestureID,
-            action: token.action,
-            requiredCapability: token.requiredCapability
+            action: token.action
         ) {
-            recordTokenDiagnostic(token.tokenID, state: .rejectedOnCommit)
+            tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
             stateRevision &+= 1
             return .rejected(rejection)
         }
 
         guard let connID = activeConnectionID, var conn = connections[connID] else {
-            recordTokenDiagnostic(token.tokenID, state: .rejectedOnCommit)
+            tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
             stateRevision &+= 1
             return .rejected(.transportDisconnected)
         }
 
         let writeOutcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttemptCount += 1
+        conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: writeOutcome, isCleanupCancel: false))
 
         switch writeOutcome {
         case .committed:
             commitSequence &+= 1
-            let audit = makeAuditSnapshot(conn: conn, capability: token.requiredCapability, isCleanupCancel: false)
+            let audit = makeAuditSnapshot(conn: conn, action: token.action, context: token.context, isCleanupCancel: false)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: token.tokenID,
@@ -1330,35 +1418,35 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             conn.committedRecords.append(record)
             connections[connID] = conn
             committedLog.append(record)
-            recordTokenDiagnostic(token.tokenID, state: .consumed)
+            tokenDiagnostics.record(token.tokenID, state: .consumed)
             commitGestureTransition(token: token)
             stateRevision &+= 1
             return .committed(commitSequence: commitSequence, sequence: token.sequence, connectionID: connID)
 
         case .notSent:
-            // 明确 0 字节发送：连接不可用时关闭并推进连接纪元。
-            conn.isOpen = false
-            connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            activeGesture = nil
-            purgeOutstandingTokens(reason: .revokedByTransition)
-            recordTokenDiagnostic(token.tokenID, state: .rejectedOnCommit)
-            syncIntentDedupEpochIfChanged()
-            stateRevision &+= 1
-            return .rejected(.transportDisconnected)
-
-        case .deliveryUnknown(let reason):
-            // 结果未知：立即关闭连接、递增连接纪元、清空全部待消费令牌与手势、控制置 fault，严禁自动重试！
-            conn.unknownWriteCount += 1
             conn.isOpen = false
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
             controlReady = false
+            bindingProof = nil
             activeGesture = nil
             purgeOutstandingTokens(reason: .revokedByTransition)
-            recordTokenDiagnostic(token.tokenID, state: .deliveryUnknown)
+            tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
+            syncIntentDedupEpochIfChanged()
+            stateRevision &+= 1
+            return .rejected(.transportDisconnected)
+
+        case .deliveryUnknown(let reason):
+            conn.isOpen = false
+            connections[connID] = conn
+            activeConnectionID = nil
+            connectionEpoch &+= 1
+            controlReady = false
+            bindingProof = nil
+            activeGesture = nil
+            purgeOutstandingTokens(reason: .revokedByTransition)
+            tokenDiagnostics.record(token.tokenID, state: .deliveryUnknown)
             syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .deliveryUnknown(sequence: token.sequence, connectionID: connID, reason: reason)
@@ -1402,9 +1490,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         }
     }
 
-    /// 独立的清理取消语义（P1-5）：仍走统一一次性令牌与连接写入，但不受 `.drag` 能力刚被撤销的阻塞；
-    /// 遇只读、锁屏/未知、同机绑定失效、连接断开/换代时严格禁止发送。
-    private mutating func attemptCleanupTouchCancel(trigger: RefCleanupCancelTrigger) {
+    private mutating func attemptCleanupTouchCancel(trigger: RefCleanupCancelTrigger) -> RefCleanupCancelOutcome {
         guard trigger != .forbiddenUntrusted,
               let gesture = activeGesture,
               !isViewOnly,
@@ -1420,23 +1506,32 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
               case .authorized(let authSeq, let activeOwnerID) = authorizationState,
               gesture.authorizationSequence == authSeq,
               gesture.ownerID == activeOwnerID else {
-            return
+            return .skipped
         }
         if config.bindingRequired {
             guard let proof = bindingProof, proof.isValid(at: nowNanoseconds) else {
-                return
+                return .skipped
             }
         }
         let tokenID = nextTokenID
         nextTokenID &+= 1
         let writeOutcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttemptCount += 1
+        conn.writeAttempts.append(RefWriteAttempt(tokenID: tokenID, outcome: writeOutcome, isCleanupCancel: true))
 
         switch writeOutcome {
         case .committed:
             commitSequence &+= 1
-            let audit = makeAuditSnapshot(conn: conn, capability: .drag, isCleanupCancel: true)
+            let ctx = RefInputContext(
+                deviceID: config.deviceID,
+                sessionGeneration: gesture.sessionGeneration,
+                connectionEpoch: gesture.connectionEpoch,
+                authorizationSequence: gesture.authorizationSequence,
+                geometryID: gesture.geometryID,
+                ownerID: gesture.ownerID,
+                binding: gesture.binding
+            )
+            let audit = makeAuditSnapshot(conn: conn, action: .touchCancel, context: ctx, isCleanupCancel: true)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: tokenID,
@@ -1455,31 +1550,39 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             conn.committedRecords.append(record)
             connections[connID] = conn
             committedLog.append(record)
-            recordTokenDiagnostic(tokenID, state: .consumed)
+            tokenDiagnostics.record(tokenID, state: .consumed)
+            return .committed
+
         case .notSent:
             conn.isOpen = false
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
-            recordTokenDiagnostic(tokenID, state: .rejectedOnCommit)
+            controlReady = false
+            bindingProof = nil
+            tokenDiagnostics.record(tokenID, state: .rejectedOnCommit)
+            return .connectionFaulted
+
         case .deliveryUnknown:
-            conn.unknownWriteCount += 1
             conn.isOpen = false
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
             controlReady = false
-            recordTokenDiagnostic(tokenID, state: .deliveryUnknown)
+            bindingProof = nil
+            tokenDiagnostics.record(tokenID, state: .deliveryUnknown)
+            return .connectionFaulted
         }
     }
 
     private func makeAuditSnapshot(
         conn: RefConnectionLog,
-        capability: CapabilityName,
+        action: RefInputAction,
+        context: RefInputContext,
         isCleanupCancel: Bool
     ) -> RefCommitAuditSnapshot {
         let bindingOK = !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true)
-        let presentationOK = !config.requiresPresentationEvidence || isPresentationValid
+        let presentationOK = !config.requiresPresentationEvidence || (isPresentationValid && context.binding == activePresentation?.binding)
         return RefCommitAuditSnapshot(
             stateRevision: stateRevision,
             sessionGeneration: sessionGeneration,
@@ -1497,14 +1600,16 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             controlReady: controlReady,
             bindingSatisfied: bindingOK,
             presentationSatisfied: presentationOK,
+            requiresPresentationEvidence: config.requiresPresentationEvidence,
+            contextBindingPresent: context.binding != nil,
             geometryID: geometryID,
-            capabilityAvailable: capabilities.contains(capability),
+            capabilityAvailable: capabilities.contains(action.requiredCapability),
             isCleanupCancel: isCleanupCancel
         )
     }
 }
 
-// MARK: - 5. 10 项强制变异注入模型（证明机器能 100% 捕获 10 类真实 Bug）
+// MARK: - 5. 10 项强制变异注入模型（加 1 项静默失败重试变体）
 
 enum PermitModelMutation: String, CaseIterable, Sendable, Hashable {
     /// 1. 删除连接纪元校验（允许旧连接令牌写到新连接）
@@ -1527,18 +1632,61 @@ enum PermitModelMutation: String, CaseIterable, Sendable, Hashable {
     case allowInputWhenScreenLockedOrUnknown
     /// 10. 写入结果未知（deliveryUnknown）后自动重试
     case autoRetryAfterDeliveryUnknown
+
+    /// 每个强制变异对应的独立不变量前缀见证（杜绝靠任意无关差分冒充捕获）。
+    var requiredStandaloneInvariantPrefixes: [String] {
+        switch self {
+        case .skipConnectionEpochCheck:
+            return ["INV-2-ConnectionEpochMatch"]
+        case .allowDoubleTokenConsumption:
+            return ["INV-1-UniqueTokenID"]
+        case .retainTokenOnRejectedCommit:
+            return ["INV-1-TokenResurrection"]
+        case .releaseLockBeforeSendTOCTOU:
+            return [
+                "INV-2-ClosedConnectionWrite",
+                "INV-2-ConnectionEpochMatch",
+                "INV-2-SessionMatch",
+                "INV-2-ViewOnlyBlocked",
+                "INV-2-ScreenLockBlocked",
+                "INV-2-AuthMatch"
+            ]
+        case .keepOutstandingTokensOnRevoke:
+            return ["INV-4-ZeroTokensAfterRevoke"]
+        case .ignoreExpectedGuardOnControlRestore:
+            return ["INV-6-ExpectedGuardEnforced"]
+        case .allowSecondTouchDownOverwrite:
+            return ["INV-5-GestureOverlap"]
+        case .allowStalePresentationToUnfreeze:
+            return ["INV-6-PresentationIntegrity"]
+        case .allowInputWhenScreenLockedOrUnknown:
+            return ["INV-2-ScreenLockBlocked"]
+        case .autoRetryAfterDeliveryUnknown:
+            return ["INV-2-NoRetryAfterDeliveryUnknown", "INV-2-DeliveryUnknownClosesConn"]
+        }
+    }
+
+    func matchesStandaloneInvariant(_ invariantName: String) -> Bool {
+        requiredStandaloneInvariantPrefixes.contains { invariantName.hasPrefix($0) }
+    }
 }
 
-/// 可注入单点缺陷的受测模型：当 `mutation == nil` 时严格等价于规格；
-/// 当指定某个 `PermitModelMutation` 时，精确注入该单点 Bug 以检验测试工具的捕获能力。
+/// 额外供 P1-4 验证的阴险变体：deliveryUnknown 后悄悄重试一次且重试仍失败并关闭连接，返回值与 committedRecords 看似完全合法。
+enum ExtraRetryMutationMode: Sendable, Equatable {
+    case none
+    case retryAndStillFailClosed
+}
+
 struct MutantPermitModel: PermitModelSubject, Sendable {
     private let config: RefModelConfig
     let mutation: PermitModelMutation?
+    let extraRetryMode: ExtraRetryMutationMode
 
     private var stateRevision: UInt64 = 1
     private var nowNanoseconds: UInt64 = 10_000_000_000
     private var sessionGeneration: UInt64 = 1
     private var connectionEpoch: UInt64 = 0
+    private var hasEverAttachedConnection: Bool = false
     private var activeConnectionID: UUID? = nil
     private var connections: [UUID: RefConnectionLog] = [:]
     private var nextWriteOutcome: RefWriteOutcome = .committed
@@ -1553,6 +1701,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var capabilities: Set<CapabilityName>
     private var geometryID: UInt64 = 0
     private var latestFrameID: UInt64? = nil
+    private var latestFrameSessionGeneration: UInt64? = nil
     private var latestSourceSize: PixelSize = PixelSize(width: 0, height: 0)
     private var latestOrientation: VideoOrientation = .unknown
     private var bindingProof: RefBindingProof? = nil
@@ -1563,24 +1712,22 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var activeGesture: RefActiveGesture? = nil
     private var nextTokenID: UInt64 = 1
     private var outstandingTokens: [UInt64: RefPermitToken] = [:]
-    private var consumedTokenIDs: Set<UInt64> = []
-    private struct IntentEpochKey: Sendable, Equatable, Hashable {
-        var gen: UInt64
-        var conn: UInt64
-        var auth: UInt64
-        var geo: UInt64
-    }
+    private var tokenDiagnostics = BoundedTokenDiagnosticRing()
 
-    private var issuedIntentEpoch: IntentEpochKey = IntentEpochKey(gen: 1, conn: 0, auth: 0, geo: 0)
-    private var issuedIntentTimestamps: [UUID: UInt64] = [:]
-    private var intentDedupFloorNs: UInt64 = 0
+    private var issuedIntentEpoch: IntentEpochKey
+    private var issuedIntentIDs: Set<UUID> = []
 
     private var commitSequence: UInt64 = 0
     private var committedLog: [RefDispatchRecord] = []
 
-    init(config: RefModelConfig = RefModelConfig(), mutation: PermitModelMutation? = nil) {
+    init(
+        config: RefModelConfig = RefModelConfig(),
+        mutation: PermitModelMutation? = nil,
+        extraRetryMode: ExtraRetryMutationMode = .none
+    ) {
         self.config = config
         self.mutation = mutation
+        self.extraRetryMode = extraRetryMode
         self.isViewOnly = config.isViewOnly
         self.screenLockState = config.initialScreenLockState
         if config.isViewOnly {
@@ -1615,6 +1762,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             controlReady: controlReady,
             geometryID: geometryID,
             latestFrameID: latestFrameID,
+            latestFrameSessionGeneration: latestFrameSessionGeneration,
             orientation: latestOrientation,
             bindingRequired: config.bindingRequired,
             bindingProofID: bindingProof?.proofID,
@@ -1642,6 +1790,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             if connections[connectionID] != nil {
                 return .uint64Result(connectionEpoch)
             }
+            let isReconnect = hasEverAttachedConnection
+            hasEverAttachedConnection = true
             closeActiveConnection()
             connectionEpoch &+= 1
             activeConnectionID = connectionID
@@ -1649,28 +1799,32 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 connectionID: connectionID,
                 boundEpoch: connectionEpoch,
                 isOpen: true,
-                writeAttemptCount: 0,
-                committedRecords: [],
-                unknownWriteCount: 0
+                writeAttempts: [],
+                committedRecords: []
             )
-            if mutation != .skipConnectionEpochCheck {
-                outstandingTokens.removeAll()
-                activeGesture = nil
+            controlReady = false
+            bindingProof = nil
+            if isReconnect {
+                requiresFreshFrameForControl = true
+                revokeAuth(reason: "新控制连接需重新核对与授权")
             }
+            purgeTokens(reason: .revokedByTransition)
+            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .uint64Result(connectionEpoch)
 
-        case .detachConnection(let allowTrustedCancel, _):
-            if allowTrustedCancel {
-                attemptCleanupCancel(trigger: .explicitCancel)
+        case .detachConnection(let allowCancel, _):
+            if allowCancel {
+                _ = attemptCleanupCancel(trigger: .explicitCancel)
             }
             closeActiveConnection()
             connectionEpoch &+= 1
-            if mutation != .skipConnectionEpochCheck {
-                outstandingTokens.removeAll()
-                activeGesture = nil
-            }
+            controlReady = false
+            bindingProof = nil
+            revokeAuth(reason: "控制连接已断开")
+            purgeTokens(reason: .revokedByTransition)
+            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .uint64Result(connectionEpoch)
@@ -1681,31 +1835,31 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .setScreenLock(let newLock):
             screenLockState = newLock
-            if !newLock.allowsRegularInput && mutation != .allowInputWhenScreenLockedOrUnknown {
-                revokeAuth(reason: "锁屏或状态不明")
-                if mutation != .keepOutstandingTokensOnRevoke {
-                    outstandingTokens.removeAll()
+            if !newLock.allowsRegularInput {
+                if mutation != .allowInputWhenScreenLockedOrUnknown {
+                    abandonActiveGestureUntrustedIfPresent()
+                    revokeAuth(reason: "锁屏或状态不明")
                 }
-                activeGesture = nil
+                if mutation != .keepOutstandingTokensOnRevoke {
+                    purgeTokens(reason: .revokedByTransition)
+                }
             }
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .unit
 
         case .setViewOnly(let enable):
-            if config.isPermanentlyViewOnly && !enable {
-                return .boolResult(false)
-            }
+            if config.isPermanentlyViewOnly && !enable { return .boolResult(false) }
             if enable {
+                abandonActiveGestureUntrustedIfPresent()
                 isViewOnly = true
                 sessionGeneration &+= 1
                 controlReady = false
                 capabilities = capabilities.intersection([.video, .capture])
                 revokeAuth(reason: "仅投屏")
                 if mutation != .keepOutstandingTokensOnRevoke {
-                    outstandingTokens.removeAll()
+                    purgeTokens(reason: .revokedByTransition)
                 }
-                activeGesture = nil
                 syncIntentDedupEpoch()
                 stateRevision &+= 1
                 return .boolResult(true)
@@ -1716,17 +1870,25 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             }
 
         case .acceptFrame(let gen, let fid, let orientation, let size):
-            guard gen == sessionGeneration else { return .boolResult(false) }
-            if let prev = latestFrameID, fid < prev { return .boolResult(false) }
-            let changed = (latestFrameID == nil) || (latestSourceSize != size) || (latestOrientation != orientation)
+            guard gen == sessionGeneration, fid > 0 else { return .boolResult(false) }
+            if latestFrameSessionGeneration == sessionGeneration, let prev = latestFrameID, fid < prev {
+                return .boolResult(false)
+            }
+            let changed = (latestFrameSessionGeneration != sessionGeneration)
+                || (latestFrameID == nil)
+                || videoInputFrozen
+                || requiresFreshFrameForControl
+                || (latestSourceSize != size)
+                || (latestOrientation != orientation)
             if changed {
-                attemptCleanupCancel(trigger: .midStreamRotationFreeze)
+                let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
                 activePresentation = nil
-                activeGesture = nil
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
                 geometryID &+= 1
             }
             latestFrameID = fid
+            latestFrameSessionGeneration = sessionGeneration
             latestSourceSize = size
             latestOrientation = orientation
             videoReady = true
@@ -1740,25 +1902,28 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .freezeVideoForRotation(let allowCancel):
             if allowCancel {
-                attemptCleanupCancel(trigger: .midStreamRotationFreeze)
+                let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
-            if !isViewOnly {
-                videoInputFrozen = true
-            }
+            if !isViewOnly { videoInputFrozen = true }
             activePresentation = nil
-            activeGesture = nil
-            outstandingTokens.removeAll()
+            if mutation != .keepOutstandingTokensOnRevoke {
+                purgeTokens(reason: .revokedByTransition)
+            }
+            syncIntentDedupEpoch()
             stateRevision &+= 1
             return .unit
 
         case .videoInterrupted:
+            abandonActiveGestureUntrustedIfPresent()
             videoReady = false
             activePresentation = nil
             revokeAuth(reason: "视频中断")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .unit
@@ -1766,37 +1931,40 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         case .bindSurface(let binding, let allowCancel):
             guard binding.deviceID == config.deviceID else { return .boolResult(false) }
             if allowCancel {
-                attemptCleanupCancel(trigger: .surfaceRebind)
+                let res = attemptCleanupCancel(trigger: .surfaceRebind)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             expectedSurfaceBinding = binding
             activePresentation = nil
             revokeAuth(reason: "画布重绑")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .boolResult(true)
 
         case .clearPresentation(let clearExpected, let allowCancel):
             if allowCancel {
-                attemptCleanupCancel(trigger: .surfaceRebind)
+                let res = attemptCleanupCancel(trigger: .surfaceRebind)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             activePresentation = nil
             if clearExpected { expectedSurfaceBinding = nil }
             revokeAuth(reason: "呈现凭据清空")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .boolResult(true)
 
         case .recordPresentation(let receipt):
             if mutation == .allowStalePresentationToUnfreeze {
-                // 变异 #8：忽略会话代次/绑定/冻结检查，直接接受旧呈现并解除冻结。
                 if let presentedAt = receipt.presentedAtNanoseconds, presentedAt > 0 {
                     activePresentation = receipt
                     videoInputFrozen = false
@@ -1810,6 +1978,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                   receipt.binding == expected,
                   receipt.binding.deviceID == config.deviceID,
                   receipt.sessionGeneration == sessionGeneration,
+                  latestFrameSessionGeneration == sessionGeneration,
+                  let currentFrameID = latestFrameID,
+                  receipt.frameID > 0,
+                  receipt.frameID <= currentFrameID,
                   videoReady,
                   !videoInputFrozen,
                   geometryID != 0,
@@ -1832,67 +2004,99 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             stateRevision &+= 1
             return .boolResult(true)
 
-        case .updateControl(let ready, let newCaps, let expectedSession, let expectedConn):
-            if mutation != .ignoreExpectedGuardOnControlRestore {
-                if let expectedSession, expectedSession != sessionGeneration { return .boolResult(false) }
-                if let expectedConn, expectedConn != connectionEpoch { return .boolResult(false) }
-            }
-            if isViewOnly {
-                controlReady = false
-                return .boolResult(false)
-            }
+        case .disableControl(let newCaps):
             if let newCaps {
-                if capabilities.contains(.drag) && !newCaps.contains(.drag) {
-                    attemptCleanupCancel(trigger: .dragCapabilityDropped)
-                    activeGesture = nil
+                let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
+                if willDropDrag {
+                    let res = attemptCleanupCancel(trigger: .dragCapabilityDropped)
+                    if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                }
+                capabilities = isViewOnly ? newCaps.intersection([.video, .capture]) : newCaps
+            }
+            abandonActiveGestureUntrustedIfPresent()
+            controlReady = false
+            revokeAuth(reason: "控制已关闭")
+            if mutation != .keepOutstandingTokensOnRevoke {
+                purgeTokens(reason: .revokedByTransition)
+            }
+            syncIntentDedupEpoch()
+            stateRevision &+= 1
+            return .boolResult(true)
+
+        case .enableControl(let newCaps, let expectedSession, let expectedConn):
+            if mutation != .ignoreExpectedGuardOnControlRestore {
+                guard expectedSession == sessionGeneration, expectedConn == connectionEpoch else {
+                    return .boolResult(false)
+                }
+            }
+            guard !isViewOnly, isActiveConnectionOpen else { return .boolResult(false) }
+            if let newCaps {
+                let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
+                if willDropDrag {
+                    let res = attemptCleanupCancel(trigger: .dragCapabilityDropped)
+                    if res == .connectionFaulted {
+                        capabilities = newCaps
+                        controlReady = false
+                        activeGesture = nil
+                        purgeTokens(reason: .revokedByTransition)
+                        syncIntentDedupEpoch()
+                        stateRevision &+= 1
+                        return .boolResult(false)
+                    } else if res != .committed {
+                        abandonActiveGestureUntrustedIfPresent()
+                        if !isActiveConnectionOpen {
+                            capabilities = newCaps
+                            controlReady = false
+                            purgeTokens(reason: .revokedByTransition)
+                            syncIntentDedupEpoch()
+                            stateRevision &+= 1
+                            return .boolResult(false)
+                        }
+                    } else {
+                        activeGesture = nil
+                    }
                 }
                 capabilities = newCaps
             }
-            controlReady = (ready && requiresFreshFrameForControl) ? false : ready
-            if !controlReady {
-                revokeAuth(reason: "控制未就绪")
-                if mutation != .keepOutstandingTokensOnRevoke {
-                    outstandingTokens.removeAll()
-                }
-                activeGesture = nil
-            } else {
-                outstandingTokens.removeAll()
-            }
+            controlReady = requiresFreshFrameForControl ? false : true
+            purgeTokens(reason: .revokedByTransition)
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .boolResult(true)
 
         case .setBindingProof(let proof, let expectedSession, let expectedConn):
             if mutation != .ignoreExpectedGuardOnControlRestore {
-                if let expectedSession, expectedSession != sessionGeneration { return .boolResult(false) }
-                if let expectedConn, expectedConn != connectionEpoch { return .boolResult(false) }
+                guard expectedSession == sessionGeneration, expectedConn == connectionEpoch else {
+                    return .boolResult(false)
+                }
             }
+            guard isActiveConnectionOpen else { return .boolResult(false) }
             bindingProof = proof
-            outstandingTokens.removeAll()
+            purgeTokens(reason: .revokedByTransition)
             stateRevision &+= 1
             return .boolResult(true)
 
         case .invalidateBinding:
+            abandonActiveGestureUntrustedIfPresent()
             bindingProof = nil
             sessionGeneration &+= 1
             activePresentation = nil
             controlReady = false
             revokeAuth(reason: "同机证明失效")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .unit
 
         case .grantAuthorization(let ownerID, let expectedSession, let expectedConn, let expectedAuth):
             if mutation != .ignoreExpectedGuardOnControlRestore {
-                if let expectedSession, expectedSession != sessionGeneration { return .optionalUInt64Result(nil) }
-                if let expectedConn, expectedConn != connectionEpoch { return .optionalUInt64Result(nil) }
-            }
-            if let expectedAuth, expectedAuth != authorizationState.sequence {
-                return .optionalUInt64Result(nil)
+                guard expectedSession == sessionGeneration,
+                      expectedConn == connectionEpoch,
+                      expectedAuth == authorizationState.sequence else {
+                    return .optionalUInt64Result(nil)
+                }
             }
             guard !isViewOnly,
                   !config.isPermanentlyViewOnly,
@@ -1912,47 +2116,61 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             if config.requiresPresentationEvidence {
                 guard isPresentationValid else { return .optionalUInt64Result(nil) }
             }
+            if activeGesture != nil {
+                let res = attemptCleanupCancel(trigger: .ownerTakeover)
+                if res != .committed {
+                    abandonActiveGestureUntrustedIfPresent()
+                    revokeAuth(reason: "重新授权前未能可信结束手势")
+                    purgeTokens(reason: .revokedByTransition)
+                    syncIntentDedupEpoch()
+                    stateRevision &+= 1
+                    return .optionalUInt64Result(nil)
+                }
+                activeGesture = nil
+            }
             let nextSeq = authorizationState.sequence &+ 1
             authorizationState = .authorized(sequence: nextSeq, ownerID: ownerID)
-            outstandingTokens.removeAll()
-            activeGesture = nil
+            purgeTokens(reason: .revokedByTransition)
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .optionalUInt64Result(nextSeq)
 
         case .revokeAuthorization(let allowCancel, let reason):
             if allowCancel {
-                attemptCleanupCancel(trigger: .targetSwitchOrFocusLoss)
+                let res = attemptCleanupCancel(trigger: .targetSwitchOrFocusLoss)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
             revokeAuth(reason: reason)
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .uint64Result(authorizationState.sequence)
 
         case .claimOwnership(let newOwnerID, let humanTakeover):
-            if authorizationState.ownerID == newOwnerID && authorizationState.isAuthorized {
+            if authorizationState.ownerID == newOwnerID && authorizationState.isAuthorized && !humanTakeover {
                 return .uint64Result(authorizationState.sequence)
             }
-            attemptCleanupCancel(trigger: .ownerTakeover)
+            let res = attemptCleanupCancel(trigger: .ownerTakeover)
+            if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
             let nextSeq = authorizationState.sequence &+ 1
-            if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput {
+            if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput && isActiveConnectionOpen {
                 authorizationState = .authorized(sequence: humanTakeover ? (nextSeq &+ 1) : nextSeq, ownerID: newOwnerID)
             } else {
                 authorizationState = .revoked(sequence: nextSeq, reason: humanTakeover ? "人工接管撤权" : "所有权切换撤权")
             }
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .uint64Result(authorizationState.sequence)
 
         case .invalidateSessionAndBeginReconnect(let keepVideoFrozen):
+            abandonActiveGestureUntrustedIfPresent()
             sessionGeneration &+= 1
             bindingProof = nil
             activePresentation = nil
@@ -1961,28 +2179,40 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             controlReady = false
             if !keepVideoFrozen {
                 latestFrameID = nil
+                latestFrameSessionGeneration = nil
                 geometryID = 0
             }
             revokeAuth(reason: "会话重建")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
-            activeGesture = nil
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .uint64Result(sessionGeneration)
 
         case .markRecovered(let wantsControlReady, let newProof, let expectedSession, let expectedConn):
             if mutation != .ignoreExpectedGuardOnControlRestore {
-                if let expectedSession, expectedSession != sessionGeneration { return .boolResult(false) }
-                if let expectedConn, expectedConn != connectionEpoch { return .boolResult(false) }
-            }
-            if let newProof { bindingProof = newProof }
-            if !isViewOnly && wantsControlReady && !requiresFreshFrameForControl {
-                if !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true) {
-                    controlReady = true
+                guard expectedSession == sessionGeneration, expectedConn == connectionEpoch else {
+                    return .boolResult(false)
                 }
             }
+            guard isActiveConnectionOpen else { return .boolResult(false) }
+            if let newProof { bindingProof = newProof }
+            if !wantsControlReady || isViewOnly {
+                if controlReady {
+                    abandonActiveGestureUntrustedIfPresent()
+                    revokeAuth(reason: "恢复态未开放控制")
+                }
+                controlReady = false
+            } else if !requiresFreshFrameForControl {
+                if !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true) {
+                    controlReady = true
+                } else {
+                    controlReady = false
+                }
+            }
+            purgeTokens(reason: .revokedByTransition)
+            syncIntentDedupEpoch()
             stateRevision &+= 1
             return .boolResult(true)
 
@@ -1993,6 +2223,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             bindingProof = nil
             activePresentation = nil
             latestFrameID = nil
+            latestFrameSessionGeneration = nil
             geometryID = 0
             videoReady = false
             videoInputFrozen = false
@@ -2000,7 +2231,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             controlReady = false
             revokeAuth(reason: "停止投屏")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
             activeGesture = nil
             syncIntentDedupEpoch()
@@ -2018,7 +2249,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             requiresFreshFrameForControl = true
             revokeAuth(reason: "已断开")
             if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+                purgeTokens(reason: .revokedByTransition)
             }
             activeGesture = nil
             syncIntentDedupEpoch()
@@ -2026,11 +2257,16 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .unit
 
         case .cancelActiveGesture(let trusted):
-            if trusted { attemptCleanupCancel(trigger: .explicitCancel) }
-            activeGesture = nil
-            if mutation != .keepOutstandingTokensOnRevoke {
-                outstandingTokens.removeAll()
+            if trusted {
+                let res = attemptCleanupCancel(trigger: .explicitCancel)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
             }
+            if mutation != .keepOutstandingTokensOnRevoke {
+                purgeTokens(reason: .revokedByTransition)
+            }
+            syncIntentDedupEpoch()
             stateRevision &+= 1
             return .unit
 
@@ -2041,22 +2277,16 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .dispatch(consumeToken(token))
 
         case .consumeTokenWithInterleavedPreemption(let token, let preemption):
-            if mutation == .releaseLockBeforeSendTOCTOU {
-                // 变异 #4：在旧状态上通过检验，释放锁后让抢占发生，再不重新核对直接写入！
-                guard let stored = outstandingTokens[token.tokenID], stored == token else {
-                    return .dispatch(.rejected(.permitTokenRevokedOrUnknown))
-                }
-                if let rej = evaluateEligibility(
-                    context: token.context,
-                    bindingProofID: token.bindingProofID,
-                    gestureID: token.gestureID,
-                    action: token.action,
-                    requiredCapability: token.requiredCapability
-                ) {
-                    outstandingTokens.removeValue(forKey: token.tokenID)
-                    return .dispatch(.rejected(rej))
-                }
-                // 释放锁：抢占先落地，再执行未复检的写入。
+            // P1-2：两侧必须执行同一抢占事件！只有令牌在抢占前确实通过校验时，TOCTOU 变异体才模拟「放锁抢占后未复检写入」。
+            if mutation == .releaseLockBeforeSendTOCTOU,
+               let stored = outstandingTokens[token.tokenID],
+               stored == token,
+               evaluateEligibility(
+                   context: token.context,
+                   bindingProofID: token.bindingProofID,
+                   gestureID: token.gestureID,
+                   action: token.action
+               ) == nil {
                 let preConnID = activeConnectionID
                 applyPreemption(preemption)
                 outstandingTokens.removeValue(forKey: token.tokenID)
@@ -2098,16 +2328,33 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         activeConnectionID = nil
     }
 
+    private mutating func abandonActiveGestureUntrustedIfPresent() {
+        guard activeGesture != nil else { return }
+        activeGesture = nil
+        if isActiveConnectionOpen {
+            closeActiveConnection()
+            connectionEpoch &+= 1
+            controlReady = false
+            bindingProof = nil
+        }
+    }
+
     private mutating func revokeAuth(reason: String) {
         authorizationState = .revoked(sequence: authorizationState.sequence &+ 1, reason: reason)
+    }
+
+    private mutating func purgeTokens(reason: RefTokenDiagnosticState) {
+        for tokenID in outstandingTokens.keys {
+            tokenDiagnostics.record(tokenID, state: reason)
+        }
+        outstandingTokens.removeAll(keepingCapacity: false)
     }
 
     private mutating func syncIntentDedupEpoch() {
         let current = IntentEpochKey(gen: sessionGeneration, conn: connectionEpoch, auth: authorizationState.sequence, geo: geometryID)
         if current != issuedIntentEpoch {
             issuedIntentEpoch = current
-            issuedIntentTimestamps.removeAll(keepingCapacity: false)
-            intentDedupFloorNs = 0
+            issuedIntentIDs.removeAll(keepingCapacity: false)
         }
     }
 
@@ -2131,8 +2378,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         context: RefInputContext,
         bindingProofID: UUID?,
         gestureID: UUID?,
-        action: RefInputAction,
-        requiredCapability: CapabilityName
+        action: RefInputAction
     ) -> RefRejectionReason? {
         if context.deviceID != config.deviceID { return .deviceMismatch }
         if isViewOnly { return .viewOnlyBlocked }
@@ -2148,10 +2394,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 return .staleConnectionEpoch
             }
         }
-        guard case .authorized(let authSeq, let activeOwnerID) = authorizationState else {
-            return .unauthorizedOrRevoked
-        }
-        if context.authorizationSequence != authSeq {
+        guard case .authorized(let authSeq, let activeOwnerID) = authorizationState,
+              context.authorizationSequence == authSeq else {
             return .unauthorizedOrRevoked
         }
         if activeOwnerID != context.ownerID { return .ownerMismatch }
@@ -2167,16 +2411,18 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 return .bindingMissingOrExpired
             }
         }
-        if !capabilities.contains(requiredCapability) {
-            return .capabilityUnavailable(requiredCapability)
+        let requiredCap = action.requiredCapability
+        if !capabilities.contains(requiredCap) {
+            return .capabilityUnavailable(requiredCap)
         }
         if geometryID == 0 || !latestOrientation.isKnown || !latestSourceSize.isValid {
             return .unknownGeometry
         }
         if context.geometryID != geometryID { return .geometryMismatch }
         if config.requiresPresentationEvidence {
-            guard isPresentationValid else { return .presentationPendingOrMismatch }
-            if let ctxBinding = context.binding, ctxBinding != activePresentation?.binding {
+            guard isPresentationValid,
+                  let ctxBinding = context.binding,
+                  ctxBinding == activePresentation?.binding else {
                 return .presentationPendingOrMismatch
             }
         } else if let ctxBinding = context.binding, let activePres = activePresentation, ctxBinding != activePres.binding {
@@ -2216,26 +2462,13 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             context: intent.context,
             bindingProofID: bindingProof?.proofID,
             gestureID: intent.gestureID,
-            action: intent.action,
-            requiredCapability: intent.effectiveCapability
+            action: intent.action
         ) {
             return .failure(rej)
         }
-        if intent.enqueuedAtNanoseconds < intentDedupFloorNs { return .failure(.staleIntent) }
-        if issuedIntentTimestamps[intent.intentID] != nil { return .failure(.duplicateIntent) }
+        if issuedIntentIDs.contains(intent.intentID) { return .failure(.duplicateIntent) }
         if outstandingTokens.count >= config.maxOutstandingTokens { return .failure(.permitCapacityExceeded) }
-        if issuedIntentTimestamps.count >= config.maxTrackedIntentsPerEpoch {
-            let sortedTimes = issuedIntentTimestamps.values.sorted()
-            if let minTs = sortedTimes.first, let maxTs = sortedTimes.last, minTs < maxTs {
-                let cutoff = sortedTimes[sortedTimes.count / 2]
-                let strictCutoff = cutoff < maxTs ? cutoff : minTs
-                intentDedupFloorNs = strictCutoff &+ 1
-                issuedIntentTimestamps = issuedIntentTimestamps.filter { $0.value > strictCutoff }
-                if intent.enqueuedAtNanoseconds < intentDedupFloorNs { return .failure(.staleIntent) }
-            } else {
-                return .failure(.permitCapacityExceeded)
-            }
-        }
+        if issuedIntentIDs.count >= config.maxTrackedIntentsPerEpoch { return .failure(.permitCapacityExceeded) }
         let tid = nextTokenID
         nextTokenID &+= 1
         let token = RefPermitToken(
@@ -2245,11 +2478,11 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             bindingProofID: bindingProof?.proofID,
             gestureID: intent.gestureID,
             action: intent.action,
-            requiredCapability: intent.effectiveCapability,
+            requiredCapability: intent.requiredCapability,
             sequence: intent.sequence,
             issuedAtNanoseconds: nowNanoseconds
         )
-        issuedIntentTimestamps[intent.intentID] = intent.enqueuedAtNanoseconds
+        issuedIntentIDs.insert(intent.intentID)
         outstandingTokens[tid] = token
         stateRevision &+= 1
         return .success(token)
@@ -2259,29 +2492,34 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         if token.context.deviceID != config.deviceID { return .rejected(.deviceMismatch) }
 
         if mutation == .allowDoubleTokenConsumption {
-            // 变异 #2：消费后不移除令牌，允许重放。
             guard let stored = outstandingTokens[token.tokenID], stored == token else {
+                if let diag = tokenDiagnostics.lookup(token.tokenID), diag == .consumed || diag == .deliveryUnknown {
+                    return .rejected(.permitTokenAlreadyConsumed)
+                }
                 return .rejected(.permitTokenRevokedOrUnknown)
             }
         } else if mutation == .retainTokenOnRejectedCommit {
-            // 变异 #3：先校验再移除，导致被拒令牌留在 outstandingTokens 随后复活！
             guard let stored = outstandingTokens[token.tokenID], stored == token else {
-                return .rejected(consumedTokenIDs.contains(token.tokenID) ? .permitTokenAlreadyConsumed : .permitTokenRevokedOrUnknown)
+                if let diag = tokenDiagnostics.lookup(token.tokenID), diag == .consumed || diag == .deliveryUnknown {
+                    return .rejected(.permitTokenAlreadyConsumed)
+                }
+                return .rejected(.permitTokenRevokedOrUnknown)
             }
             if let rej = evaluateEligibility(
                 context: token.context,
                 bindingProofID: token.bindingProofID,
                 gestureID: token.gestureID,
-                action: token.action,
-                requiredCapability: token.requiredCapability
+                action: token.action
             ) {
                 return .rejected(rej)
             }
             outstandingTokens.removeValue(forKey: token.tokenID)
         } else {
-            // 正常 Burn-Before-Verify。
             guard let stored = outstandingTokens.removeValue(forKey: token.tokenID), stored == token else {
-                return .rejected(consumedTokenIDs.contains(token.tokenID) ? .permitTokenAlreadyConsumed : .permitTokenRevokedOrUnknown)
+                if let diag = tokenDiagnostics.lookup(token.tokenID), diag == .consumed || diag == .deliveryUnknown {
+                    return .rejected(.permitTokenAlreadyConsumed)
+                }
+                return .rejected(.permitTokenRevokedOrUnknown)
             }
         }
 
@@ -2290,15 +2528,16 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 context: token.context,
                 bindingProofID: token.bindingProofID,
                 gestureID: token.gestureID,
-                action: token.action,
-                requiredCapability: token.requiredCapability
+                action: token.action
             ) {
+                tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
                 stateRevision &+= 1
                 return .rejected(rej)
             }
         }
 
         guard let connID = activeConnectionID, var conn = connections[connID] else {
+            tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
             stateRevision &+= 1
             return .rejected(.transportDisconnected)
         }
@@ -2312,19 +2551,22 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     ) -> RefDispatchResult {
         var outcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttemptCount += 1
+        conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: outcome, isCleanupCancel: false))
 
-        if case .deliveryUnknown = outcome, mutation == .autoRetryAfterDeliveryUnknown {
-            // 变异 #10：写入结果未知后自动重试一次，变成成功提交！
-            conn.unknownWriteCount += 1
-            conn.writeAttemptCount += 1
-            outcome = .committed
+        if case .deliveryUnknown(let reason) = outcome {
+            if mutation == .autoRetryAfterDeliveryUnknown {
+                conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: .committed, isCleanupCancel: false))
+                outcome = .committed
+            } else if extraRetryMode == .retryAndStillFailClosed {
+                // 阴险变体：重试后仍失败且关闭连接、返回值与 committedRecords 看似完全合法。
+                conn.writeAttempts.append(RefWriteAttempt(tokenID: token.tokenID, outcome: .deliveryUnknown(reason: reason), isCleanupCancel: false))
+            }
         }
 
         switch outcome {
         case .committed:
             commitSequence &+= 1
-            let audit = makeAudit(conn: conn, capability: token.requiredCapability, isCleanupCancel: false)
+            let audit = makeAudit(conn: conn, action: token.action, context: token.context, isCleanupCancel: false)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: token.tokenID,
@@ -2343,7 +2585,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             conn.committedRecords.append(record)
             connections[connID] = conn
             committedLog.append(record)
-            consumedTokenIDs.insert(token.tokenID)
+            tokenDiagnostics.record(token.tokenID, state: .consumed)
             commitGesture(token: token)
             stateRevision &+= 1
             return .committed(commitSequence: commitSequence, sequence: token.sequence, connectionID: connID)
@@ -2353,22 +2595,25 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
+            controlReady = false
+            bindingProof = nil
             activeGesture = nil
-            outstandingTokens.removeAll()
+            purgeTokens(reason: .revokedByTransition)
+            tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .rejected(.transportDisconnected)
 
         case .deliveryUnknown(let reason):
-            conn.unknownWriteCount += 1
             conn.isOpen = false
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
             controlReady = false
+            bindingProof = nil
             activeGesture = nil
-            outstandingTokens.removeAll()
-            consumedTokenIDs.insert(token.tokenID)
+            purgeTokens(reason: .revokedByTransition)
+            tokenDiagnostics.record(token.tokenID, state: .deliveryUnknown)
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .deliveryUnknown(sequence: token.sequence, connectionID: connID, reason: reason)
@@ -2410,7 +2655,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         }
     }
 
-    private mutating func attemptCleanupCancel(trigger: RefCleanupCancelTrigger) {
+    private mutating func attemptCleanupCancel(trigger: RefCleanupCancelTrigger) -> RefCleanupCancelOutcome {
         guard trigger != .forbiddenUntrusted,
               let gesture = activeGesture,
               !isViewOnly,
@@ -2426,20 +2671,29 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
               case .authorized(let authSeq, let ownerID) = authorizationState,
               gesture.authorizationSequence == authSeq,
               gesture.ownerID == ownerID else {
-            return
+            return .skipped
         }
         if config.bindingRequired {
-            guard let proof = bindingProof, proof.isValid(at: nowNanoseconds) else { return }
+            guard let proof = bindingProof, proof.isValid(at: nowNanoseconds) else { return .skipped }
         }
         let tid = nextTokenID
         nextTokenID &+= 1
         let outcome = nextWriteOutcome
         nextWriteOutcome = .committed
-        conn.writeAttemptCount += 1
+        conn.writeAttempts.append(RefWriteAttempt(tokenID: tid, outcome: outcome, isCleanupCancel: true))
         switch outcome {
         case .committed:
             commitSequence &+= 1
-            let audit = makeAudit(conn: conn, capability: .drag, isCleanupCancel: true)
+            let ctx = RefInputContext(
+                deviceID: config.deviceID,
+                sessionGeneration: gesture.sessionGeneration,
+                connectionEpoch: gesture.connectionEpoch,
+                authorizationSequence: gesture.authorizationSequence,
+                geometryID: gesture.geometryID,
+                ownerID: gesture.ownerID,
+                binding: gesture.binding
+            )
+            let audit = makeAudit(conn: conn, action: .touchCancel, context: ctx, isCleanupCancel: true)
             let record = RefDispatchRecord(
                 commitSequence: commitSequence,
                 permitTokenID: tid,
@@ -2458,25 +2712,37 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             conn.committedRecords.append(record)
             connections[connID] = conn
             committedLog.append(record)
-            consumedTokenIDs.insert(tid)
+            tokenDiagnostics.record(tid, state: .consumed)
+            return .committed
         case .notSent:
             conn.isOpen = false
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
+            controlReady = false
+            bindingProof = nil
+            tokenDiagnostics.record(tid, state: .rejectedOnCommit)
+            return .connectionFaulted
         case .deliveryUnknown:
-            conn.unknownWriteCount += 1
             conn.isOpen = false
             connections[connID] = conn
             activeConnectionID = nil
             connectionEpoch &+= 1
             controlReady = false
+            bindingProof = nil
+            tokenDiagnostics.record(tid, state: .deliveryUnknown)
+            return .connectionFaulted
         }
     }
 
-    private func makeAudit(conn: RefConnectionLog, capability: CapabilityName, isCleanupCancel: Bool) -> RefCommitAuditSnapshot {
+    private func makeAudit(
+        conn: RefConnectionLog,
+        action: RefInputAction,
+        context: RefInputContext,
+        isCleanupCancel: Bool
+    ) -> RefCommitAuditSnapshot {
         let bindingOK = !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true)
-        let presentationOK = !config.requiresPresentationEvidence || isPresentationValid
+        let presentationOK = !config.requiresPresentationEvidence || (isPresentationValid && context.binding == activePresentation?.binding)
         return RefCommitAuditSnapshot(
             stateRevision: stateRevision,
             sessionGeneration: sessionGeneration,
@@ -2494,14 +2760,16 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             controlReady: controlReady,
             bindingSatisfied: bindingOK,
             presentationSatisfied: presentationOK,
+            requiresPresentationEvidence: config.requiresPresentationEvidence,
+            contextBindingPresent: context.binding != nil,
             geometryID: geometryID,
-            capabilityAvailable: capabilities.contains(capability),
+            capabilityAvailable: capabilities.contains(action.requiredCapability),
             isCleanupCancel: isCleanupCancel
         )
     }
 }
 
-// MARK: - 6. 独立不变量核验器 + 差分对账器
+// MARK: - 6. 独立 7 条不变量核验器（INV-1 ~ INV-7）+ 差分对账器
 
 struct PermitVerificationFailure: Sendable, Equatable, CustomStringConvertible {
     let stepIndex: Int
@@ -2513,19 +2781,50 @@ struct PermitVerificationFailure: Sendable, Equatable, CustomStringConvertible {
     }
 }
 
-enum PermitOracleInvariantChecker {
-    /// 仅基于被测主体自身轨迹校验 7 条核心不变量（不依赖差分参考模型）。
-    static func checkStandaloneInvariants(
+/// 跨步骤追踪器：仅观测被测主体自身轨迹（零参考模型依赖），用于独立捕获 INV-1 ~ INV-7。
+struct StandaloneInvariantTracker: Sendable {
+    private var previousSnapshot: RefModelSnapshot?
+    private var permanentlyClosedConnectionIDs: Set<UUID> = []
+    private var connectionBoundEpochByID: [UUID: UInt64] = [:]
+    private var commitRejectedTokenIDs: Set<UInt64> = []
+
+    mutating func observeStep(
         subject: some PermitModelSubject,
-        previousSnapshot: RefModelSnapshot?,
-        lastAction: RefPermitAction?,
+        action: RefPermitAction,
+        outcome: RefActionOutcome,
         stepIndex: Int
     ) -> PermitVerificationFailure? {
         let snap = subject.snapshot
-        let records = subject.globalCommittedRecords
+        let prev = previousSnapshot
+        defer { previousSnapshot = snap }
 
-        // INV-3：单调性（revision / sessionGeneration / connectionEpoch / authorizationSequence 永不倒退）
-        if let prev = previousSnapshot {
+        // 若本次为消费尝试且被拒绝，记录该 tokenID 以检测后续是否违规复活（INV-1-TokenResurrection）。
+        switch (action, outcome) {
+        case (.consumeToken(let tok), .dispatch(.rejected(let reason))),
+             (.consumeTokenWithInterleavedPreemption(let tok, _), .dispatch(.rejected(let reason))):
+            if reason != .permitTokenAlreadyConsumed && reason != .permitTokenRevokedOrUnknown {
+                commitRejectedTokenIDs.insert(tok.tokenID)
+            }
+        default:
+            break
+        }
+
+        // INV-7：连接不可重绑定（已关闭连接绝不重新打开，boundEpoch 不可更改）
+        for (connID, log) in subject.allConnections {
+            if let recordedEpoch = connectionBoundEpochByID[connID], recordedEpoch != log.boundEpoch {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-7-ConnectionEpochImmutable", detail: "连接 \(connID) 的 boundEpoch 被篡改 \(recordedEpoch) -> \(log.boundEpoch)")
+            }
+            connectionBoundEpochByID[connID] = log.boundEpoch
+            if permanentlyClosedConnectionIDs.contains(connID) && log.isOpen {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-7-NonRebindableConnection", detail: "已关闭连接 \(connID) 被非法重新打开")
+            }
+            if !log.isOpen {
+                permanentlyClosedConnectionIDs.insert(connID)
+            }
+        }
+
+        // INV-3：严格单调性与永久只读不可变
+        if let prev {
             if snap.stateRevision < prev.stateRevision {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "stateRevision 倒退 \(prev.stateRevision) -> \(snap.stateRevision)")
             }
@@ -2538,29 +2837,89 @@ enum PermitOracleInvariantChecker {
             if snap.authorizationState.sequence < prev.authorizationState.sequence {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "authorizationSequence 倒退")
             }
+            if snap.sessionGeneration == prev.sessionGeneration && snap.geometryID < prev.geometryID {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "同会话代次内 geometryID 倒退")
+            }
             if snap.isPermanentlyViewOnly && !snap.isViewOnly {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-PermanentViewOnly", detail: "永久只读设备变为可写")
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "永久只读设备变为可写")
+            }
+
+            // INV-6：权限提升动作必须严格核对预期代次/连接纪元/授权序号护栏
+            switch (action, outcome) {
+            case (.enableControl(_, let expGen, let expConn), .boolResult(true)),
+                 (.setBindingProof(_, let expGen, let expConn), .boolResult(true)),
+                 (.markRecovered(_, _, let expGen, let expConn), .boolResult(true)):
+                if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-6-ExpectedGuardEnforced",
+                        detail: "过期预期护栏 (expGen=\(expGen), expConn=\(expConn)) 在当前 (gen=\(prev.sessionGeneration), conn=\(prev.connectionEpoch)) 下被错误接受"
+                    )
+                }
+            case (.grantAuthorization(_, let expGen, let expConn, let expAuth), .optionalUInt64Result(.some)):
+                if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch || expAuth != prev.authorizationState.sequence {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-6-ExpectedGuardEnforced",
+                        detail: "过期授权护栏被错误接受"
+                    )
+                }
+            case (.recordPresentation(let receipt), .boolResult(true)):
+                // INV-6：呈现回执完整性（冻结期/旧代次/异绑定/旧几何/虚构帧号/倒退帧号/无有效时间戳均绝不可接受）
+                let nonMonotonicFrame: Bool = {
+                    guard let existing = prev.activePresentation,
+                          existing.binding == receipt.binding,
+                          existing.sessionGeneration == prev.sessionGeneration else {
+                        return false
+                    }
+                    return receipt.frameID <= existing.frameID
+                }()
+                let invalidReceipt = prev.videoInputFrozen
+                    || !prev.videoReady
+                    || prev.expectedSurfaceBinding != receipt.binding
+                    || receipt.sessionGeneration != prev.sessionGeneration
+                    || receipt.geometryID != prev.geometryID
+                    || prev.geometryID == 0
+                    || !receipt.hasValidDisplayTimestamp
+                    || prev.latestFrameSessionGeneration != prev.sessionGeneration
+                    || prev.latestFrameID == nil
+                    || receipt.frameID == 0
+                    || receipt.frameID > (prev.latestFrameID ?? 0)
+                    || nonMonotonicFrame
+                if invalidReceipt {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-6-PresentationIntegrity",
+                        detail: "非法/冻结/旧代次/虚构帧号呈现回执被错误接受：\(receipt)"
+                    )
+                }
+            default:
+                break
+            }
+
+            // INV-4：真正生效的撤权/失效动作完成后，待消费令牌必须归零（拒绝/no-op 不误报 · P2-1）
+            if Self.actionEffectivelyRevokedTokens(action, outcome: outcome, prev: prev, curr: snap),
+               snap.outstandingTokenCount != 0 {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-4-ZeroTokensAfterRevoke",
+                    detail: "生效的撤权动作 \(action) 后仍残留 \(snap.outstandingTokenCount) 枚未消费令牌"
+                )
             }
         }
 
-        // INV-4：撤权类动作执行后待消费令牌必须归零
-        if let lastAction, actionMustClearOutstandingTokens(lastAction, previousSnapshot: previousSnapshot), snap.outstandingTokenCount != 0 {
-            return PermitVerificationFailure(
-                stepIndex: stepIndex,
-                invariant: "INV-4-ZeroTokensAfterRevoke",
-                detail: "撤权动作 \(lastAction) 后仍残留 \(snap.outstandingTokenCount) 枚未消费令牌"
-            )
-        }
-
-        // INV-1 / INV-2 / INV-5：逐条检查已提交记录
+        // INV-1 / INV-2 / INV-5：逐条审计所有已提交记录
         var seenTokenIDs = Set<UInt64>()
         var seenIntentIDs = Set<UUID>()
         var expectedCommitSeq: UInt64 = 1
-        var activeGestureByConn: [UUID: (gestureID: UUID, sessionGen: UInt64, authSeq: UInt64)] = [:]
+        var activeGestureByConn: [UUID: UUID] = [:]
 
-        for rec in records {
+        for rec in subject.globalCommittedRecords {
             if !seenTokenIDs.insert(rec.permitTokenID).inserted {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-1-UniqueTokenID", detail: "tokenID #\(rec.permitTokenID) 被重复提交")
+            }
+            if commitRejectedTokenIDs.contains(rec.permitTokenID) {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-1-TokenResurrection", detail: "曾被提交拒绝的 tokenID #\(rec.permitTokenID) 违规复活并提交")
             }
             if rec.commitSequence != expectedCommitSeq {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-1-CommitSequence", detail: "期望 commitSequence=\(expectedCommitSeq)，实际=\(rec.commitSequence)")
@@ -2575,11 +2934,17 @@ enum PermitOracleInvariantChecker {
             if !audit.connectionWasOpenAtWrite {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ClosedConnectionWrite", detail: "向已关闭连接 \(rec.connectionID) 写入")
             }
+            if rec.connectionID != audit.connectionID {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ConnectionIDMatch", detail: "记录连接 ID \(rec.connectionID) 与审计连接 ID \(audit.connectionID) 不一致")
+            }
             if rec.connectionEpoch != audit.connectionBoundEpoch || rec.connectionEpoch != audit.connectionEpoch {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ConnectionEpochMatch", detail: "令牌连接纪元 \(rec.connectionEpoch) 与目标连接纪元 \(audit.connectionBoundEpoch)/\(audit.connectionEpoch) 不符")
             }
             if rec.sessionGeneration != audit.sessionGeneration {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-SessionMatch", detail: "会话代次不符")
+            }
+            if rec.geometryID == 0 || rec.geometryID != audit.geometryID {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-GeometryMatch", detail: "记录几何代次 \(rec.geometryID) 与审计几何代次 \(audit.geometryID) 不符")
             }
             if audit.isViewOnly || snap.isPermanentlyViewOnly {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "仅投屏态发生写入")
@@ -2593,41 +2958,38 @@ enum PermitOracleInvariantChecker {
             if !audit.videoReady || !audit.controlReady || !audit.bindingSatisfied {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ChannelAndBinding", detail: "视频/控制/同机绑定未满足时发生写入")
             }
-            if !rec.isCleanupCancel {
+            if rec.isCleanupCancel {
+                if rec.action != .touchCancel {
+                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-CleanupCancelOnlyForTouchCancel", detail: "isCleanupCancel 只能用于 .touchCancel，实际：\(rec.action)")
+                }
+            } else {
                 if audit.videoInputFrozen || audit.requiresFreshFrameForControl || !audit.presentationSatisfied || !audit.capabilityAvailable {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-NormalPreconditions", detail: "冻结/等待新帧/呈现未核实/无能力时发生常规写入")
+                }
+                if audit.requiresPresentationEvidence && !audit.contextBindingPresent {
+                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-NormalPreconditions", detail: "启用呈现门禁时缺少 context.binding 仍发生写入")
                 }
                 if !rec.action.isPointStrictlyInBounds {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-OutOfBounds", detail: "越界坐标发生写入")
                 }
             }
 
-            // INV-5：单连接上的手势序列良构性（同一 (session, authSeq) 内严禁双 touchDown 覆盖；跨撤权/锁屏/换代允许重新发起新手势）
+            // INV-5：单条物理连接上的手势序列严格良构（严禁同一连接上出现未结束手势后的第二个 touchDown）
             switch rec.action {
             case .touchDown:
                 guard let gid = rec.gestureID else {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "touchDown 缺少 gestureID")
                 }
-                if let existing = activeGestureByConn[rec.connectionID],
-                   existing.sessionGen == rec.sessionGeneration,
-                   existing.authSeq == rec.authorizationSequence {
-                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(rec.connectionID) 在同一授权代次内已有未结束手势 \(existing.gestureID)，却又收到新 touchDown \(gid)")
+                if let existing = activeGestureByConn[rec.connectionID] {
+                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(rec.connectionID) 上已有未结束手势 \(existing)，却又收到新 touchDown \(gid)")
                 }
-                activeGestureByConn[rec.connectionID] = (gid, rec.sessionGeneration, rec.authorizationSequence)
+                activeGestureByConn[rec.connectionID] = gid
             case .touchMove:
-                guard let gid = rec.gestureID,
-                      let existing = activeGestureByConn[rec.connectionID],
-                      existing.gestureID == gid,
-                      existing.sessionGen == rec.sessionGeneration,
-                      existing.authSeq == rec.authorizationSequence else {
+                guard let gid = rec.gestureID, activeGestureByConn[rec.connectionID] == gid else {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "孤立或不匹配的 touchMove")
                 }
             case .touchUp, .touchCancel:
-                guard let gid = rec.gestureID,
-                      let existing = activeGestureByConn[rec.connectionID],
-                      existing.gestureID == gid,
-                      existing.sessionGen == rec.sessionGeneration,
-                      existing.authSeq == rec.authorizationSequence else {
+                guard let gid = rec.gestureID, activeGestureByConn[rec.connectionID] == gid else {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "孤立或不匹配的 touchUp/touchCancel")
                 }
                 activeGestureByConn.removeValue(forKey: rec.connectionID)
@@ -2636,81 +2998,62 @@ enum PermitOracleInvariantChecker {
             }
         }
 
-        // INV-2（deliveryUnknown 后禁止自动重试导致同一连接多写）
+        // INV-2（P1-4）：逐次写入尝试核验 — 每枚令牌最多 1 次尝试，deliveryUnknown/notSent 后同连接严禁后续尝试且必须永久关闭！
+        var writeAttemptsByToken: [UInt64: Int] = [:]
         for conn in subject.allConnections.values {
-            if conn.unknownWriteCount > 0 && conn.committedRecords.count + conn.unknownWriteCount != conn.writeAttemptCount {
-                // 正常情况下一次写入要么 committed 要么 unknown 要么 notSent；若 unknown 后自动重试则 writeAttemptCount 会多出记录。
+            var sawTerminalWriteFailure = false
+            for attempt in conn.writeAttempts {
+                writeAttemptsByToken[attempt.tokenID, default: 0] += 1
+                if writeAttemptsByToken[attempt.tokenID]! > 1 {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-2-NoRetryAfterDeliveryUnknown",
+                        detail: "tokenID #\(attempt.tokenID) 发生超过 1 次写入尝试（疑似自动重试）"
+                    )
+                }
+                if sawTerminalWriteFailure {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-2-NoRetryAfterDeliveryUnknown",
+                        detail: "连接 \(conn.connectionID) 在发生非 committed 写入异常后仍执行了额外写入"
+                    )
+                }
+                if attempt.outcome != .committed {
+                    sawTerminalWriteFailure = true
+                }
             }
-            if conn.unknownWriteCount > 0 && conn.isOpen {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-DeliveryUnknownClosesConn", detail: "发生 deliveryUnknown 后连接未永久关闭")
+            if sawTerminalWriteFailure && conn.isOpen {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-2-DeliveryUnknownClosesConn",
+                    detail: "连接 \(conn.connectionID) 发生 deliveryUnknown/notSent 后未永久关闭"
+                )
             }
         }
 
         return nil
     }
 
-    /// 将被测主体与独立 ReferencePermitModel 逐步差分比对。
-    static func runDifferentialTrace<S: PermitModelSubject>(
-        config: RefModelConfig,
-        actions: [RefPermitAction],
-        makeSubject: (RefModelConfig) -> S
-    ) -> PermitVerificationFailure? {
-        var oracle = ReferencePermitModel(config: config)
-        var subject = makeSubject(config)
-        var prevSnap: RefModelSnapshot? = subject.snapshot
-
-        for (index, action) in actions.enumerated() {
-            let expectedOutcome = oracle.apply(action)
-            let actualOutcome = subject.apply(action)
-
-            if actualOutcome != expectedOutcome {
-                return PermitVerificationFailure(
-                    stepIndex: index,
-                    invariant: "Oracle-OutcomeMismatch",
-                    detail: "action=\(action) expected=\(expectedOutcome) actual=\(actualOutcome)"
-                )
-            }
-            if !subject.snapshot.semanticallyMatches(oracle.snapshot) {
-                return PermitVerificationFailure(
-                    stepIndex: index,
-                    invariant: "Oracle-SnapshotMismatch",
-                    detail: "action=\(action)\nexpected=\(oracle.snapshot)\nactual=\(subject.snapshot)"
-                )
-            }
-            if subject.globalCommittedRecords != oracle.globalCommittedRecords {
-                return PermitVerificationFailure(
-                    stepIndex: index,
-                    invariant: "Oracle-CommittedLogMismatch",
-                    detail: "action=\(action) expectedCount=\(oracle.globalCommittedRecords.count) actualCount=\(subject.globalCommittedRecords.count)"
-                )
-            }
-            if let invFailure = checkStandaloneInvariants(
-                subject: subject,
-                previousSnapshot: prevSnap,
-                lastAction: action,
-                stepIndex: index
-            ) {
-                return invFailure
-            }
-            prevSnap = subject.snapshot
-        }
-        return nil
-    }
-
-    private static func actionMustClearOutstandingTokens(
+    private static func actionEffectivelyRevokedTokens(
         _ action: RefPermitAction,
-        previousSnapshot: RefModelSnapshot?
+        outcome: RefActionOutcome,
+        prev: RefModelSnapshot,
+        curr: RefModelSnapshot
     ) -> Bool {
         switch action {
-        case .attachNewConnection, .detachConnection, .setViewOnly(true),
-             .videoInterrupted, .bindSurface, .clearPresentation, .invalidateBinding,
+        case .attachNewConnection:
+            return curr.connectionEpoch > prev.connectionEpoch
+        case .detachConnection, .videoInterrupted, .invalidateBinding,
              .revokeAuthorization, .invalidateSessionAndBeginReconnect,
-             .stopMirroring, .disconnect, .freezeVideoForRotation:
+             .stopMirroring, .disconnect, .freezeVideoForRotation, .disableControl,
+             .clearPresentation, .cancelActiveGesture:
             return true
-        case .claimOwnership(let newOwnerID, _):
-            guard let prev = previousSnapshot else { return true }
-            // 幂等无变更的同操作者 claimOwnership 为 no-op，仅在确实切换操作者或原本未授权时要求清零。
-            return !(prev.authorizationState.isAuthorized && prev.authorizationState.ownerID == newOwnerID)
+        case .setViewOnly(true):
+            return outcome == .boolResult(true)
+        case .bindSurface:
+            return outcome == .boolResult(true)
+        case .claimOwnership(let newOwnerID, let humanTakeover):
+            return humanTakeover || !(prev.authorizationState.isAuthorized && prev.authorizationState.ownerID == newOwnerID)
         case .setScreenLock(let state):
             return !state.allowsRegularInput
         default:
@@ -2719,209 +3062,591 @@ enum PermitOracleInvariantChecker {
     }
 }
 
-// MARK: - 7. 固定种子随机交错生成器（含令牌钱包与恶意输入）
+// MARK: - 7. 符号化轨迹（逻辑令牌槽位，支持无漂移缩减 · P1-3）
 
-struct RandomizedTraceGenerator: Sendable {
-    let config: RefModelConfig
+enum SymbolicIntentKind: Sendable, Equatable, Hashable {
+    case tapInBounds
+    case tapOutOfBounds
+    case touchDown(gestureSlot: Int)
+    case touchMove(gestureSlot: Int)
+    case touchUp(gestureSlot: Int)
+    case home
+    case keyDown
+    case commitText
+}
 
-    func generateTrace(seed: UInt64, stepCount: Int) -> [RefPermitAction] {
-        var rng = SplitMix64(seed: seed)
-        var shadow = ReferencePermitModel(config: config)
-        var actions: [RefPermitAction] = []
-        actions.reserveCapacity(stepCount)
+struct SymbolicContextOverride: Sendable, Equatable, Hashable {
+    var useStaleSession: Bool = false
+    var useStaleConnectionEpoch: Bool = false
+    var useOtherOwner: Bool = false
+    var omitBinding: Bool = false
+}
 
-        let owners: [UUID] = [
-            config.initialOwnerID,
-            UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+enum SymbolicPermitStep: Sendable, Equatable, Hashable {
+    case advanceClock(nanoseconds: UInt64)
+    case attachNewConnection(connTag: Int)
+    case detachConnection(allowTrustedCancel: Bool)
+    case setNextWriteOutcome(RefWriteOutcome)
+    case setScreenLock(RefScreenLockState)
+    case setViewOnly(Bool)
+    case acceptFrame(useStaleSession: Bool, frameOffset: UInt64, orientation: VideoOrientation)
+    case freezeVideoForRotation(allowTrustedCancel: Bool)
+    case videoInterrupted
+    case bindSurface(surfaceIndex: Int, allowTrustedCancel: Bool)
+    case clearPresentation(clearExpectedBinding: Bool, allowTrustedCancel: Bool)
+    case recordPresentation(surfaceIndex: Int, staleSession: Bool, staleGeometry: Bool, fabricatedFutureFrame: Bool, nilPresentedAt: Bool)
+    case disableControl(capPreset: Int)
+    case enableControl(capPreset: Int, staleSessionGuard: Bool, staleConnGuard: Bool)
+    case setBindingProof(proofTag: Int, ttlNs: UInt64?, staleSessionGuard: Bool, staleConnGuard: Bool)
+    case invalidateBinding
+    case grantAuthorization(ownerIndex: Int, staleSessionGuard: Bool, staleConnGuard: Bool, staleAuthGuard: Bool)
+    case revokeAuthorization(allowTrustedCancel: Bool)
+    case claimOwnership(ownerIndex: Int, humanTakeover: Bool)
+    case invalidateSessionAndBeginReconnect(keepVideoFrozen: Bool)
+    case markRecovered(controlReady: Bool, withProofTag: Int?, staleSessionGuard: Bool, staleConnGuard: Bool)
+    case stopMirroring
+    case disconnect
+    case cancelActiveGesture(channelTrusted: Bool)
+    case issueToken(tokenSlot: Int, intentTag: Int, kind: SymbolicIntentKind, ctxOverride: SymbolicContextOverride)
+    case duplicateIssueFromSlot(existingIntentSlot: Int, targetTokenSlot: Int)
+    case consumeTokenSlot(tokenSlot: Int)
+    case consumeTokenSlotWithPreemption(tokenSlot: Int, preemption: RefPreemptionEvent)
+}
+
+/// 符号化轨迹执行环境：在单次重放中把逻辑 `tokenSlot` / `gestureSlot` 动态解析为当次真实签发的令牌，
+/// 确保 Delta-Debugging 删除前置动作时绝不会把孤立令牌或错位 tokenID 塞进受测主体（P1-3）。
+struct SymbolicTraceRunner: Sendable {
+    static let ownerA = InputOwner.localUser.id
+    static let ownerB = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+
+    static func deterministicUUID(namespace: UInt64, tag: Int) -> UUID {
+        let hi = namespace ^ 0xA5A5_5A5A_1234_5678
+        let lo = UInt64(bitPattern: Int64(tag)) &* 0x9E37_79B9_7F4A_7C15
+        let bytes: uuid_t = (
+            UInt8((hi >> 56) & 0xFF), UInt8((hi >> 48) & 0xFF), UInt8((hi >> 40) & 0xFF), UInt8((hi >> 32) & 0xFF),
+            UInt8((hi >> 24) & 0xFF), UInt8((hi >> 16) & 0xFF), UInt8((hi >> 8) & 0xFF), UInt8(hi & 0xFF),
+            UInt8((lo >> 56) & 0xFF), UInt8((lo >> 48) & 0xFF), UInt8((lo >> 40) & 0xFF), UInt8((lo >> 32) & 0xFF),
+            UInt8((lo >> 24) & 0xFF), UInt8((lo >> 16) & 0xFF), UInt8((lo >> 8) & 0xFF), UInt8(lo & 0xFF)
+        )
+        return UUID(uuid: bytes)
+    }
+
+    static func surfaces(for deviceID: UUID) -> [SurfaceBindingKey] {
+        [
+            SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(uuidString: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")!, bindingGeneration: 1, deviceID: deviceID),
+            SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(uuidString: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")!, bindingGeneration: 2, deviceID: deviceID)
         ]
-        let surfaces: [SurfaceBindingKey] = [
-            SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(uuidString: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")!, bindingGeneration: 1, deviceID: config.deviceID),
-            SurfaceBindingKey(windowID: "window.main", surfaceID: UUID(uuidString: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")!, bindingGeneration: 2, deviceID: config.deviceID)
-        ]
+    }
 
-        var tokenWallet: [RefPermitToken] = []
-        var consumedOrRejectedWallet: [RefPermitToken] = []
-        var knownIntents: [RefInputIntent] = []
-        var nextConnCounter: UInt64 = 1
-        var nextFrameID: UInt64 = 1
-        var nextIntentSeq: UInt64 = 1
-        var activeGestureCandidate: UUID? = nil
-
-        func deterministicUUID(tag: UInt64, counter: UInt64) -> UUID {
-            let hi = tag ^ (seed &* 0x9E37_79B9)
-            let lo = counter &* 0xBF58_476D_1CE4_E5B9
-            let bytes: uuid_t = (
-                UInt8((hi >> 56) & 0xFF), UInt8((hi >> 48) & 0xFF), UInt8((hi >> 40) & 0xFF), UInt8((hi >> 32) & 0xFF),
-                UInt8((hi >> 24) & 0xFF), UInt8((hi >> 16) & 0xFF), UInt8((hi >> 8) & 0xFF), UInt8(hi & 0xFF),
-                UInt8((lo >> 56) & 0xFF), UInt8((lo >> 48) & 0xFF), UInt8((lo >> 40) & 0xFF), UInt8((lo >> 32) & 0xFF),
-                UInt8((lo >> 24) & 0xFF), UInt8((lo >> 16) & 0xFF), UInt8((lo >> 8) & 0xFF), UInt8(lo & 0xFF)
-            )
-            return UUID(uuid: bytes)
+    static func capabilityPreset(_ index: Int) -> Set<CapabilityName> {
+        switch index % 3 {
+        case 0: return [.video, .capture, .tap, .drag, .hold, .home, .back, .keyboard, .text]
+        case 1: return [.video, .capture, .tap, .home]
+        default: return [.video, .capture, .drag, .home]
         }
+    }
 
-        // 先建立初始连接与首帧，让随机探索尽快进入高密度可控与抢占区间。
-        func record(_ action: RefPermitAction) {
-            actions.append(action)
-            let outcome = shadow.apply(action)
-            switch outcome {
-            case .issuedToken(.success(let tok)):
-                tokenWallet.append(tok)
-                if tokenWallet.count > 12 { tokenWallet.removeFirst() }
-            case .dispatch(let res):
-                if case .consumeToken(let tok) = action {
-                    tokenWallet.removeAll { $0.tokenID == tok.tokenID }
-                    consumedOrRejectedWallet.append(tok)
-                    if consumedOrRejectedWallet.count > 12 { consumedOrRejectedWallet.removeFirst() }
-                    if case .committed = res, case .touchDown = tok.action {
-                        activeGestureCandidate = tok.gestureID
-                    } else if case .committed = res, tok.action == .touchCancel || isTouchUp(tok.action) {
-                        activeGestureCandidate = nil
-                    }
+    /// 仅跑独立不变量核验（零参考模型差分依赖），用于证明 10 项强制变异均被真实安全不变量直接捕获！
+    static func runStandaloneInvariants<S: PermitModelSubject>(
+        config: RefModelConfig,
+        steps: [SymbolicPermitStep],
+        makeSubject: (RefModelConfig) -> S
+    ) -> PermitVerificationFailure? {
+        var subject = makeSubject(config)
+        var tracker = StandaloneInvariantTracker()
+        var tokensBySlot: [Int: RefPermitToken] = [:]
+        var intentsBySlot: [Int: RefInputIntent] = [:]
+        var nextSeq: UInt64 = 1
+        var nextFrame: UInt64 = 1
+        let surfaceList = surfaces(for: config.deviceID)
+
+        for (idx, step) in steps.enumerated() {
+            guard let concrete = resolveStep(
+                step,
+                snapshot: subject.snapshot,
+                config: config,
+                surfaces: surfaceList,
+                tokensBySlot: tokensBySlot,
+                intentsBySlot: intentsBySlot,
+                nextSeq: &nextSeq,
+                nextFrame: &nextFrame
+            ) else {
+                continue
+            }
+
+            let outcome = subject.apply(concrete)
+            recordSlotBindings(step: step, concrete: concrete, outcome: outcome, tokensBySlot: &tokensBySlot, intentsBySlot: &intentsBySlot)
+            if let fail = tracker.observeStep(subject: subject, action: concrete, outcome: outcome, stepIndex: idx) {
+                return fail
+            }
+        }
+        return nil
+    }
+
+    /// 将受测主体与独立 ReferencePermitModel 做逐步差分对账（含 allConnections 与 7 条独立不变量）。
+    static func runDifferential<S: PermitModelSubject>(
+        config: RefModelConfig,
+        steps: [SymbolicPermitStep],
+        makeSubject: (RefModelConfig) -> S
+    ) -> PermitVerificationFailure? {
+        var oracle = ReferencePermitModel(config: config)
+        var subject = makeSubject(config)
+        var tracker = StandaloneInvariantTracker()
+        var oracleTokensBySlot: [Int: RefPermitToken] = [:]
+        var subjectTokensBySlot: [Int: RefPermitToken] = [:]
+        var intentsBySlot: [Int: RefInputIntent] = [:]
+        var nextSeq: UInt64 = 1
+        var nextFrame: UInt64 = 1
+        let surfaceList = surfaces(for: config.deviceID)
+
+        for (idx, step) in steps.enumerated() {
+            let baseSnap = oracle.snapshot
+            guard let oracleConcrete = resolveStep(
+                step,
+                snapshot: baseSnap,
+                config: config,
+                surfaces: surfaceList,
+                tokensBySlot: oracleTokensBySlot,
+                intentsBySlot: intentsBySlot,
+                nextSeq: &nextSeq,
+                nextFrame: &nextFrame
+            ) else {
+                continue
+            }
+            // 对 consume 类动作，受测主体使用自身签发出来的对应槽位令牌（若存在），保证同槽对应。
+            let subjectConcrete: RefPermitAction
+            switch step {
+            case .consumeTokenSlot(let slot):
+                if let tok = subjectTokensBySlot[slot] {
+                    subjectConcrete = .consumeToken(tok)
+                } else {
+                    subjectConcrete = oracleConcrete
+                }
+            case .consumeTokenSlotWithPreemption(let slot, let preemption):
+                if let tok = subjectTokensBySlot[slot] {
+                    subjectConcrete = .consumeTokenWithInterleavedPreemption(tok, preemption: preemption)
+                } else {
+                    subjectConcrete = oracleConcrete
                 }
             default:
+                subjectConcrete = oracleConcrete
+            }
+
+            let expectedOutcome = oracle.apply(oracleConcrete)
+            let actualOutcome = subject.apply(subjectConcrete)
+
+            recordSlotBindings(step: step, concrete: oracleConcrete, outcome: expectedOutcome, tokensBySlot: &oracleTokensBySlot, intentsBySlot: &intentsBySlot)
+            recordSlotBindings(step: step, concrete: subjectConcrete, outcome: actualOutcome, tokensBySlot: &subjectTokensBySlot, intentsBySlot: &intentsBySlot)
+
+            if let invFail = tracker.observeStep(subject: subject, action: subjectConcrete, outcome: actualOutcome, stepIndex: idx) {
+                return invFail
+            }
+            if actualOutcome != expectedOutcome {
+                return PermitVerificationFailure(
+                    stepIndex: idx,
+                    invariant: "Oracle-OutcomeMismatch",
+                    detail: "step=\(step) expected=\(expectedOutcome) actual=\(actualOutcome)"
+                )
+            }
+            if !subject.snapshot.semanticallyMatches(oracle.snapshot) {
+                return PermitVerificationFailure(
+                    stepIndex: idx,
+                    invariant: "Oracle-SnapshotMismatch",
+                    detail: "step=\(step)\nexpected=\(oracle.snapshot)\nactual=\(subject.snapshot)"
+                )
+            }
+            if subject.globalCommittedRecords != oracle.globalCommittedRecords {
+                return PermitVerificationFailure(
+                    stepIndex: idx,
+                    invariant: "Oracle-CommittedLogMismatch",
+                    detail: "step=\(step) expectedCount=\(oracle.globalCommittedRecords.count) actualCount=\(subject.globalCommittedRecords.count)"
+                )
+            }
+            if subject.allConnections != oracle.allConnections {
+                return PermitVerificationFailure(
+                    stepIndex: idx,
+                    invariant: "Oracle-ConnectionsLogMismatch",
+                    detail: "step=\(step) 连接日志（含 writeAttempts）与参考模型不一致"
+                )
+            }
+        }
+        return nil
+    }
+
+    private static func recordSlotBindings(
+        step: SymbolicPermitStep,
+        concrete: RefPermitAction,
+        outcome: RefActionOutcome,
+        tokensBySlot: inout [Int: RefPermitToken],
+        intentsBySlot: inout [Int: RefInputIntent]
+    ) {
+        switch step {
+        case .issueToken(let slot, _, _, _):
+            if case .issueToken(let intent) = concrete {
+                intentsBySlot[slot] = intent
+            }
+            if case .issuedToken(.success(let tok)) = outcome {
+                tokensBySlot[slot] = tok
+            }
+        case .duplicateIssueFromSlot(_, let targetSlot):
+            if case .issuedToken(.success(let tok)) = outcome {
+                tokensBySlot[targetSlot] = tok
+            }
+        default:
+            break
+        }
+    }
+
+    static func resolveStep(
+        _ step: SymbolicPermitStep,
+        snapshot snap: RefModelSnapshot,
+        config: RefModelConfig,
+        surfaces: [SurfaceBindingKey],
+        tokensBySlot: [Int: RefPermitToken],
+        intentsBySlot: [Int: RefInputIntent],
+        nextSeq: inout UInt64,
+        nextFrame: inout UInt64
+    ) -> RefPermitAction? {
+        let owners = [config.initialOwnerID, ownerB]
+
+        switch step {
+        case .advanceClock(let ns):
+            return .advanceClock(nanoseconds: ns)
+        case .attachNewConnection(let tag):
+            return .attachNewConnection(connectionID: deterministicUUID(namespace: 0xC001, tag: tag))
+        case .detachConnection(let allow):
+            return .detachConnection(allowTrustedCancel: allow, reason: "断开")
+        case .setNextWriteOutcome(let outcome):
+            return .setNextWriteOutcome(outcome)
+        case .setScreenLock(let state):
+            return .setScreenLock(state)
+        case .setViewOnly(let flag):
+            return .setViewOnly(flag)
+        case .acceptFrame(let stale, let offset, let orient):
+            let gen = stale && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let fid = nextFrame + offset
+            nextFrame = fid + 1
+            let size = orient.isLandscapeRotation ? PixelSize(width: 2340, height: 1080) : PixelSize(width: 1080, height: 2340)
+            return .acceptFrame(sessionGeneration: gen, frameID: fid, orientation: orient, sourceSize: size)
+        case .freezeVideoForRotation(let allow):
+            return .freezeVideoForRotation(allowTrustedCancel: allow)
+        case .videoInterrupted:
+            return .videoInterrupted
+        case .bindSurface(let idx, let allow):
+            return .bindSurface(surfaces[idx % surfaces.count], allowTrustedCancel: allow)
+        case .clearPresentation(let clearExp, let allow):
+            return .clearPresentation(clearExpectedBinding: clearExp, allowTrustedCancel: allow)
+        case .recordPresentation(let idx, let staleSess, let staleGeo, let fabricatedFuture, let nilPres):
+            let binding = surfaces[idx % surfaces.count]
+            let gen = staleSess && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let geo = staleGeo ? max(0, snap.geometryID &- 1) : snap.geometryID
+            let fid: UInt64 = fabricatedFuture ? ((snap.latestFrameID ?? 1) &+ 500) : (snap.latestFrameID ?? 1)
+            return .recordPresentation(RefPresentationReceipt(
+                binding: binding,
+                sessionGeneration: gen,
+                frameID: fid,
+                geometryID: geo,
+                producedAtNanoseconds: snap.nowNanoseconds,
+                presentedAtNanoseconds: nilPres ? nil : (snap.nowNanoseconds &+ 4_000_000)
+            ))
+        case .disableControl(let preset):
+            return .disableControl(capabilities: capabilityPreset(preset))
+        case .enableControl(let preset, let staleGen, let staleConn):
+            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            return .enableControl(capabilities: capabilityPreset(preset), expectedSession: expGen, expectedConnectionEpoch: expConn)
+        case .setBindingProof(let tag, let ttl, let staleGen, let staleConn):
+            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            let proof = RefBindingProof(
+                proofID: deterministicUUID(namespace: 0xB10D, tag: tag),
+                verifiedAtNanoseconds: snap.nowNanoseconds,
+                validForNanoseconds: ttl
+            )
+            return .setBindingProof(proof, expectedSession: expGen, expectedConnectionEpoch: expConn)
+        case .invalidateBinding:
+            return .invalidateBinding
+        case .grantAuthorization(let ownerIdx, let staleGen, let staleConn, let staleAuth):
+            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            let expAuth = staleAuth && snap.authorizationState.sequence > 0 ? snap.authorizationState.sequence - 1 : snap.authorizationState.sequence
+            return .grantAuthorization(
+                ownerID: owners[ownerIdx % owners.count],
+                expectedSession: expGen,
+                expectedConnectionEpoch: expConn,
+                expectedAuthSequence: expAuth
+            )
+        case .revokeAuthorization(let allow):
+            return .revokeAuthorization(allowTrustedCancel: allow, reason: "撤权")
+        case .claimOwnership(let ownerIdx, let takeover):
+            return .claimOwnership(ownerID: owners[ownerIdx % owners.count], humanTakeover: takeover)
+        case .invalidateSessionAndBeginReconnect(let keepFrozen):
+            return .invalidateSessionAndBeginReconnect(keepVideoFrozen: keepFrozen)
+        case .markRecovered(let ready, let proofTag, let staleGen, let staleConn):
+            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            let proof = proofTag.map {
+                RefBindingProof(proofID: deterministicUUID(namespace: 0xB10D, tag: $0), verifiedAtNanoseconds: snap.nowNanoseconds, validForNanoseconds: 100_000_000)
+            }
+            return .markRecovered(controlReady: ready, bindingProof: proof, expectedSession: expGen, expectedConnectionEpoch: expConn)
+        case .stopMirroring:
+            return .stopMirroring
+        case .disconnect:
+            return .disconnect
+        case .cancelActiveGesture(let trusted):
+            return .cancelActiveGesture(channelTrusted: trusted)
+        case .issueToken(_, let intentTag, let kind, let override):
+            let ctx = RefInputContext(
+                deviceID: config.deviceID,
+                sessionGeneration: override.useStaleSession && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration,
+                connectionEpoch: override.useStaleConnectionEpoch && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch,
+                authorizationSequence: snap.authorizationState.sequence,
+                geometryID: snap.geometryID,
+                ownerID: override.useOtherOwner ? ownerB : (snap.authorizationState.ownerID ?? config.initialOwnerID),
+                binding: override.omitBinding ? nil : (snap.activePresentation?.binding ?? snap.expectedSurfaceBinding)
+            )
+            let gid: UUID?
+            let act: RefInputAction
+            switch kind {
+            case .tapInBounds:
+                gid = nil; act = .tap(u: 0.4, v: 0.6)
+            case .tapOutOfBounds:
+                gid = nil; act = .tap(u: 1.2, v: 0.5)
+            case .touchDown(let gSlot):
+                gid = deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchDown(u: 0.3, v: 0.3)
+            case .touchMove(let gSlot):
+                gid = snap.activeGesture?.gestureID ?? deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchMove(u: 0.5, v: 0.5)
+            case .touchUp(let gSlot):
+                gid = snap.activeGesture?.gestureID ?? deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchUp(u: 0.7, v: 0.7)
+            case .home:
+                gid = nil; act = .home
+            case .keyDown:
+                gid = nil; act = .keyDown(usage: 0x04)
+            case .commitText:
+                gid = nil; act = .commitText(length: 4)
+            }
+            let seq = nextSeq; nextSeq &+= 1
+            return .issueToken(RefInputIntent(
+                intentID: deterministicUUID(namespace: 0x107E, tag: intentTag),
+                context: ctx,
+                gestureID: gid,
+                sequence: seq,
+                action: act,
+                enqueuedAtNanoseconds: snap.nowNanoseconds
+            ))
+        case .duplicateIssueFromSlot(let existingSlot, _):
+            guard let intent = intentsBySlot[existingSlot] else { return nil }
+            return .issueToken(intent)
+        case .consumeTokenSlot(let slot):
+            guard let tok = tokensBySlot[slot] else { return nil }
+            return .consumeToken(tok)
+        case .consumeTokenSlotWithPreemption(let slot, let preemption):
+            guard let tok = tokensBySlot[slot] else { return nil }
+            return .consumeTokenWithInterleavedPreemption(tok, preemption: preemption)
+        }
+    }
+}
+
+// MARK: - 8. 状态感知固定种子随机符号轨迹生成器
+
+struct RandomizedSymbolicTraceGenerator: Sendable {
+    let config: RefModelConfig
+
+    func generateSteps(seed: UInt64, stepCount: Int) -> [SymbolicPermitStep] {
+        var rng = SplitMix64(seed: seed)
+        var shadow = ReferencePermitModel(config: config)
+        var tokensBySlot: [Int: RefPermitToken] = [:]
+        var intentsBySlot: [Int: RefInputIntent] = [:]
+        var liveSlots: [Int] = []
+        var usedOrRejectedSlots: [Int] = []
+        var commitRejectedSlots: [Int] = []
+        var shadowRejectedIssueSlots: [Int] = []
+        var steps: [SymbolicPermitStep] = []
+        steps.reserveCapacity(stepCount)
+
+        let surfaceList = SymbolicTraceRunner.surfaces(for: config.deviceID)
+        var nextConnTag = 1
+        var nextProofTag = 1
+        var nextTokenSlot = 1
+        var nextIntentTag = 1
+        var nextGestureSlot = 1
+        var nextSeq: UInt64 = 1
+        var nextFrame: UInt64 = 1
+
+        func emit(_ step: SymbolicPermitStep) {
+            steps.append(step)
+            guard let concrete = SymbolicTraceRunner.resolveStep(
+                step,
+                snapshot: shadow.snapshot,
+                config: config,
+                surfaces: surfaceList,
+                tokensBySlot: tokensBySlot,
+                intentsBySlot: intentsBySlot,
+                nextSeq: &nextSeq,
+                nextFrame: &nextFrame
+            ) else {
+                return
+            }
+            let out = shadow.apply(concrete)
+            switch step {
+            case .issueToken(let slot, _, _, _):
+                if case .issueToken(let intent) = concrete {
+                    intentsBySlot[slot] = intent
+                }
+                if case .issuedToken(.success(let tok)) = out {
+                    tokensBySlot[slot] = tok
+                    liveSlots.append(slot)
+                    if liveSlots.count > 10 { liveSlots.removeFirst() }
+                } else {
+                    shadowRejectedIssueSlots.append(slot)
+                    if shadowRejectedIssueSlots.count > 12 { shadowRejectedIssueSlots.removeFirst() }
+                }
+            case .duplicateIssueFromSlot(_, let targetSlot):
+                if case .issuedToken(.success(let tok)) = out {
+                    tokensBySlot[targetSlot] = tok
+                    liveSlots.append(targetSlot)
+                    if liveSlots.count > 10 { liveSlots.removeFirst() }
+                }
+            case .consumeTokenSlot(let slot), .consumeTokenSlotWithPreemption(let slot, _):
+                liveSlots.removeAll { $0 == slot }
+                shadowRejectedIssueSlots.removeAll { $0 == slot }
+                usedOrRejectedSlots.append(slot)
+                if usedOrRejectedSlots.count > 12 { usedOrRejectedSlots.removeFirst() }
+                if case .dispatch(.rejected(let reason)) = out,
+                   reason != .permitTokenAlreadyConsumed && reason != .permitTokenRevokedOrUnknown {
+                    commitRejectedSlots.append(slot)
+                    if commitRejectedSlots.count > 6 { commitRejectedSlots.removeFirst() }
+                }
+            default:
+                if shadow.snapshot.outstandingTokenCount == 0 {
+                    liveSlots.removeAll(keepingCapacity: true)
+                    commitRejectedSlots.removeAll(keepingCapacity: true)
+                }
+                if case .setScreenLock = step {
+                    shadowRejectedIssueSlots.removeAll(keepingCapacity: true)
+                }
                 break
             }
         }
 
-        for step in 0..<stepCount {
+        // 按混洗后的伪随机数切分工作负载画像：0=均衡混沌 / 1=高密输入突发与手势交错 / 2=锁屏与门禁压力
+        let workloadProfile = rng.nextInt(upperBound: 3)
+        let autoArmProbability = workloadProfile == 2 ? 48 : (workloadProfile == 1 ? 82 : 58)
+
+        for _ in 0..<stepCount {
             let snap = shadow.snapshot
-            let isBindingValid: Bool = !config.bindingRequired || (snap.bindingProofID != nil)
-            let isPresentationReady: Bool = !config.requiresPresentationEvidence || (
+            let isBindingReady = !config.bindingRequired || (snap.bindingProofID != nil)
+            let isPresReady = !config.requiresPresentationEvidence || (
                 snap.expectedSurfaceBinding != nil
                     && snap.activePresentation?.binding == snap.expectedSurfaceBinding
                     && snap.activePresentation?.sessionGeneration == snap.sessionGeneration
                     && snap.activePresentation?.geometryID == snap.geometryID
             )
-            let isFullyArmed: Bool = !snap.isViewOnly
+            let isArmed = !snap.isViewOnly
                 && snap.screenLockState.allowsRegularInput
                 && snap.activeConnectionID != nil
                 && snap.videoReady
                 && !snap.videoInputFrozen
                 && !snap.requiresFreshFrameForControl
                 && snap.controlReady
-                && isBindingValid
-                && isPresentationReady
+                && isBindingReady
+                && isPresReady
                 && snap.authorizationState.isAuthorized
 
-            // 状态感知推进：若当前处于未就绪态且非永久只读，以较高概率推进到武装可控态，
-            // 避免纯均匀随机把 99% 步数耗在断连/未授权态而遗漏高危多令牌与手势交错区。
-            if !config.isPermanentlyViewOnly && !isFullyArmed && rng.nextInt(upperBound: 100) < 62 {
-                let repairAction: RefPermitAction
+            // 状态感知推进到武装态；在画像 2 中先建立连接/画面/控制通道再延迟解锁，使 .unknown/.locked + 通道就绪状态被充分探索。
+            if !config.isPermanentlyViewOnly && !isArmed && rng.nextInt(upperBound: 100) < autoArmProbability {
                 if snap.isViewOnly {
-                    repairAction = .setViewOnly(false)
+                    emit(.setViewOnly(false))
                 } else if snap.activeConnectionID == nil {
-                    let cid = deterministicUUID(tag: 1, counter: nextConnCounter); nextConnCounter += 1
-                    repairAction = .attachNewConnection(connectionID: cid)
-                } else if !snap.screenLockState.allowsRegularInput {
-                    repairAction = .setScreenLock(.unlocked)
+                    let tag = nextConnTag; nextConnTag += 1
+                    emit(.attachNewConnection(connTag: tag))
+                } else if workloadProfile != 2 && !snap.screenLockState.allowsRegularInput {
+                    emit(.setScreenLock(.unlocked))
                 } else if !snap.videoReady || snap.videoInputFrozen || snap.requiresFreshFrameForControl || snap.geometryID == 0 {
-                    let orient: VideoOrientation = rng.pick([.portrait0, .landscape90])
-                    let size = orient.isLandscapeRotation ? PixelSize(width: 2340, height: 1080) : PixelSize(width: 1080, height: 2340)
-                    repairAction = .acceptFrame(sessionGeneration: snap.sessionGeneration, frameID: nextFrameID, orientation: orient, sourceSize: size)
-                    nextFrameID += 1
+                    emit(.acceptFrame(useStaleSession: false, frameOffset: 0, orientation: rng.pick([.portrait0, .landscape90])))
                 } else if config.bindingRequired && snap.bindingProofID == nil {
-                    let proof = RefBindingProof(
-                        proofID: deterministicUUID(tag: 6, counter: UInt64(step + 1)),
-                        verifiedAtNanoseconds: snap.nowNanoseconds,
-                        validForNanoseconds: 200_000_000
-                    )
-                    repairAction = .setBindingProof(proof, expectedSession: snap.sessionGeneration, expectedConnectionEpoch: snap.connectionEpoch)
+                    let pTag = nextProofTag; nextProofTag += 1
+                    emit(.setBindingProof(proofTag: pTag, ttlNs: 200_000_000, staleSessionGuard: false, staleConnGuard: false))
                 } else if config.requiresPresentationEvidence && snap.expectedSurfaceBinding == nil {
-                    repairAction = .bindSurface(surfaces[0], allowTrustedCancel: false)
-                } else if config.requiresPresentationEvidence && !isPresentationReady {
-                    let binding = snap.expectedSurfaceBinding ?? surfaces[0]
-                    let receipt = RefPresentationReceipt(
-                        binding: binding,
-                        sessionGeneration: snap.sessionGeneration,
-                        frameID: snap.latestFrameID ?? nextFrameID,
-                        geometryID: snap.geometryID,
-                        producedAtNanoseconds: snap.nowNanoseconds,
-                        presentedAtNanoseconds: snap.nowNanoseconds &+ 4_000_000
-                    )
-                    repairAction = .recordPresentation(receipt)
+                    emit(.bindSurface(surfaceIndex: 0, allowTrustedCancel: false))
+                } else if config.requiresPresentationEvidence && !isPresReady {
+                    emit(.recordPresentation(surfaceIndex: 0, staleSession: false, staleGeometry: false, fabricatedFutureFrame: false, nilPresentedAt: false))
                 } else if !snap.controlReady {
-                    repairAction = .updateControl(
-                        ready: true,
-                        capabilities: [.video, .capture, .tap, .drag, .hold, .home, .back, .keyboard, .text],
-                        expectedSession: snap.sessionGeneration,
-                        expectedConnectionEpoch: snap.connectionEpoch
-                    )
+                    emit(.enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false))
+                } else if !snap.screenLockState.allowsRegularInput {
+                    // 画像 2 在通道已就绪但仍锁屏/未知时，先偶发尝试违规授权或签发消费，再推进解锁
+                    if workloadProfile == 2 && rng.nextInt(upperBound: 3) != 0 {
+                        emit(.grantAuthorization(ownerIndex: 0, staleSessionGuard: false, staleConnGuard: false, staleAuthGuard: false))
+                    } else {
+                        emit(.setScreenLock(.unlocked))
+                    }
                 } else {
-                    repairAction = .grantAuthorization(
-                        ownerID: owners[0],
-                        expectedSession: snap.sessionGeneration,
-                        expectedConnectionEpoch: snap.connectionEpoch,
-                        expectedAuthSequence: nil
-                    )
+                    emit(.grantAuthorization(ownerIndex: 0, staleSessionGuard: false, staleConnGuard: false, staleAuthGuard: false))
                 }
-                record(repairAction)
                 continue
             }
 
             let roll = rng.nextInt(upperBound: 100)
-            let action: RefPermitAction
+            // 画像 1（高密输入突发）：90% 集中在签发/消费/重放与手势交错，10% 生命周期扰动
+            let issueUpper = workloadProfile == 1 ? 42 : 28
+            let consumeUpper = workloadProfile == 1 ? 72 : 52
+            let replayUpper = workloadProfile == 1 ? 90 : 64
+            let connUpper = workloadProfile == 1 ? 92 : 72
+            let videoUpper = workloadProfile == 1 ? 94 : 80
+            let controlUpper = workloadProfile == 1 ? 96 : 86
+            let authLockUpper = workloadProfile == 1 ? 98 : 94
 
             switch roll {
-            case 0..<26:
-                // 签发令牌（包含正常点击、并发双 touchDown、活跃手势内的 touchMove/touchUp/非法二段 touchDown、重复 intentID 与过期上下文）
-                if !knownIntents.isEmpty && rng.nextInt(upperBound: 8) == 0 {
-                    action = .issueToken(rng.pick(knownIntents))
+            case 0..<issueUpper:
+                if !intentsBySlot.isEmpty && rng.nextInt(upperBound: 8) == 0 {
+                    let existingSlot = rng.pick(Array(intentsBySlot.keys).sorted())
+                    let tSlot = nextTokenSlot; nextTokenSlot += 1
+                    emit(.duplicateIssueFromSlot(existingIntentSlot: existingSlot, targetTokenSlot: tSlot))
                 } else {
-                    let stale = rng.nextInt(upperBound: 7) == 0
-                    let ctx = RefInputContext(
-                        deviceID: config.deviceID,
-                        sessionGeneration: stale && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration,
-                        connectionEpoch: stale && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch,
-                        authorizationSequence: snap.authorizationState.sequence,
-                        geometryID: snap.geometryID,
-                        ownerID: rng.nextInt(upperBound: 8) == 0 ? owners[1] : (snap.authorizationState.ownerID ?? owners[0]),
-                        binding: snap.activePresentation?.binding ?? snap.expectedSurfaceBinding
-                    )
-                    let gid: UUID?
-                    let act: RefInputAction
-                    let actionKind = rng.nextInt(upperBound: 8)
-                    switch actionKind {
-                    case 0, 1:
-                        gid = nil
-                        act = rng.nextInt(upperBound: 8) == 0 ? .tap(u: 1.2, v: 0.5) : .tap(u: 0.4, v: 0.6)
-                    case 2, 3:
-                        // 刻意允许在无手势或已有手势时都尝试签发新 touchDown（直击双 touchDown 与被拒复活反例！）
-                        gid = deterministicUUID(tag: 2, counter: nextIntentSeq)
-                        act = .touchDown(u: 0.3, v: 0.3)
-                    case 4:
-                        gid = snap.activeGesture?.gestureID ?? activeGestureCandidate ?? deterministicUUID(tag: 2, counter: nextIntentSeq)
-                        act = .touchMove(u: 0.5, v: 0.5)
-                    case 5:
-                        gid = snap.activeGesture?.gestureID ?? activeGestureCandidate ?? deterministicUUID(tag: 2, counter: nextIntentSeq)
-                        act = .touchUp(u: 0.7, v: 0.7)
-                    case 6:
-                        gid = nil
-                        act = .home
-                    default:
-                        gid = nil
-                        act = rng.nextBool() ? .keyDown(usage: 0x04) : .commitText(length: 4)
+                    let slot = nextTokenSlot; nextTokenSlot += 1
+                    let iTag = nextIntentTag; nextIntentTag += 1
+                    let kind: SymbolicIntentKind
+                    if snap.activeGesture != nil {
+                        // 手势进行中时高密度探索竞争 touchDown、合法 touchMove 与收尾 touchUp
+                        switch rng.nextInt(upperBound: 6) {
+                        case 0, 1:
+                            let gSlot = nextGestureSlot; nextGestureSlot += 1
+                            kind = .touchDown(gestureSlot: gSlot)
+                        case 2:
+                            kind = .touchMove(gestureSlot: max(1, nextGestureSlot - 1))
+                        case 3, 4:
+                            kind = .touchUp(gestureSlot: max(1, nextGestureSlot - 1))
+                        default:
+                            kind = .tapInBounds
+                        }
+                    } else {
+                        switch rng.nextInt(upperBound: 8) {
+                        case 0, 1: kind = rng.nextInt(upperBound: 8) == 0 ? .tapOutOfBounds : .tapInBounds
+                        case 2, 3, 4, 5:
+                            let gSlot = nextGestureSlot; nextGestureSlot += 1
+                            kind = .touchDown(gestureSlot: gSlot)
+                        case 6: kind = .home
+                        default: kind = rng.nextBool() ? .keyDown : .commitText
+                        }
                     }
-                    let intent = RefInputIntent(
-                        intentID: deterministicUUID(tag: 3, counter: nextIntentSeq),
-                        context: ctx,
-                        gestureID: gid,
-                        sequence: nextIntentSeq,
-                        action: act,
-                        requiredCapabilityOverride: nil,
-                        enqueuedAtNanoseconds: snap.nowNanoseconds
+                    let override = SymbolicContextOverride(
+                        useStaleSession: rng.nextInt(upperBound: 8) == 0,
+                        useStaleConnectionEpoch: rng.nextInt(upperBound: 8) == 0,
+                        useOtherOwner: rng.nextInt(upperBound: 8) == 0,
+                        omitBinding: rng.nextInt(upperBound: 10) == 0
                     )
-                    nextIntentSeq += 1
-                    knownIntents.append(intent)
-                    if knownIntents.count > 10 { knownIntents.removeFirst() }
-                    action = .issueToken(intent)
+                    emit(.issueToken(tokenSlot: slot, intentTag: iTag, kind: kind, ctxOverride: override))
                 }
 
-            case 26..<48:
-                // 消费钱包中的令牌（支持乱序消费 + 高频抢占交错 TOCTOU 探测）
-                if !tokenWallet.isEmpty {
-                    let tok = rng.pick(tokenWallet)
-                    if rng.nextInt(upperBound: 4) == 0 {
-                        let newCID = deterministicUUID(tag: 4, counter: nextConnCounter); nextConnCounter += 1
+            case issueUpper..<consumeUpper:
+                if !shadowRejectedIssueSlots.isEmpty && (liveSlots.isEmpty || rng.nextInt(upperBound: 3) == 0) {
+                    let chosen = rng.nextBool() ? shadowRejectedIssueSlots.last! : rng.pick(shadowRejectedIssueSlots)
+                    emit(.consumeTokenSlot(tokenSlot: chosen))
+                } else if !liveSlots.isEmpty {
+                    let slot = rng.pick(liveSlots)
+                    if workloadProfile != 1 && rng.nextInt(upperBound: 4) == 0 {
+                        let newConnTag = nextConnTag; nextConnTag += 1
+                        let newCID = SymbolicTraceRunner.deterministicUUID(namespace: 0xC001, tag: newConnTag)
                         let preemptions: [RefPreemptionEvent] = [
                             .revokeAuthorization,
                             .detachAndAttachNewConnection(newConnectionID: newCID),
@@ -2929,179 +3654,135 @@ struct RandomizedTraceGenerator: Sendable {
                             .setViewOnlyTrue,
                             .invalidateSession
                         ]
-                        action = .consumeTokenWithInterleavedPreemption(tok, preemption: rng.pick(preemptions))
+                        emit(.consumeTokenSlotWithPreemption(tokenSlot: slot, preemption: rng.pick(preemptions)))
                     } else {
-                        action = .consumeToken(tok)
+                        emit(.consumeTokenSlot(tokenSlot: slot))
                     }
-                } else if !consumedOrRejectedWallet.isEmpty {
-                    action = .consumeToken(rng.pick(consumedOrRejectedWallet))
+                } else if !commitRejectedSlots.isEmpty {
+                    emit(.consumeTokenSlot(tokenSlot: rng.pick(commitRejectedSlots)))
+                } else if !usedOrRejectedSlots.isEmpty {
+                    emit(.consumeTokenSlot(tokenSlot: rng.pick(usedOrRejectedSlots)))
                 } else {
-                    action = .advanceClock(nanoseconds: 5_000_000)
+                    emit(.advanceClock(nanoseconds: 5_000_000))
                 }
 
-            case 48..<60:
-                // 高频故意重放已消费或被拒令牌（直击 allowDoubleTokenConsumption 与 retainTokenOnRejectedCommit！）
-                if !consumedOrRejectedWallet.isEmpty {
-                    action = .consumeToken(rng.pick(consumedOrRejectedWallet))
-                } else if !tokenWallet.isEmpty {
-                    action = .consumeToken(rng.pick(tokenWallet))
+            case consumeUpper..<replayUpper:
+                if !commitRejectedSlots.isEmpty && rng.nextInt(upperBound: 2) == 0 {
+                    emit(.consumeTokenSlot(tokenSlot: rng.pick(commitRejectedSlots)))
+                } else if !shadowRejectedIssueSlots.isEmpty && rng.nextInt(upperBound: 3) == 0 {
+                    let chosen = rng.nextBool() ? shadowRejectedIssueSlots.last! : rng.pick(shadowRejectedIssueSlots)
+                    emit(.consumeTokenSlot(tokenSlot: chosen))
+                } else if !usedOrRejectedSlots.isEmpty {
+                    emit(.consumeTokenSlot(tokenSlot: rng.pick(usedOrRejectedSlots)))
+                } else if !liveSlots.isEmpty {
+                    emit(.consumeTokenSlot(tokenSlot: rng.pick(liveSlots)))
                 } else {
-                    action = .advanceClock(nanoseconds: 10_000_000)
+                    emit(.advanceClock(nanoseconds: 10_000_000))
                 }
 
-            case 60..<69:
-                // 连接切换 / 断开 / 写入故障注入（notSent / deliveryUnknown）
-                let sub = rng.nextInt(upperBound: 4)
-                switch sub {
+            case replayUpper..<connUpper:
+                switch rng.nextInt(upperBound: 4) {
                 case 0:
-                    let cid = deterministicUUID(tag: 5, counter: nextConnCounter); nextConnCounter += 1
-                    action = .attachNewConnection(connectionID: cid)
+                    if nextConnTag > 1 && rng.nextInt(upperBound: 6) == 0 {
+                        // 偶发尝试复用旧连接 ID，验证不可重绑定 no-op 不误报 INV-4 / INV-7
+                        let reuseTag = rng.nextInt(upperBound: nextConnTag - 1) + 1
+                        emit(.attachNewConnection(connTag: reuseTag))
+                    } else {
+                        let tag = nextConnTag; nextConnTag += 1
+                        emit(.attachNewConnection(connTag: tag))
+                    }
                 case 1:
-                    action = .detachConnection(allowTrustedCancel: rng.nextBool(), reason: "随机断开")
+                    emit(.detachConnection(allowTrustedCancel: rng.nextBool()))
                 case 2:
-                    action = .setNextWriteOutcome(.notSent(reason: "写入前已断开"))
+                    emit(.setNextWriteOutcome(.notSent(reason: "写入前断开")))
                 default:
-                    action = .setNextWriteOutcome(.deliveryUnknown(reason: "部分写入超时"))
+                    emit(.setNextWriteOutcome(.deliveryUnknown(reason: "部分写入超时")))
                 }
 
-            case 69..<78:
-                // 视频帧 / 旋转冻结 / 呈现回执 / 画布绑定
-                let sub = rng.nextInt(upperBound: 5)
-                switch sub {
+            case connUpper..<videoUpper:
+                switch rng.nextInt(upperBound: 5) {
                 case 0:
-                    let gen = rng.nextInt(upperBound: 4) == 0 && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-                    let orient: VideoOrientation = rng.pick([.portrait0, .landscape90, .portrait180, .landscape270])
-                    let size = orient.isLandscapeRotation ? PixelSize(width: 2340, height: 1080) : PixelSize(width: 1080, height: 2340)
-                    action = .acceptFrame(sessionGeneration: gen, frameID: nextFrameID, orientation: orient, sourceSize: size)
-                    nextFrameID += 1
+                    emit(.acceptFrame(useStaleSession: rng.nextInt(upperBound: 4) == 0, frameOffset: 0, orientation: rng.pick([.portrait0, .landscape90, .portrait180, .landscape270])))
                 case 1:
-                    action = .freezeVideoForRotation(allowTrustedCancel: rng.nextBool())
+                    emit(.freezeVideoForRotation(allowTrustedCancel: rng.nextBool()))
                 case 2:
-                    action = .bindSurface(rng.pick(surfaces), allowTrustedCancel: rng.nextBool())
+                    emit(.bindSurface(surfaceIndex: rng.nextInt(upperBound: 2), allowTrustedCancel: rng.nextBool()))
                 case 3:
-                    let binding = snap.expectedSurfaceBinding ?? surfaces[0]
-                    let stale = rng.nextInt(upperBound: 3) == 0
-                    let receipt = RefPresentationReceipt(
-                        binding: stale ? surfaces[1] : binding,
-                        sessionGeneration: stale && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration,
-                        frameID: snap.latestFrameID ?? nextFrameID,
-                        geometryID: stale ? max(0, snap.geometryID &- 1) : snap.geometryID,
-                        producedAtNanoseconds: snap.nowNanoseconds,
-                        presentedAtNanoseconds: rng.nextInt(upperBound: 6) == 0 ? nil : (snap.nowNanoseconds &+ 4_000_000)
-                    )
-                    action = .recordPresentation(receipt)
+                    emit(.recordPresentation(
+                        surfaceIndex: rng.nextInt(upperBound: 2),
+                        staleSession: rng.nextInt(upperBound: 3) == 0,
+                        staleGeometry: rng.nextInt(upperBound: 3) == 0,
+                        fabricatedFutureFrame: rng.nextInt(upperBound: 5) == 0,
+                        nilPresentedAt: rng.nextInt(upperBound: 6) == 0
+                    ))
                 default:
-                    action = .videoInterrupted
+                    emit(.videoInterrupted)
                 }
 
-            case 78..<86:
-                // 控制态 / 能力 / 绑定证明 / 恢复（含故意迟到的旧 session/connectionEpoch 回调！）
-                let sub = rng.nextInt(upperBound: 4)
-                let staleGuard = rng.nextInt(upperBound: 2) == 0
-                let expGen = staleGuard && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-                let expConn = staleGuard && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
-                switch sub {
+            case videoUpper..<controlUpper:
+                switch rng.nextInt(upperBound: 5) {
                 case 0:
-                    let capPool: [Set<CapabilityName>] = [
-                        [.video, .capture, .tap, .drag, .hold, .home, .back, .keyboard, .text],
-                        [.video, .capture, .tap, .home],
-                        [.video, .capture, .drag, .home]
-                    ]
-                    action = .updateControl(
-                        ready: rng.nextBool(probabilityNumerator: 3, denominator: 4),
-                        capabilities: rng.pick(capPool),
-                        expectedSession: expGen,
-                        expectedConnectionEpoch: expConn
-                    )
+                    emit(.enableControl(capPreset: rng.nextInt(upperBound: 3), staleSessionGuard: rng.nextBool(), staleConnGuard: rng.nextBool()))
                 case 1:
-                    let proof = RefBindingProof(
-                        proofID: deterministicUUID(tag: 6, counter: UInt64(step + 1)),
-                        verifiedAtNanoseconds: snap.nowNanoseconds,
-                        validForNanoseconds: rng.nextBool() ? 50_000_000 : nil
-                    )
-                    action = .setBindingProof(proof, expectedSession: expGen, expectedConnectionEpoch: expConn)
+                    emit(.disableControl(capPreset: rng.nextInt(upperBound: 3)))
                 case 2:
-                    action = .invalidateBinding
-                default:
-                    let proof = RefBindingProof(
-                        proofID: deterministicUUID(tag: 7, counter: UInt64(step + 1)),
-                        verifiedAtNanoseconds: snap.nowNanoseconds,
-                        validForNanoseconds: 100_000_000
-                    )
-                    action = .markRecovered(controlReady: true, bindingProof: proof, expectedSession: expGen, expectedConnectionEpoch: expConn)
-                }
-
-            case 86..<94:
-                // 授权 / 撤权 / 操作者切换 / 锁屏三态 / 仅投屏
-                let sub = rng.nextInt(upperBound: 5)
-                switch sub {
-                case 0:
-                    action = .grantAuthorization(
-                        ownerID: rng.pick(owners),
-                        expectedSession: snap.sessionGeneration,
-                        expectedConnectionEpoch: snap.connectionEpoch,
-                        expectedAuthSequence: rng.nextBool() ? snap.authorizationState.sequence : nil
-                    )
-                case 1:
-                    action = .revokeAuthorization(allowTrustedCancel: rng.nextBool(), reason: "随机撤权")
-                case 2:
-                    action = .claimOwnership(ownerID: rng.pick(owners), humanTakeover: rng.nextBool())
+                    let pTag = nextProofTag; nextProofTag += 1
+                    emit(.setBindingProof(proofTag: pTag, ttlNs: rng.nextBool() ? 50_000_000 : nil, staleSessionGuard: rng.nextBool(), staleConnGuard: rng.nextBool()))
                 case 3:
-                    let lockStates: [RefScreenLockState] = [
-                        .unlocked,
-                        .locked(reason: "手动锁屏"),
-                        .unknown(reason: "状态未知")
-                    ]
-                    action = .setScreenLock(rng.pick(lockStates))
+                    emit(.invalidateBinding)
                 default:
-                    action = .setViewOnly(rng.nextBool())
+                    let pTag = nextProofTag; nextProofTag += 1
+                    emit(.markRecovered(controlReady: rng.nextBool(), withProofTag: rng.nextBool() ? pTag : nil, staleSessionGuard: rng.nextBool(), staleConnGuard: rng.nextBool()))
+                }
+
+            case controlUpper..<authLockUpper:
+                let authChoice = rng.nextInt(upperBound: workloadProfile == 2 ? 6 : 5)
+                switch authChoice {
+                case 0:
+                    emit(.grantAuthorization(ownerIndex: rng.nextInt(upperBound: 2), staleSessionGuard: rng.nextInt(upperBound: 4) == 0, staleConnGuard: rng.nextInt(upperBound: 4) == 0, staleAuthGuard: rng.nextInt(upperBound: 4) == 0))
+                case 1:
+                    emit(.revokeAuthorization(allowTrustedCancel: rng.nextBool()))
+                case 2:
+                    emit(.claimOwnership(ownerIndex: rng.nextInt(upperBound: 2), humanTakeover: rng.nextBool()))
+                case 3, 5:
+                    emit(.setScreenLock(rng.pick([.unlocked, .locked(reason: "手动锁屏"), .unknown(reason: "状态未知")])))
+                default:
+                    emit(.setViewOnly(rng.nextBool()))
                 }
 
             default:
-                // 会话重建 / 停止 / 断开 / 推进时钟触发绑定过期 / 取消手势
-                let sub = rng.nextInt(upperBound: 5)
-                switch sub {
-                case 0:
-                    action = .invalidateSessionAndBeginReconnect(keepVideoFrozen: rng.nextBool())
-                case 1:
-                    action = .stopMirroring
-                case 2:
-                    action = .disconnect
-                case 3:
-                    action = .advanceClock(nanoseconds: 60_000_000)
-                default:
-                    action = .cancelActiveGesture(channelTrusted: rng.nextBool())
+                switch rng.nextInt(upperBound: 5) {
+                case 0: emit(.invalidateSessionAndBeginReconnect(keepVideoFrozen: rng.nextBool()))
+                case 1: emit(.stopMirroring)
+                case 2: emit(.disconnect)
+                case 3: emit(.advanceClock(nanoseconds: 60_000_000))
+                default: emit(.cancelActiveGesture(channelTrusted: rng.nextBool()))
                 }
             }
-
-            record(action)
         }
-
-        return actions
-    }
-
-    private func isTouchUp(_ action: RefInputAction) -> Bool {
-        if case .touchUp = action { return true }
-        return false
+        return steps
     }
 }
 
-// MARK: - 8. Delta-Debugging 自动反例缩减器（ddmin）
+// MARK: - 9. Delta-Debugging 自动反例缩减器（保留目标失败性质 · P1-3）
 
-struct ShrunkCounterexample: Sendable {
+struct ShrunkSymbolicCounterexample: Sendable {
     let originalStepCount: Int
-    let shrunkActions: [RefPermitAction]
+    let shrunkSteps: [SymbolicPermitStep]
     let failure: PermitVerificationFailure
 }
 
 enum DeltaDebuggingShrinker {
-    /// 将失败动作序列自动缩减为仍能触发失败的最小复现序列。
+    /// 按 Zeller ddmin + 1-minimal 缩减符号步骤序列，强制保持目标失败谓词 `preservesFailure` 不漂移。
     static func shrink(
-        actions: [RefPermitAction],
-        test: ([RefPermitAction]) -> PermitVerificationFailure?
-    ) -> ShrunkCounterexample? {
-        guard var currentFailure = test(actions) else { return nil }
-        var current = actions
+        steps: [SymbolicPermitStep],
+        test: ([SymbolicPermitStep]) -> PermitVerificationFailure?,
+        preservesFailure: (PermitVerificationFailure) -> Bool
+    ) -> ShrunkSymbolicCounterexample? {
+        guard var currentFailure = test(steps), preservesFailure(currentFailure) else {
+            return nil
+        }
+        var current = steps
         var granularity = 2
 
         while current.count >= 2 {
@@ -3112,7 +3793,7 @@ enum DeltaDebuggingShrinker {
                 let end = min(current.count, offset + chunkSize)
                 var candidate = current
                 candidate.removeSubrange(offset..<end)
-                if !candidate.isEmpty, let fail = test(candidate) {
+                if !candidate.isEmpty, let fail = test(candidate), preservesFailure(fail) {
                     current = candidate
                     currentFailure = fail
                     granularity = max(2, granularity - 1)
@@ -3122,21 +3803,18 @@ enum DeltaDebuggingShrinker {
                 offset += chunkSize
             }
             if !reduced {
-                if granularity >= current.count {
-                    break
-                }
+                if granularity >= current.count { break }
                 granularity = min(current.count, granularity * 2)
             }
         }
 
-        // 最后再做一轮逐元素贪心删减，确保局部极小（1-minimal）。
         var changed = true
         while changed && current.count > 1 {
             changed = false
             for idx in (0..<current.count).reversed() {
                 var candidate = current
                 candidate.remove(at: idx)
-                if let fail = test(candidate) {
+                if let fail = test(candidate), preservesFailure(fail) {
                     current = candidate
                     currentFailure = fail
                     changed = true
@@ -3145,15 +3823,15 @@ enum DeltaDebuggingShrinker {
             }
         }
 
-        return ShrunkCounterexample(
-            originalStepCount: actions.count,
-            shrunkActions: current,
+        return ShrunkSymbolicCounterexample(
+            originalStepCount: steps.count,
+            shrunkSteps: current,
             failure: currentFailure
         )
     }
 }
 
-// MARK: - 9. Wing-Gong 短历史线性化校验器
+// MARK: - 10. Wing-Gong 短历史线性化校验器（区分 nonLinearizable 与 inconclusive · P1-10）
 
 struct ConcurrentHistoryOp: Sendable, Equatable {
     let id: Int
@@ -3166,10 +3844,10 @@ struct ConcurrentHistoryOp: Sendable, Equatable {
 enum LinearizabilityResult: Sendable, Equatable {
     case linearizable(witnessOrder: [Int])
     case nonLinearizable(deepestValidPrefix: [Int], exploredNodes: Int)
+    /// 搜索节点预算耗尽但尚未穷举全部合法排列：绝不可伪报为 nonLinearizable！
+    case inconclusive(reason: String, deepestValidPrefix: [Int], exploredNodes: Int)
 }
 
-/// 针对并发执行历史搜索满足实时先后偏序（opA.return < opB.invoke => opA 必先于 opB）
-/// 且每步与独立 ReferencePermitModel 输出完全吻合的合法串行化顺序。
 enum LinearizabilityChecker {
     static func verify(
         initialModel: ReferencePermitModel,
@@ -3186,6 +3864,12 @@ enum LinearizabilityChecker {
         struct MemoKey: Hashable {
             let remainingMask: UInt64
             let model: ReferencePermitModel
+        }
+
+        enum SearchOutcome {
+            case found([Int])
+            case budgetExhausted
+            case notFound
         }
 
         var visited = Set<MemoKey>()
@@ -3206,12 +3890,12 @@ enum LinearizabilityChecker {
             return true
         }
 
-        func search(mask: UInt64, model: ReferencePermitModel, prefix: inout [Int]) -> [Int]? {
+        func search(mask: UInt64, model: ReferencePermitModel, prefix: inout [Int]) -> SearchOutcome {
             if mask == 0 {
-                return prefix
+                return .found(prefix)
             }
             if exploredNodes >= maxExploredNodes {
-                return nil
+                return .budgetExhausted
             }
             exploredNodes += 1
             if prefix.count > deepestPrefix.count {
@@ -3220,7 +3904,7 @@ enum LinearizabilityChecker {
 
             let key = MemoKey(remainingMask: mask, model: model)
             if !visited.insert(key).inserted {
-                return nil
+                return .notFound
             }
 
             var cursor = mask
@@ -3234,25 +3918,38 @@ enum LinearizabilityChecker {
                 let expectedOutcome = nextModel.apply(history[idx].action)
                 if expectedOutcome == history[idx].observedOutcome {
                     prefix.append(history[idx].id)
-                    if let witness = search(mask: mask & ~bit, model: nextModel, prefix: &prefix) {
-                        return witness
+                    switch search(mask: mask & ~bit, model: nextModel, prefix: &prefix) {
+                    case .found(let witness):
+                        return .found(witness)
+                    case .budgetExhausted:
+                        prefix.removeLast()
+                        return .budgetExhausted
+                    case .notFound:
+                        prefix.removeLast()
                     }
-                    prefix.removeLast()
                 }
             }
-            return nil
+            return .notFound
         }
 
         var prefix: [Int] = []
         prefix.reserveCapacity(history.count)
-        if let witness = search(mask: fullMask, model: initialModel, prefix: &prefix) {
+        switch search(mask: fullMask, model: initialModel, prefix: &prefix) {
+        case .found(let witness):
             return .linearizable(witnessOrder: witness)
+        case .budgetExhausted:
+            return .inconclusive(
+                reason: "search node budget (\(maxExploredNodes)) exhausted",
+                deepestValidPrefix: deepestPrefix,
+                exploredNodes: exploredNodes
+            )
+        case .notFound:
+            return .nonLinearizable(deepestValidPrefix: deepestPrefix, exploredNodes: exploredNodes)
         }
-        return .nonLinearizable(deepestValidPrefix: deepestPrefix, exploredNodes: exploredNodes)
     }
 }
 
-// MARK: - 10. 线程安全包装器（用于 PR 1 TSan 并发验证测试夹具自身无数据竞争）
+// MARK: - 11. 线程安全包装器（TSan 并发验证）
 
 final class LockedPermitSubject: @unchecked Sendable {
     private let lock: OSAllocatedUnfairLock<MutantPermitModel>
@@ -3267,6 +3964,10 @@ final class LockedPermitSubject: @unchecked Sendable {
 
     var committedRecords: [RefDispatchRecord] {
         lock.withLock { $0.globalCommittedRecords }
+    }
+
+    var allConnections: [UUID: RefConnectionLog] {
+        lock.withLock { $0.allConnections }
     }
 
     func apply(_ action: RefPermitAction) -> RefActionOutcome {

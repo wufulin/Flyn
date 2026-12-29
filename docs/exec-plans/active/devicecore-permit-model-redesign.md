@@ -46,6 +46,7 @@
      - `make test-flynkit FILTER=DeviceCoreTests`
      - `make test-flynkit-tsan FILTER=DeviceCoreTests`
      - `make check`
+   - 文档同步：按 [AGENTS.md](../../../AGENTS.md) 同步更新 [架构说明](../../architecture.md) 中受 `DeviceCore` 许可内核接口变更影响的段落。
    - 合并前要求：全新上下文独立反例复核。
 
 3. [ ] **PR 3a：双平台桥接收口（`AndroidBridge` + `AppleBridge` 迁移）**
@@ -56,6 +57,7 @@
      - `make test-flynkit`
      - `make test-flynkit-tsan FILTER=AndroidBridgeTests` 与 `make test-flynkit-tsan FILTER=AppleBridgeTests`（实测双桥接 TSan 基线）
      - `make check`
+   - 文档同步：按 [AGENTS.md](../../../AGENTS.md) 同步更新 [架构说明](../../architecture.md) 中双平台桥接连接与控制通道描述。
    - 合并前要求：全新上下文独立反例复核。
 
 4. [ ] **PR 3b：拔除 `DeviceCore` 临时垫片与旧 API + 封死旁路守卫**
@@ -83,4 +85,5 @@
 - `2026-12-29`：完成 v1 设计评审并收口为 v2 方案，采纳全部 P0/P1 意见：改为不可重绑定 `ControlConnection` 消除连接纪元 TOCTOU、操作产生瞬间钉死全必填 `InputContext`、Burn-Before-Verify 消除被拒令牌复活、收紧连接独占与只读 `InputDispatchRecord` 封死发送旁路、撤权持续生效且提升控制须带预期护栏、`ScreenLockState` 增加 `.unknown` 且核心 fail-closed、写入结果区分 `committed`/`rejected`/`deliveryUnknown`、先写独立纯值参考模型与 10 项变异测试再重构生产代码。
 - `2026-12-29`：决定将整体落地拆为 5 个严格递进的小 PR（PR 1 → PR 2 → PR 3a → PR 3b → PR 4），将双平台桥接迁移（PR 3a）与旧 API/垫片清理加旁路守卫（PR 3b）进一步拆开，降低单笔 diff 体积并让每次独立反例复核更聚焦。
 - `2026-12-29`：完成 PR 1 离线验证基线（0 行生产代码改动）：`ReferencePermitModel` 5/5 通过（含 9 类核心反例、64 种子随机交错差分、10 项强制变异 100% 捕获并缩减、短历史线性化正反例、8 线程并发双消费）；`make test-flynkit-tsan FILTER=DeviceCoreTests` 实测 90 项 / 14 套件全部通过（3.582s，0 条 TSan 警告）。
-- `2026-12-29`：在 Apple Swift 6.4.4（默认 `--build-system swiftbuild`）上发现既有 `AppleBridgeTests` 符号链接 `WorkspaceViewModel.swift` 间接 `import AndroidBridge` 导致独立 `.xctest` 链接失败；在 [Makefile](../../../Makefile) 中通过按工具链默认构建系统自动探测追加 `--build-system native`（不影响 Swift 6.0/6.1 CI，不破坏既有分层约束）兼容处理。
+- `2026-12-29`：在 Apple Swift 6.4.4（默认 `--build-system swiftbuild`）上发现既有 `AppleBridgeTests` 符号链接 `WorkspaceViewModel.swift` 间接 `import AndroidBridge` 导致独立 `.xctest` 链接失败；在 [Makefile](../../../Makefile) 中通过按工具链默认构建系统自动探测追加 `--build-system native`（仅在 Swift 测试目标按需延迟求值，且不在 PR 1 宣称覆盖未实测版本，CI `macos-15` 已实跑通过）兼容处理。
+- `2026-12-29`（PR #32 独立复核修复）：根据 Codex 对抗性审阅结果全面加固测试尺子与参考规格——① 10 项强制变异改为由独立不变量检查器（INV-1~INV-7，零差分依赖）在固定 64 种子随机符号语料（与 `FLYN_FUZZ_SEED` 解耦）中直接捕获真实目标安全违规并完成谓词保持型逻辑槽位缩减，并将 `seed=1310` 纳入无缺陷差分永久回归集合；② 新连接（`attachNewConnection`）强制清空 `controlReady`/`bindingProof`、重连置 `requiresFreshFrameForControl` 并撤权；③ 权限提升动作改为非可选预期护栏、删除 `requiredCapabilityOverride`；④ 未可信结束活跃手势直接污染关闭连接（根除 seed 1310 手势重叠）；⑤ `intentID` 去重改无静默淘汰 fail-closed、新代次帧号不继承旧代次、呈现门禁拒虚构帧号/空绑定/冻结前旧几何、清理取消 `deliveryUnknown` 不被 `enableControl` 覆盖，并增加阴险失败重试变体验证 `INV-2-NoRetryAfterDeliveryUnknown`；⑥ `LinearizabilityChecker` 区分 `.inconclusive` 与 `.nonLinearizable`；⑦ 修复 `Makefile` 延迟求值与去 `eval`，并同步更新 [arch-and-safety-guards.md](../../../.agents/skills/verify-flyn/features/arch-and-safety-guards.md)。复测基线：`FLYN_FUZZ_ROUNDS=2000` 全 3 组配置（6,000+ 轨迹）0 违规，`FLYN_FUZZ_SEED=1310` / `FLYN_FUZZ_SEED=1` 均 5/5 通过，`make test-flynkit-tsan FILTER=DeviceCoreTests` 90 项 / 14 套件通过（2.181s，0 TSan 警告），`make check` 185 项 / 24 套件与原生无签名构建全绿。

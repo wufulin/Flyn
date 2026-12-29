@@ -7,7 +7,8 @@ XCODEBUILD ?= xcodebuild
 FILTER ?=
 TSAN_FILTER ?= DeviceCoreTests
 TSAN_SCRATCH_PATH ?= Packages/FlynKit/.build-tsan
-SWIFT_TEST_BUILD_SYSTEM_FLAG := $(shell $(SWIFT) test --help 2>/dev/null | grep -q "default: swiftbuild" && printf '%s' "--build-system native" || true)
+ACTIVE_TSAN_FILTER = $(if $(FILTER),$(FILTER),$(TSAN_FILTER))
+SWIFT_TEST_BUILD_SYSTEM_FLAG = $(shell $(SWIFT) test --help 2>/dev/null | grep -q "default: swiftbuild" && printf '%s' "--build-system native" || true)
 
 .PHONY: help check check-prototype check-docs test-flynkit test-flynkit-tsan build-native check-native
 
@@ -41,13 +42,12 @@ test-flynkit:
 		$(SWIFT) test --package-path Packages/FlynKit $(SWIFT_TEST_BUILD_SYSTEM_FLAG) $(if $(FILTER),--filter "$(FILTER)",)
 
 test-flynkit-tsan:
-	$(eval _ACTIVE_TSAN_FILTER := $(if $(FILTER),$(FILTER),$(TSAN_FILTER)))
 	env -u FLYN_LIVE_ANDROID_SMOKE -u FLYN_LIVE_IPHONE_SMOKE \
 		-u FLYN_LIVE_DESKTOP_METAL_VALIDATION -u FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE \
 		-u FLYN_LIVE_ANDROID_CONTROL_AUTHORIZED -u FLYN_LIVE_ANDROID_TEST_PAGE_COLLECTOR -u FLYN_LIVE_ANDROID_TARGET_FINGERPRINT -u FLYN_LIVE_ANDROID_RUN_FULL_SUITE \
 		FLYN_LIVE_ANDROID_SMOKE=0 FLYN_LIVE_IPHONE_SMOKE=0 \
 		FLYN_LIVE_DESKTOP_METAL_VALIDATION=0 FLYN_LIVE_ANDROID_FORMAL_ACCEPTANCE=0 \
-		$(SWIFT) test --package-path Packages/FlynKit $(SWIFT_TEST_BUILD_SYSTEM_FLAG) --scratch-path "$(TSAN_SCRATCH_PATH)" --sanitize=thread $(if $(_ACTIVE_TSAN_FILTER),--filter "$(_ACTIVE_TSAN_FILTER)",)
+		$(SWIFT) test --package-path Packages/FlynKit $(SWIFT_TEST_BUILD_SYSTEM_FLAG) --scratch-path "$(TSAN_SCRATCH_PATH)" --sanitize=thread $(if $(ACTIVE_TSAN_FILTER),--filter "$(ACTIVE_TSAN_FILTER)",)
 
 build-native:
 	$(XCODEBUILD) \
