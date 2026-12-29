@@ -37,4 +37,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Android USB casting](./android-usb-casting.md) covers USB discovery, fail-closed authorization gating, first-frame display, reconnect generation fencing, and resource cleanup.
 - [iPhone mirroring and control boundaries](./iphone-mirroring.md) covers view-only mirroring, session generation isolation, same-device binding verification, and fail-closed input blocking.
 - [Workspace windows and standalone prototype](./workspace-and-prototype.md) covers independent borderless windows, console layout geometry, and single-file `Flyn.html` build integrity.
-- [Architecture and safety guardrails](./arch-and-safety-guards.md) covers the Swift module DAG, hot-path zero-await rules, production crash bans, and verification skill integrity.
+- [Architecture and safety guardrails](./arch-and-safety-guards.md) covers the Swift module DAG, hot-path zero-await rules, production crash bans, verification skill integrity, and the `DeviceCore` permit-model test ruler (`guard-permit-model-ruler` / `make test-flynkit FILTER=ReferencePermitModel` / `make test-flynkit-tsan FILTER=DeviceCoreTests`).

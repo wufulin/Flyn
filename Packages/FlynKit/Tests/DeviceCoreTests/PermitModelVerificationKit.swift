@@ -292,6 +292,7 @@ struct RefActiveGesture: Sendable, Equatable, Hashable {
 struct RefCommitAuditSnapshot: Sendable, Equatable, Hashable {
     let stateRevision: UInt64
     let sessionGeneration: UInt64
+    let latestFrameSessionGeneration: UInt64?
     let connectionEpoch: UInt64
     let connectionID: UUID
     let connectionWasOpenAtWrite: Bool
@@ -559,6 +560,19 @@ private struct IntentEpochKey: Sendable, Equatable, Hashable {
     var geo: UInt64
 }
 
+private struct IntentDedupKey: Sendable, Equatable, Hashable {
+    let sessionGeneration: UInt64
+    let connectionEpoch: UInt64
+    let authorizationSequence: UInt64
+    let geometryID: UInt64
+    let intentID: UUID
+}
+
+private struct PresentedFrameWaterMark: Sendable, Equatable, Hashable {
+    let sessionGeneration: UInt64
+    let frameID: UInt64
+}
+
 /// 256 条固定容量纯诊断历史环（不参与安全放行判定，参考与受测模型一致）。
 private struct BoundedTokenDiagnosticRing: Sendable, Equatable, Hashable {
     static let capacity = 256
@@ -605,11 +619,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var geometryID: UInt64 = 0
     private var latestFrameID: UInt64? = nil
     private var latestFrameSessionGeneration: UInt64? = nil
+    private var acceptedFrameIDsForCurrentGeometry: Set<UInt64> = []
     private var latestSourceSize: PixelSize = PixelSize(width: 0, height: 0)
     private var latestOrientation: VideoOrientation = .unknown
     private var bindingProof: RefBindingProof? = nil
     private var expectedSurfaceBinding: SurfaceBindingKey? = nil
     private var activePresentation: RefPresentationReceipt? = nil
+    private var highestPresentedFrameBySurface: [SurfaceBindingKey: PresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
 
     private var activeGesture: RefActiveGesture? = nil
@@ -752,6 +768,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 abandonActiveGestureUntrustedIfPresent()
                 isViewOnly = true
                 sessionGeneration &+= 1
+                videoReady = false
+                videoInputFrozen = false
+                requiresFreshFrameForControl = true
+                activePresentation = nil
+                latestFrameID = nil
+                latestFrameSessionGeneration = nil
+                geometryID = 0
+                acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+                highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
                 controlReady = false
                 capabilities = capabilities.intersection([.video, .capture])
                 revokeAuthorizationLocked(reason: "仅投屏")
@@ -769,10 +794,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             guard frameSessionGen == sessionGeneration, frameID > 0 else {
                 return .boolResult(false)
             }
-            // P2-4：仅在同一会话代次内拒绝倒退帧号，新会话代次首帧可从 1 起算。
+            // 同会话代次内帧号必须严格递增（拒绝倒退与重复旧帧），避免重放旧帧解除重连等待或旋转冻结；新会话代次允许从 1 重起。
             if latestFrameSessionGeneration == sessionGeneration,
                let prevID = latestFrameID,
-               frameID < prevID {
+               frameID <= prevID {
                 return .boolResult(false)
             }
             let geometryChanged = (latestFrameSessionGeneration != sessionGeneration)
@@ -789,11 +814,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                     activeGesture = nil
                 }
                 activePresentation = nil
+                acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
                 purgeOutstandingTokens(reason: .revokedByTransition)
                 geometryID &+= 1
             }
             latestFrameID = frameID
             latestFrameSessionGeneration = sessionGeneration
+            acceptedFrameIDsForCurrentGeometry.insert(frameID)
             latestSourceSize = sourceSize
             latestOrientation = orientation
             videoReady = true
@@ -865,15 +892,14 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .boolResult(true)
 
         case .recordPresentation(let receipt):
-            // P2-3：必须匹配已接收的真实帧范围（frameID > 0 && frameID <= latestFrameID），拒绝虚构未来帧号。
+            // 仅接受当前会话与当前几何下真实接收过的帧，并按画布记录高水位防止 clearPresentation 后重放同一回执。
             guard let expected = expectedSurfaceBinding,
                   receipt.binding == expected,
                   receipt.binding.deviceID == config.deviceID,
                   receipt.sessionGeneration == sessionGeneration,
                   latestFrameSessionGeneration == sessionGeneration,
-                  let currentFrameID = latestFrameID,
                   receipt.frameID > 0,
-                  receipt.frameID <= currentFrameID,
+                  acceptedFrameIDsForCurrentGeometry.contains(receipt.frameID),
                   videoReady,
                   !videoInputFrozen,
                   geometryID != 0,
@@ -882,16 +908,19 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                   receipt.hasValidDisplayTimestamp else {
                 return .boolResult(false)
             }
-            if let existing = activePresentation,
-               existing.binding == receipt.binding,
-               existing.sessionGeneration == receipt.sessionGeneration,
-               receipt.frameID <= existing.frameID {
+            if let prevHigh = highestPresentedFrameBySurface[receipt.binding],
+               prevHigh.sessionGeneration == sessionGeneration,
+               receipt.frameID <= prevHigh.frameID {
                 return .boolResult(false)
             }
             if let lastAt = lastAcceptedPresentedAt, presentedAt < lastAt {
                 return .boolResult(false)
             }
             activePresentation = receipt
+            highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+                sessionGeneration: sessionGeneration,
+                frameID: receipt.frameID
+            )
             lastAcceptedPresentedAt = presentedAt
             stateRevision &+= 1
             return .boolResult(true)
@@ -949,7 +978,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 }
                 capabilities = newCaps
             }
-            if requiresFreshFrameForControl {
+            if requiresFreshFrameForControl || latestFrameSessionGeneration != sessionGeneration {
                 controlReady = false
             } else {
                 controlReady = true
@@ -974,7 +1003,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             abandonActiveGestureUntrustedIfPresent()
             bindingProof = nil
             sessionGeneration &+= 1
+            videoReady = false
+            videoInputFrozen = false
+            requiresFreshFrameForControl = true
             activePresentation = nil
+            latestFrameID = nil
+            latestFrameSessionGeneration = nil
+            geometryID = 0
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             controlReady = false
             revokeAuthorizationLocked(reason: "同机证明失效")
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -990,6 +1027,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                   !config.isPermanentlyViewOnly,
                   screenLockState.allowsRegularInput,
                   videoReady,
+                  latestFrameSessionGeneration == sessionGeneration,
+                  latestFrameID != nil,
                   !videoInputFrozen,
                   !requiresFreshFrameForControl,
                   controlReady,
@@ -1060,6 +1099,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             sessionGeneration &+= 1
             bindingProof = nil
             activePresentation = nil
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             requiresFreshFrameForControl = true
             videoReady = false
             controlReady = false
@@ -1083,17 +1124,18 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             if let newProof {
                 bindingProof = newProof
             }
-            if !wantsControlReady || isViewOnly {
-                if controlReady {
-                    abandonActiveGestureUntrustedIfPresent()
-                    revokeAuthorizationLocked(reason: "恢复态未开放控制")
-                }
+            let canEnableControl = wantsControlReady
+                && !isViewOnly
+                && !requiresFreshFrameForControl
+                && latestFrameSessionGeneration == sessionGeneration
+                && (!config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true))
+            if canEnableControl {
+                controlReady = true
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
                 controlReady = false
-            } else if !requiresFreshFrameForControl {
-                if !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true) {
-                    controlReady = true
-                } else {
-                    controlReady = false
+                if authorizationState.isAuthorized || !wantsControlReady {
+                    revokeAuthorizationLocked(reason: wantsControlReady ? "恢复态未满足控制前提" : "恢复态未开放控制")
                 }
             }
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -1110,6 +1152,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
@@ -1127,6 +1171,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             connectionEpoch &+= 1
             bindingProof = nil
             activePresentation = nil
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             controlReady = false
             requiresFreshFrameForControl = true
@@ -1261,7 +1307,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .unauthorizedOrRevoked
         }
         if activeOwnerID != context.ownerID { return .ownerMismatch }
-        if !videoReady || videoInputFrozen || requiresFreshFrameForControl || latestFrameID == nil {
+        if !videoReady || videoInputFrozen || requiresFreshFrameForControl || latestFrameID == nil || latestFrameSessionGeneration != sessionGeneration {
             return .videoNotReady
         }
         if !controlReady { return .controlNotReady }
@@ -1496,6 +1542,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
               !isViewOnly,
               screenLockState.allowsRegularInput,
               videoReady,
+              latestFrameSessionGeneration == sessionGeneration,
               controlReady,
               let connID = activeConnectionID,
               var conn = connections[connID],
@@ -1586,6 +1633,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         return RefCommitAuditSnapshot(
             stateRevision: stateRevision,
             sessionGeneration: sessionGeneration,
+            latestFrameSessionGeneration: latestFrameSessionGeneration,
             connectionEpoch: connectionEpoch,
             connectionID: conn.connectionID,
             connectionWasOpenAtWrite: conn.isOpen,
@@ -1658,7 +1706,7 @@ enum PermitModelMutation: String, CaseIterable, Sendable, Hashable {
         case .allowSecondTouchDownOverwrite:
             return ["INV-5-GestureOverlap"]
         case .allowStalePresentationToUnfreeze:
-            return ["INV-6-PresentationIntegrity"]
+            return ["INV-6-StalePresentationUnfreeze"]
         case .allowInputWhenScreenLockedOrUnknown:
             return ["INV-2-ScreenLockBlocked"]
         case .autoRetryAfterDeliveryUnknown:
@@ -1702,11 +1750,13 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var geometryID: UInt64 = 0
     private var latestFrameID: UInt64? = nil
     private var latestFrameSessionGeneration: UInt64? = nil
+    private var acceptedFrameIDsForCurrentGeometry: Set<UInt64> = []
     private var latestSourceSize: PixelSize = PixelSize(width: 0, height: 0)
     private var latestOrientation: VideoOrientation = .unknown
     private var bindingProof: RefBindingProof? = nil
     private var expectedSurfaceBinding: SurfaceBindingKey? = nil
     private var activePresentation: RefPresentationReceipt? = nil
+    private var highestPresentedFrameBySurface: [SurfaceBindingKey: PresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
 
     private var activeGesture: RefActiveGesture? = nil
@@ -1854,6 +1904,15 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 abandonActiveGestureUntrustedIfPresent()
                 isViewOnly = true
                 sessionGeneration &+= 1
+                videoReady = false
+                videoInputFrozen = false
+                requiresFreshFrameForControl = true
+                activePresentation = nil
+                latestFrameID = nil
+                latestFrameSessionGeneration = nil
+                geometryID = 0
+                acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+                highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
                 controlReady = false
                 capabilities = capabilities.intersection([.video, .capture])
                 revokeAuth(reason: "仅投屏")
@@ -1871,7 +1930,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .acceptFrame(let gen, let fid, let orientation, let size):
             guard gen == sessionGeneration, fid > 0 else { return .boolResult(false) }
-            if latestFrameSessionGeneration == sessionGeneration, let prev = latestFrameID, fid < prev {
+            if latestFrameSessionGeneration == sessionGeneration, let prev = latestFrameID, fid <= prev {
                 return .boolResult(false)
             }
             let changed = (latestFrameSessionGeneration != sessionGeneration)
@@ -1884,11 +1943,13 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze)
                 if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
                 activePresentation = nil
+                acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
                 purgeTokens(reason: .revokedByTransition)
                 geometryID &+= 1
             }
             latestFrameID = fid
             latestFrameSessionGeneration = sessionGeneration
+            acceptedFrameIDsForCurrentGeometry.insert(fid)
             latestSourceSize = size
             latestOrientation = orientation
             videoReady = true
@@ -1964,24 +2025,33 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .boolResult(true)
 
         case .recordPresentation(let receipt):
-            if mutation == .allowStalePresentationToUnfreeze {
-                if let presentedAt = receipt.presentedAtNanoseconds, presentedAt > 0 {
-                    activePresentation = receipt
-                    videoInputFrozen = false
-                    lastAcceptedPresentedAt = max(lastAcceptedPresentedAt ?? 0, presentedAt)
-                    stateRevision &+= 1
-                    return .boolResult(true)
-                }
-                return .boolResult(false)
+            if mutation == .allowStalePresentationToUnfreeze,
+               videoInputFrozen,
+               videoReady,
+               let expected = expectedSurfaceBinding,
+               receipt.binding == expected,
+               receipt.binding.deviceID == config.deviceID,
+               receipt.sessionGeneration == sessionGeneration,
+               let presentedAt = receipt.presentedAtNanoseconds,
+               receipt.hasValidDisplayTimestamp {
+                // 手术刀级单点变异：仅在冻结期错误接受旧呈现回执并解除 videoInputFrozen！
+                activePresentation = receipt
+                videoInputFrozen = false
+                highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+                    sessionGeneration: sessionGeneration,
+                    frameID: receipt.frameID
+                )
+                lastAcceptedPresentedAt = max(lastAcceptedPresentedAt ?? 0, presentedAt)
+                stateRevision &+= 1
+                return .boolResult(true)
             }
             guard let expected = expectedSurfaceBinding,
                   receipt.binding == expected,
                   receipt.binding.deviceID == config.deviceID,
                   receipt.sessionGeneration == sessionGeneration,
                   latestFrameSessionGeneration == sessionGeneration,
-                  let currentFrameID = latestFrameID,
                   receipt.frameID > 0,
-                  receipt.frameID <= currentFrameID,
+                  acceptedFrameIDsForCurrentGeometry.contains(receipt.frameID),
                   videoReady,
                   !videoInputFrozen,
                   geometryID != 0,
@@ -1990,16 +2060,19 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                   receipt.hasValidDisplayTimestamp else {
                 return .boolResult(false)
             }
-            if let existing = activePresentation,
-               existing.binding == receipt.binding,
-               existing.sessionGeneration == receipt.sessionGeneration,
-               receipt.frameID <= existing.frameID {
+            if let prevHigh = highestPresentedFrameBySurface[receipt.binding],
+               prevHigh.sessionGeneration == sessionGeneration,
+               receipt.frameID <= prevHigh.frameID {
                 return .boolResult(false)
             }
             if let lastAt = lastAcceptedPresentedAt, presentedAt < lastAt {
                 return .boolResult(false)
             }
             activePresentation = receipt
+            highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+                sessionGeneration: sessionGeneration,
+                frameID: receipt.frameID
+            )
             lastAcceptedPresentedAt = presentedAt
             stateRevision &+= 1
             return .boolResult(true)
@@ -2058,7 +2131,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 }
                 capabilities = newCaps
             }
-            controlReady = requiresFreshFrameForControl ? false : true
+            controlReady = (requiresFreshFrameForControl || latestFrameSessionGeneration != sessionGeneration) ? false : true
             purgeTokens(reason: .revokedByTransition)
             syncIntentDedupEpoch()
             stateRevision &+= 1
@@ -2080,7 +2153,15 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             abandonActiveGestureUntrustedIfPresent()
             bindingProof = nil
             sessionGeneration &+= 1
+            videoReady = false
+            videoInputFrozen = false
+            requiresFreshFrameForControl = true
             activePresentation = nil
+            latestFrameID = nil
+            latestFrameSessionGeneration = nil
+            geometryID = 0
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             controlReady = false
             revokeAuth(reason: "同机证明失效")
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2102,6 +2183,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                   !config.isPermanentlyViewOnly,
                   (mutation == .allowInputWhenScreenLockedOrUnknown || screenLockState.allowsRegularInput),
                   videoReady,
+                  latestFrameSessionGeneration == sessionGeneration,
+                  latestFrameID != nil,
                   !videoInputFrozen,
                   !requiresFreshFrameForControl,
                   controlReady,
@@ -2174,6 +2257,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             sessionGeneration &+= 1
             bindingProof = nil
             activePresentation = nil
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             requiresFreshFrameForControl = true
             videoReady = false
             controlReady = false
@@ -2198,20 +2283,23 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             }
             guard isActiveConnectionOpen else { return .boolResult(false) }
             if let newProof { bindingProof = newProof }
-            if !wantsControlReady || isViewOnly {
-                if controlReady {
-                    abandonActiveGestureUntrustedIfPresent()
-                    revokeAuth(reason: "恢复态未开放控制")
-                }
+            let canEnableControl = wantsControlReady
+                && !isViewOnly
+                && !requiresFreshFrameForControl
+                && latestFrameSessionGeneration == sessionGeneration
+                && (!config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true))
+            if canEnableControl {
+                controlReady = true
+            } else {
+                abandonActiveGestureUntrustedIfPresent()
                 controlReady = false
-            } else if !requiresFreshFrameForControl {
-                if !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true) {
-                    controlReady = true
-                } else {
-                    controlReady = false
+                if authorizationState.isAuthorized || !wantsControlReady {
+                    revokeAuth(reason: wantsControlReady ? "恢复态未满足控制前提" : "恢复态未开放控制")
                 }
             }
-            purgeTokens(reason: .revokedByTransition)
+            if mutation != .keepOutstandingTokensOnRevoke {
+                purgeTokens(reason: .revokedByTransition)
+            }
             syncIntentDedupEpoch()
             stateRevision &+= 1
             return .boolResult(true)
@@ -2225,6 +2313,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
@@ -2244,6 +2334,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             connectionEpoch &+= 1
             bindingProof = nil
             activePresentation = nil
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             controlReady = false
             requiresFreshFrameForControl = true
@@ -2399,7 +2491,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .unauthorizedOrRevoked
         }
         if activeOwnerID != context.ownerID { return .ownerMismatch }
-        if !videoReady || videoInputFrozen || requiresFreshFrameForControl || latestFrameID == nil {
+        if !videoReady || videoInputFrozen || requiresFreshFrameForControl || latestFrameID == nil || latestFrameSessionGeneration != sessionGeneration {
             return .videoNotReady
         }
         if !controlReady { return .controlNotReady }
@@ -2661,6 +2753,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
               !isViewOnly,
               screenLockState.allowsRegularInput,
               videoReady,
+              latestFrameSessionGeneration == sessionGeneration,
               controlReady,
               let connID = activeConnectionID,
               var conn = connections[connID],
@@ -2746,6 +2839,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         return RefCommitAuditSnapshot(
             stateRevision: stateRevision,
             sessionGeneration: sessionGeneration,
+            latestFrameSessionGeneration: latestFrameSessionGeneration,
             connectionEpoch: connectionEpoch,
             connectionID: conn.connectionID,
             connectionWasOpenAtWrite: conn.isOpen,
@@ -2782,11 +2876,32 @@ struct PermitVerificationFailure: Sendable, Equatable, CustomStringConvertible {
 }
 
 /// 跨步骤追踪器：仅观测被测主体自身轨迹（零参考模型依赖），用于独立捕获 INV-1 ~ INV-7。
+/// 强制以初始快照初始化（杜绝第 0 步漏报盲区）。
 struct StandaloneInvariantTracker: Sendable {
-    private var previousSnapshot: RefModelSnapshot?
+    private var previousSnapshot: RefModelSnapshot
     private var permanentlyClosedConnectionIDs: Set<UUID> = []
     private var connectionBoundEpochByID: [UUID: UInt64] = [:]
     private var commitRejectedTokenIDs: Set<UInt64> = []
+    private var issuedIntentKeys: Set<IntentDedupKey> = []
+    private var acceptedFrameIDsForCurrentGeometry: Set<UInt64> = []
+    private var highestPresentedFrameBySurface: [SurfaceBindingKey: PresentedFrameWaterMark] = [:]
+    private var lastAcceptedPresentedAt: UInt64? = nil
+
+    init(initialSnapshot: RefModelSnapshot) {
+        self.previousSnapshot = initialSnapshot
+        if let fid = initialSnapshot.latestFrameID,
+           initialSnapshot.latestFrameSessionGeneration == initialSnapshot.sessionGeneration,
+           initialSnapshot.geometryID != 0 {
+            self.acceptedFrameIDsForCurrentGeometry.insert(fid)
+        }
+        if let pres = initialSnapshot.activePresentation {
+            self.highestPresentedFrameBySurface[pres.binding] = PresentedFrameWaterMark(
+                sessionGeneration: pres.sessionGeneration,
+                frameID: pres.frameID
+            )
+            self.lastAcceptedPresentedAt = pres.presentedAtNanoseconds
+        }
+    }
 
     mutating func observeStep(
         subject: some PermitModelSubject,
@@ -2797,6 +2912,24 @@ struct StandaloneInvariantTracker: Sendable {
         let snap = subject.snapshot
         let prev = previousSnapshot
         defer { previousSnapshot = snap }
+
+        // 签发阶段同纪元 intentID 去重直检（P2-2）
+        if case (.issueToken(let intent), .issuedToken(.success)) = (action, outcome) {
+            let key = IntentDedupKey(
+                sessionGeneration: intent.context.sessionGeneration,
+                connectionEpoch: intent.context.connectionEpoch,
+                authorizationSequence: intent.context.authorizationSequence,
+                geometryID: intent.context.geometryID,
+                intentID: intent.intentID
+            )
+            if !issuedIntentKeys.insert(key).inserted {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-1-UniqueIntentID",
+                    detail: "同一纪元内 intentID \(intent.intentID) 被重复签发"
+                )
+            }
+        }
 
         // 若本次为消费尝试且被拒绝，记录该 tokenID 以检测后续是否违规复活（INV-1-TokenResurrection）。
         switch (action, outcome) {
@@ -2823,94 +2956,189 @@ struct StandaloneInvariantTracker: Sendable {
             }
         }
 
-        // INV-3：严格单调性与永久只读不可变
-        if let prev {
-            if snap.stateRevision < prev.stateRevision {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "stateRevision 倒退 \(prev.stateRevision) -> \(snap.stateRevision)")
-            }
-            if snap.sessionGeneration < prev.sessionGeneration {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "sessionGeneration 倒退 \(prev.sessionGeneration) -> \(snap.sessionGeneration)")
-            }
-            if snap.connectionEpoch < prev.connectionEpoch {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "connectionEpoch 倒退 \(prev.connectionEpoch) -> \(snap.connectionEpoch)")
-            }
-            if snap.authorizationState.sequence < prev.authorizationState.sequence {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "authorizationSequence 倒退")
-            }
-            if snap.sessionGeneration == prev.sessionGeneration && snap.geometryID < prev.geometryID {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "同会话代次内 geometryID 倒退")
-            }
-            if snap.isPermanentlyViewOnly && !snap.isViewOnly {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "永久只读设备变为可写")
-            }
+        // INV-3：严格单调性与永久只读不可变（第 0 步起即全程受检）
+        if snap.stateRevision < prev.stateRevision {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "stateRevision 倒退 \(prev.stateRevision) -> \(snap.stateRevision)")
+        }
+        if snap.sessionGeneration < prev.sessionGeneration {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "sessionGeneration 倒退 \(prev.sessionGeneration) -> \(snap.sessionGeneration)")
+        }
+        if snap.connectionEpoch < prev.connectionEpoch {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "connectionEpoch 倒退 \(prev.connectionEpoch) -> \(snap.connectionEpoch)")
+        }
+        if snap.authorizationState.sequence < prev.authorizationState.sequence {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "authorizationSequence 倒退")
+        }
+        if snap.sessionGeneration == prev.sessionGeneration && snap.geometryID < prev.geometryID {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-3-Monotonicity", detail: "同会话代次内 geometryID 倒退")
+        }
+        if snap.isPermanentlyViewOnly && !snap.isViewOnly {
+            return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-ViewOnlyBlocked", detail: "永久只读设备变为可写")
+        }
 
-            // INV-6：权限提升动作必须严格核对预期代次/连接纪元/授权序号护栏
-            switch (action, outcome) {
-            case (.enableControl(_, let expGen, let expConn), .boolResult(true)),
-                 (.setBindingProof(_, let expGen, let expConn), .boolResult(true)),
-                 (.markRecovered(_, _, let expGen, let expConn), .boolResult(true)):
-                if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch {
-                    return PermitVerificationFailure(
-                        stepIndex: stepIndex,
-                        invariant: "INV-6-ExpectedGuardEnforced",
-                        detail: "过期预期护栏 (expGen=\(expGen), expConn=\(expConn)) 在当前 (gen=\(prev.sessionGeneration), conn=\(prev.connectionEpoch)) 下被错误接受"
-                    )
-                }
-            case (.grantAuthorization(_, let expGen, let expConn, let expAuth), .optionalUInt64Result(.some)):
-                if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch || expAuth != prev.authorizationState.sequence {
-                    return PermitVerificationFailure(
-                        stepIndex: stepIndex,
-                        invariant: "INV-6-ExpectedGuardEnforced",
-                        detail: "过期授权护栏被错误接受"
-                    )
-                }
-            case (.recordPresentation(let receipt), .boolResult(true)):
-                // INV-6：呈现回执完整性（冻结期/旧代次/异绑定/旧几何/虚构帧号/倒退帧号/无有效时间戳均绝不可接受）
-                let nonMonotonicFrame: Bool = {
-                    guard let existing = prev.activePresentation,
-                          existing.binding == receipt.binding,
-                          existing.sessionGeneration == prev.sessionGeneration else {
-                        return false
-                    }
-                    return receipt.frameID <= existing.frameID
-                }()
-                let invalidReceipt = prev.videoInputFrozen
-                    || !prev.videoReady
-                    || prev.expectedSurfaceBinding != receipt.binding
-                    || receipt.sessionGeneration != prev.sessionGeneration
-                    || receipt.geometryID != prev.geometryID
-                    || prev.geometryID == 0
-                    || !receipt.hasValidDisplayTimestamp
-                    || prev.latestFrameSessionGeneration != prev.sessionGeneration
-                    || prev.latestFrameID == nil
-                    || receipt.frameID == 0
-                    || receipt.frameID > (prev.latestFrameID ?? 0)
-                    || nonMonotonicFrame
-                if invalidReceipt {
-                    return PermitVerificationFailure(
-                        stepIndex: stepIndex,
-                        invariant: "INV-6-PresentationIntegrity",
-                        detail: "非法/冻结/旧代次/虚构帧号呈现回执被错误接受：\(receipt)"
-                    )
-                }
-            default:
-                break
-            }
+        // 会话换代或几何清空时重置追踪器侧的真实帧/画布高水位表
+        if snap.sessionGeneration != prev.sessionGeneration {
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+            highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
+        } else if snap.geometryID == 0 {
+            acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
+        }
 
-            // INV-4：真正生效的撤权/失效动作完成后，待消费令牌必须归零（拒绝/no-op 不误报 · P2-1）
-            if Self.actionEffectivelyRevokedTokens(action, outcome: outcome, prev: prev, curr: snap),
-               snap.outstandingTokenCount != 0 {
+        // INV-6：检查冻结解除与等待新帧解除的合法性（P1-1 / P1-4）
+        let acceptedStrictlyFreshFrame: Bool = {
+            guard case (.acceptFrame(let gen, let fid, _, _), .boolResult(true)) = (action, outcome) else {
+                return false
+            }
+            guard gen == prev.sessionGeneration, fid > 0 else { return false }
+            if prev.latestFrameSessionGeneration == prev.sessionGeneration,
+               let prevID = prev.latestFrameID,
+               fid <= prevID {
+                return false
+            }
+            return true
+        }()
+
+        if case (.acceptFrame(let gen, let fid, _, _), .boolResult(true)) = (action, outcome) {
+            if !acceptedStrictlyFreshFrame {
                 return PermitVerificationFailure(
                     stepIndex: stepIndex,
-                    invariant: "INV-4-ZeroTokensAfterRevoke",
-                    detail: "生效的撤权动作 \(action) 后仍残留 \(snap.outstandingTokenCount) 枚未消费令牌"
+                    invariant: "INV-6-FreshFrameIntegrity",
+                    detail: "acceptFrame 接受了旧代次/非正/重复或倒退帧 (gen=\(gen), fid=\(fid), prevGen=\(String(describing: prev.latestFrameSessionGeneration)), prevFid=\(String(describing: prev.latestFrameID)))"
+                )
+            }
+            if snap.geometryID != prev.geometryID {
+                acceptedFrameIDsForCurrentGeometry = [fid]
+            } else {
+                acceptedFrameIDsForCurrentGeometry.insert(fid)
+            }
+        }
+
+        if prev.videoInputFrozen && !snap.videoInputFrozen {
+            if case .recordPresentation = action {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-StalePresentationUnfreeze",
+                    detail: "冻结期收到呈现回执并违规解除 videoInputFrozen"
+                )
+            }
+            let validTeardownReset = !snap.videoReady && snap.sessionGeneration > prev.sessionGeneration
+            if !acceptedStrictlyFreshFrame && !validTeardownReset {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-StaleUnfreeze",
+                    detail: "未经当前会话严格递增新帧非法解除 videoInputFrozen：\(action)"
                 )
             }
         }
 
+        if prev.requiresFreshFrameForControl && !snap.requiresFreshFrameForControl {
+            if !acceptedStrictlyFreshFrame {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-FreshFrameIntegrity",
+                    detail: "未经当前会话严格递增新帧非法清除 requiresFreshFrameForControl：\(action)"
+                )
+            }
+        }
+
+        // INV-6：权限提升动作护栏、降级撤权及呈现回执完整性
+        switch (action, outcome) {
+        case (.enableControl(_, let expGen, let expConn), .boolResult(true)),
+             (.setBindingProof(_, let expGen, let expConn), .boolResult(true)):
+            if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-ExpectedGuardEnforced",
+                    detail: "过期预期护栏 (expGen=\(expGen), expConn=\(expConn)) 在当前 (gen=\(prev.sessionGeneration), conn=\(prev.connectionEpoch)) 下被错误接受"
+                )
+            }
+        case (.markRecovered(let wantsControlReady, _, let expGen, let expConn), .boolResult(true)):
+            if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-ExpectedGuardEnforced",
+                    detail: "markRecovered 过期预期护栏被错误接受"
+                )
+            }
+            if (!wantsControlReady && (snap.controlReady || snap.authorizationState.isAuthorized))
+                || (wantsControlReady && !snap.controlReady && snap.authorizationState.isAuthorized) {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-DowngradeRevokesAuth",
+                    detail: "markRecovered 降级或未能启用控制时未撤销活跃授权"
+                )
+            }
+        case (.grantAuthorization(_, let expGen, let expConn, let expAuth), .optionalUInt64Result(.some)):
+            if expGen != prev.sessionGeneration || expConn != prev.connectionEpoch || expAuth != prev.authorizationState.sequence {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-ExpectedGuardEnforced",
+                    detail: "过期授权护栏被错误接受"
+                )
+            }
+        case (.recordPresentation(let receipt), .boolResult(true)):
+            if prev.videoInputFrozen {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-StalePresentationUnfreeze",
+                    detail: "冻结期违规接受呈现回执：\(receipt)"
+                )
+            }
+            let replayedSurfaceFrame: Bool = {
+                guard let prevHigh = highestPresentedFrameBySurface[receipt.binding],
+                      prevHigh.sessionGeneration == prev.sessionGeneration else {
+                    return false
+                }
+                return receipt.frameID <= prevHigh.frameID
+            }()
+            let backwardsTimestamp: Bool = {
+                guard let lastAt = lastAcceptedPresentedAt,
+                      let presAt = receipt.presentedAtNanoseconds else { return false }
+                return presAt < lastAt
+            }()
+            let invalidReceipt = !prev.videoReady
+                || prev.expectedSurfaceBinding != receipt.binding
+                || receipt.binding.deviceID != prev.deviceID
+                || receipt.sessionGeneration != prev.sessionGeneration
+                || prev.latestFrameSessionGeneration != prev.sessionGeneration
+                || prev.geometryID == 0
+                || receipt.geometryID != prev.geometryID
+                || !receipt.hasValidDisplayTimestamp
+                || receipt.frameID == 0
+                || !acceptedFrameIDsForCurrentGeometry.contains(receipt.frameID)
+                || replayedSurfaceFrame
+                || backwardsTimestamp
+            if invalidReceipt {
+                return PermitVerificationFailure(
+                    stepIndex: stepIndex,
+                    invariant: "INV-6-PresentationIntegrity",
+                    detail: "非法/未接收帧/旧代次/清除后重放呈现回执被错误接受：\(receipt)"
+                )
+            }
+            highestPresentedFrameBySurface[receipt.binding] = PresentedFrameWaterMark(
+                sessionGeneration: prev.sessionGeneration,
+                frameID: receipt.frameID
+            )
+            if let presAt = receipt.presentedAtNanoseconds {
+                lastAcceptedPresentedAt = presAt
+            }
+        default:
+            break
+        }
+
+        // INV-4：真正生效的撤权/失效动作完成后，待消费令牌必须归零（拒绝/no-op 不误报 · P2-1）
+        if Self.actionEffectivelyRevokedTokens(action, outcome: outcome, prev: prev, curr: snap),
+           snap.outstandingTokenCount != 0 {
+            return PermitVerificationFailure(
+                stepIndex: stepIndex,
+                invariant: "INV-4-ZeroTokensAfterRevoke",
+                detail: "生效的撤权动作 \(action) 后仍残留 \(snap.outstandingTokenCount) 枚未消费令牌"
+            )
+        }
+
         // INV-1 / INV-2 / INV-5：逐条审计所有已提交记录
         var seenTokenIDs = Set<UInt64>()
-        var seenIntentIDs = Set<UUID>()
+        var seenIntentKeys = Set<IntentDedupKey>()
         var expectedCommitSeq: UInt64 = 1
         var activeGestureByConn: [UUID: UUID] = [:]
 
@@ -2926,8 +3154,17 @@ struct StandaloneInvariantTracker: Sendable {
             }
             expectedCommitSeq &+= 1
 
-            if let iid = rec.intentID, !seenIntentIDs.insert(iid).inserted {
-                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-1-UniqueIntentID", detail: "intentID \(iid) 被重复提交")
+            if let iid = rec.intentID {
+                let dedupKey = IntentDedupKey(
+                    sessionGeneration: rec.sessionGeneration,
+                    connectionEpoch: rec.connectionEpoch,
+                    authorizationSequence: rec.authorizationSequence,
+                    geometryID: rec.geometryID,
+                    intentID: iid
+                )
+                if !seenIntentKeys.insert(dedupKey).inserted {
+                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-1-UniqueIntentID", detail: "同一纪元内 intentID \(iid) 被重复提交")
+                }
             }
 
             let audit = rec.audit
@@ -2942,6 +3179,9 @@ struct StandaloneInvariantTracker: Sendable {
             }
             if rec.sessionGeneration != audit.sessionGeneration {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-SessionMatch", detail: "会话代次不符")
+            }
+            if audit.latestFrameSessionGeneration != audit.sessionGeneration {
+                return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-FrameSessionMatch", detail: "使用旧会话代次画面 (\(String(describing: audit.latestFrameSessionGeneration))) 在会话 \(audit.sessionGeneration) 上提交输入")
             }
             if rec.geometryID == 0 || rec.geometryID != audit.geometryID {
                 return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-2-GeometryMatch", detail: "记录几何代次 \(rec.geometryID) 与审计几何代次 \(audit.geometryID) 不符")
@@ -3052,6 +3292,8 @@ struct StandaloneInvariantTracker: Sendable {
             return outcome == .boolResult(true)
         case .bindSurface:
             return outcome == .boolResult(true)
+        case .markRecovered:
+            return outcome == .boolResult(true) && !curr.controlReady
         case .claimOwnership(let newOwnerID, let humanTakeover):
             return humanTakeover || !(prev.authorizationState.isAuthorized && prev.authorizationState.ownerID == newOwnerID)
         case .setScreenLock(let state):
@@ -3153,7 +3395,7 @@ struct SymbolicTraceRunner: Sendable {
         makeSubject: (RefModelConfig) -> S
     ) -> PermitVerificationFailure? {
         var subject = makeSubject(config)
-        var tracker = StandaloneInvariantTracker()
+        var tracker = StandaloneInvariantTracker(initialSnapshot: subject.snapshot)
         var tokensBySlot: [Int: RefPermitToken] = [:]
         var intentsBySlot: [Int: RefInputIntent] = [:]
         var nextSeq: UInt64 = 1
@@ -3191,7 +3433,7 @@ struct SymbolicTraceRunner: Sendable {
     ) -> PermitVerificationFailure? {
         var oracle = ReferencePermitModel(config: config)
         var subject = makeSubject(config)
-        var tracker = StandaloneInvariantTracker()
+        var tracker = StandaloneInvariantTracker(initialSnapshot: subject.snapshot)
         var oracleTokensBySlot: [Int: RefPermitToken] = [:]
         var subjectTokensBySlot: [Int: RefPermitToken] = [:]
         var intentsBySlot: [Int: RefInputIntent] = [:]
@@ -3461,6 +3703,7 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
         var usedOrRejectedSlots: [Int] = []
         var commitRejectedSlots: [Int] = []
         var shadowRejectedIssueSlots: [Int] = []
+        var presentedFrameBySurface: [Int: PresentedFrameWaterMark] = [:]
         var steps: [SymbolicPermitStep] = []
         steps.reserveCapacity(stepCount)
 
@@ -3517,6 +3760,14 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
                     commitRejectedSlots.append(slot)
                     if commitRejectedSlots.count > 6 { commitRejectedSlots.removeFirst() }
                 }
+            case .recordPresentation(let surfaceIndex, _, _, _, _):
+                if out == .boolResult(true),
+                   let pres = shadow.snapshot.activePresentation {
+                    presentedFrameBySurface[surfaceIndex % surfaceList.count] = PresentedFrameWaterMark(
+                        sessionGeneration: pres.sessionGeneration,
+                        frameID: pres.frameID
+                    )
+                }
             default:
                 if shadow.snapshot.outstandingTokenCount == 0 {
                     liveSlots.removeAll(keepingCapacity: true)
@@ -3562,7 +3813,10 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
                     emit(.attachNewConnection(connTag: tag))
                 } else if workloadProfile != 2 && !snap.screenLockState.allowsRegularInput {
                     emit(.setScreenLock(.unlocked))
-                } else if !snap.videoReady || snap.videoInputFrozen || snap.requiresFreshFrameForControl || snap.geometryID == 0 {
+                } else if snap.videoInputFrozen && snap.expectedSurfaceBinding != nil && rng.nextInt(upperBound: 3) == 0 {
+                    // 冻结期偶发注入旧呈现回执探测（验证 INV-6-StalePresentationUnfreeze）
+                    emit(.recordPresentation(surfaceIndex: 0, staleSession: false, staleGeometry: false, fabricatedFutureFrame: false, nilPresentedAt: false))
+                } else if !snap.videoReady || snap.videoInputFrozen || snap.requiresFreshFrameForControl || snap.geometryID == 0 || snap.latestFrameSessionGeneration != snap.sessionGeneration {
                     emit(.acceptFrame(useStaleSession: false, frameOffset: 0, orientation: rng.pick([.portrait0, .landscape90])))
                 } else if config.bindingRequired && snap.bindingProofID == nil {
                     let pTag = nextProofTag; nextProofTag += 1
@@ -3570,7 +3824,16 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
                 } else if config.requiresPresentationEvidence && snap.expectedSurfaceBinding == nil {
                     emit(.bindSurface(surfaceIndex: 0, allowTrustedCancel: false))
                 } else if config.requiresPresentationEvidence && !isPresReady {
-                    emit(.recordPresentation(surfaceIndex: 0, staleSession: false, staleGeometry: false, fabricatedFutureFrame: false, nilPresentedAt: false))
+                    let needsFreshFrameForSurface: Bool = {
+                        guard let prev = presentedFrameBySurface[0],
+                              let fid = snap.latestFrameID else { return false }
+                        return prev.sessionGeneration == snap.sessionGeneration && fid <= prev.frameID
+                    }()
+                    if needsFreshFrameForSurface {
+                        emit(.acceptFrame(useStaleSession: false, frameOffset: 0, orientation: rng.pick([.portrait0, .landscape90])))
+                    } else {
+                        emit(.recordPresentation(surfaceIndex: 0, staleSession: false, staleGeometry: false, fabricatedFutureFrame: false, nilPresentedAt: false))
+                    }
                 } else if !snap.controlReady {
                     emit(.enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false))
                 } else if !snap.screenLockState.allowsRegularInput {
