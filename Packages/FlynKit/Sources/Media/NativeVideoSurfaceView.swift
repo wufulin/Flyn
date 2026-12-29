@@ -267,6 +267,14 @@ public final class NativeVideoSurfaceView: MTKView {
             formatGeneration: 0,
             clearExistingFrame: clearDisplayedFrame
         )
+        renderer?.rebind(
+            frameSlot: verifiedFrameSlot,
+            bindingKey: newKey,
+            onPresented: onPresented
+        )
+        self.enableSetNeedsDisplay = true
+        self.isPaused = true
+        self.delegate = self.renderer
         if clearDisplayedFrame {
             committedFrameSnapshot = nil
             videoContentRect = .zero
@@ -274,12 +282,6 @@ public final class NativeVideoSurfaceView: MTKView {
                 needsDisplay = true
             }
         }
-        renderer?.rebind(
-            frameSlot: verifiedFrameSlot,
-            bindingKey: newKey,
-            onPresented: onPresented
-        )
-        self.delegate = self.renderer
     }
 
     /// 使指定及更早代次立即失效（用于断线或退出投屏时第一时间拦截已排队的旧代次回调）。
@@ -312,17 +314,15 @@ public final class NativeVideoSurfaceView: MTKView {
     }
 
     /// 卸载并停止接收后续帧提交。
+    /// 当 `clearDisplayedFrame == true` 时调用 `clearForWindowCloseOrReopen()` 清空旧画面并推进同代次最小帧号门槛，
+    /// 避免将 `activeFormatGeneration` 锁死为 `UInt64.max` 导致不断线关窗重开（同会话代次重绑）永久丢帧。
     public func teardownSurface(clearDisplayedFrame: Bool = false) {
         isTornDown = true
         isPaused = true
         delegate = nil
         expectedSession = nil
         if clearDisplayedFrame {
-            verifiedFrameSlot.advanceWatermark(
-                sessionGeneration: minimumSessionGeneration,
-                formatGeneration: UInt64.max,
-                clearExistingFrame: true
-            )
+            verifiedFrameSlot.clearForWindowCloseOrReopen()
             committedFrameSnapshot = nil
             videoContentRect = .zero
         }

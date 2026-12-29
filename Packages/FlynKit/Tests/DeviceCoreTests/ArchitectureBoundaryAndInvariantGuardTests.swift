@@ -1150,21 +1150,33 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         let files = try Self.swiftFiles(under: sourcesDir)
         #expect(!files.isEmpty)
 
+        let forceTryRegex = try NSRegularExpression(pattern: #"\btry!"#)
+        let fatalErrorRegex = try NSRegularExpression(pattern: #"\bfatalError\s*\("#)
+        let initCoderRegex = try NSRegularExpression(pattern: #"\binit\s*\(\s*coder\s*:"#)
+
+        // 自检：注释伪造 `// init(coder:)` 加带空格 `fatalError ("...")` 绝不可绕过剥离后的上下文校验
+        let adversarialStripped = Self.stripSwiftCommentsAndStrings("// init(coder:)\nfunc bad() {\n    fatalError (\"boom\")\n}")
+        let adversarialLines = adversarialStripped.components(separatedBy: "\n")
+        #expect(!adversarialLines.joined(separator: " ").contains("init(coder:"))
+        #expect(fatalErrorRegex.firstMatch(in: adversarialLines[2], range: NSRange(location: 0, length: (adversarialLines[2] as NSString).length)) != nil)
+
         var violations: [String] = []
         for file in files {
             let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
             let raw = try String(contentsOf: file, encoding: .utf8)
             let stripped = Self.stripSwiftCommentsAndStrings(raw)
-            let rawLines = raw.components(separatedBy: "\n")
             let strippedLines = stripped.components(separatedBy: "\n")
             for (idx, line) in strippedLines.enumerated() {
-                if line.contains("try!") {
+                let nsLine = line as NSString
+                let lineRange = NSRange(location: 0, length: nsLine.length)
+                if forceTryRegex.firstMatch(in: line, range: lineRange) != nil {
                     violations.append("\(rel):\(idx + 1) 禁止在生产代码使用 try!")
                 }
-                if line.contains("fatalError(") {
-                    let prevContext = (max(0, idx - 3)...idx).map { rawLines[$0] }.joined(separator: " ")
-                    if !prevContext.contains("init(coder:") {
-                        violations.append("\(rel):\(idx + 1) 禁止在 init(coder:) 之外使用 fatalError(")
+                if fatalErrorRegex.firstMatch(in: line, range: lineRange) != nil {
+                    let prevContext = (max(0, idx - 3)...idx).map { strippedLines[$0] }.joined(separator: " ")
+                    let nsContext = prevContext as NSString
+                    if initCoderRegex.firstMatch(in: prevContext, range: NSRange(location: 0, length: nsContext.length)) == nil {
+                        violations.append("\(rel):\(idx + 1) 禁止在 init(coder:) 之外使用 fatalError")
                     }
                 }
             }
@@ -1172,7 +1184,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(violations.isEmpty, "生产代码崩溃守卫违规：\n\(violations.joined(separator: "\n"))")
     }
 
-    @Test("验证技能与功能地图完整性守卫：.agents/skills/verify-flyn 须具备有效入口、可执行脚本与 4 段式 Feature Map")
+    @Test("验证技能与功能地图完整性守卫：.agents/skills/verify-flyn 须具备有效入口、可执行脚本、无断链文档与 4 段式 Feature Map")
     func verificationSkillAndFeatureMapContract() throws {
         let root = try Self.repositoryRootURL()
         let skillRoot = root.appendingPathComponent(".agents/skills/verify-flyn")
@@ -1203,10 +1215,12 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             "## Driving it with verify-flyn",
             "## Gotchas"
         ]
+        var markdownFilesToCheckLinks: [URL] = [skillMd, mapIndex]
         for match in matches {
             let filename = nsIndex.substring(with: match.range(at: 1))
             let featureFile = skillRoot.appendingPathComponent("features/\(filename)")
             #expect(FileManager.default.fileExists(atPath: featureFile.path), "Feature Map 断链：\(filename)")
+            markdownFilesToCheckLinks.append(featureFile)
             let text = try String(contentsOf: featureFile, encoding: .utf8)
             var lastPos = 0
             for heading in requiredH2 {
@@ -1214,6 +1228,28 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
                 #expect(range.location != NSNotFound, "\(filename) 缺少章节 \(heading)")
                 #expect(range.location >= lastPos, "\(filename) 章节顺序不符合契约：\(heading)")
                 lastPos = range.location
+            }
+        }
+
+        // 校验 .agents/skills/verify-flyn 下全部 Markdown 文档的本地相对链接（补齐 check-docs.cjs 未扫描 .agents 的覆盖面）
+        let mdLinkRegex = try NSRegularExpression(pattern: #"\]\(([^)\s]+)\)"#)
+        for mdFile in markdownFilesToCheckLinks {
+            let mdText = try String(contentsOf: mdFile, encoding: .utf8)
+            let nsMd = mdText as NSString
+            let linkMatches = mdLinkRegex.matches(in: mdText, range: NSRange(location: 0, length: nsMd.length))
+            let baseDir = mdFile.deletingLastPathComponent()
+            for lm in linkMatches {
+                let rawTarget = nsMd.substring(with: lm.range(at: 1))
+                if rawTarget.hasPrefix("http://") || rawTarget.hasPrefix("https://") || rawTarget.hasPrefix("mailto:") || rawTarget.hasPrefix("#") {
+                    continue
+                }
+                let cleanRel = rawTarget.components(separatedBy: "#").first ?? rawTarget
+                guard !cleanRel.isEmpty else { continue }
+                let resolved = baseDir.appendingPathComponent(cleanRel).standardizedFileURL
+                #expect(
+                    FileManager.default.fileExists(atPath: resolved.path),
+                    "\(mdFile.lastPathComponent) 存在断链相对路径：\(rawTarget) -> \(resolved.path)"
+                )
             }
         }
     }

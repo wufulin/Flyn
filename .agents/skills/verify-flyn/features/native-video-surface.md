@@ -6,7 +6,7 @@ The native video surface renders a device's stream inside a macOS `MTKView` whil
 
 - `surface-aspect-ratio` keeps rendered content proportional to the active frame's display size across initial display, zoom-in, zoom-out, and aspect-locked window resizes.
 - `surface-device-switch` clears Device A immediately when switching to Device B and ignores late Device A frames arriving before or after Device B's first frame.
-- `surface-teardown-rebind` restores `MTKView.delegate === renderer` on `bindToSession` after `teardownSurface` cleared `delegate = nil`, while rejecting stale-generation frames.
+- `surface-teardown-rebind` restores `MTKView.delegate === renderer` on `bindToSession` after `teardownSurface` cleared `delegate = nil`, supporting both same-session window reopen and cross-generation reconnect while rejecting pre-close/stale frames.
 - `surface-offscreen-proof` rasterizes real BGRA pixel markers via `MetalVideoRenderer` offscreen without opening desktop windows.
 
 ## How to get to it (user POV)
@@ -22,7 +22,7 @@ Preconditions:
 - Metal system default device is available on macOS and all `FLYN_LIVE_*` variables are `0`.
 
 - **Run surface & Metal regression suite.** Execute `.agents/skills/verify-flyn/scripts/verify-flyn.sh drive video-surface --run-id "$RUN_ID"`. Exit code is `0` and `receipt.json` reports `"passed": true`.
-- **Verify teardown-to-rebind delegate recovery (`F-092`).** Confirm `stdout.log` passes `f092_nativeVideoSurfaceViewRestoresMTKViewDelegateAfterTeardownAndRebind`, proving `surface.delegate` is cleared to `nil` on teardown, restored to `surface.renderer` on `bindToSession`, rejects gen-1 stale frames, and renders the gen-2 pixel marker.
+- **Verify teardown-to-rebind delegate recovery (`F-092`).** Confirm `stdout.log` passes `f092_nativeVideoSurfaceViewRestoresMTKViewDelegateAfterTeardownAndRebind`, proving `surface.delegate` is cleared to `nil` on teardown, restored to `surface.renderer` on both same-session (`gen1 -> gen1`) and cross-generation (`gen1 -> gen2`) `bindToSession`, rejects pre-close/stale frames, and renders fresh post-reopen pixel markers.
 - **Verify aspect-ratio and offscreen GPU markers.** Confirm `stdout.log` logs all six `[FLY-004 AC-02]` landscape/portrait observation points and passes `ac03_switchFromDeviceAToDeviceBClearsAAndIgnoresLateAFramesBeforeAndAfterBFirstFrame`.
 - **Clean up scratch state.** Run `.agents/skills/verify-flyn/scripts/verify-flyn.sh cleanup --run-id "$RUN_ID"` and confirm `/tmp/flyn-verify-evidence-$RUN_ID/video-surface/receipt.json` survives.
 
