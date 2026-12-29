@@ -75,7 +75,7 @@ struct ReferencePermitModelTests {
 
     // MARK: - 1. 评审核心反例与边界规格验证（覆盖全部 P0/P1/P2 红线）
 
-    @Test("核心反例 1–25：换代清证明与画布、视频中断界限、deliveryUnknown 违规写入审计、中段快照初始化与全部 P0/P1/P2 红线")
+    @Test("核心反例 1–28：换代清证明与画布、视频中断界限、全写入尝试安全与手势重叠审计、抢占撤权 INV-4、显式手势槽位与全部 P0/P1/P2 红线")
     func coreCounterexamplesEnforcedByReferenceModel() throws {
         // (1) P0-1 + P1-5：E1 签发令牌后换到 E2，E1 令牌绝不能写入 E2，E1 关闭后不可重用；
         // 且 attachNewConnection(E2) 必须清空 controlReady、bindingProof、置 requiresFreshFrameForControl=true 并撤权！
@@ -881,6 +881,121 @@ struct ReferencePermitModelTests {
                 presentedAtNanoseconds: model.snapshot.nowNanoseconds + 2_000
             )
             #expect(model.apply(.recordPresentation(fabricated2)) == .boolResult(false))
+        }
+
+        // (26) R4 P1-1：第二次 touchDown 写入返回 committed / deliveryUnknown / notSent 全三种结果时，独立检查器均必须捕获 INV-5-GestureOverlap！
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            for outcome in [RefWriteOutcome.committed, .deliveryUnknown(reason: "partial"), .notSent(reason: "broken pipe")] {
+                let steps: [SymbolicPermitStep] = [
+                    .attachNewConnection(connTag: 1),
+                    .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                    .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                    .issueToken(tokenSlot: 1, intentTag: 1, kind: .touchDown(gestureSlot: 1), ctxOverride: SymbolicContextOverride()),
+                    .issueToken(tokenSlot: 2, intentTag: 2, kind: .touchDown(gestureSlot: 2), ctxOverride: SymbolicContextOverride()),
+                    .consumeTokenSlot(tokenSlot: 1),
+                    .setNextWriteOutcome(outcome),
+                    .consumeTokenSlot(tokenSlot: 2)
+                ]
+                #expect(SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: nil)
+                } == nil)
+                let fail = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: .allowSecondTouchDownOverwrite)
+                }
+                #expect(fail?.invariant == "INV-5-GestureOverlap", "二次 touchDown 返回 \(outcome) 时必须捕获 INV-5-GestureOverlap，实际：\(String(describing: fail))")
+            }
+        }
+
+        // (27) R4 P1-2：消费令牌期间插入抢占撤权（revokeAuthorization / lockScreen / setViewOnlyTrue / invalidateSession）后，若残留令牌独立检查器必捕 INV-4-ZeroTokensAfterRevoke！
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            let preemptions: [RefPreemptionEvent] = [
+                .revokeAuthorization,
+                .lockScreen,
+                .setViewOnlyTrue,
+                .invalidateSession
+            ]
+            for preemption in preemptions {
+                let steps: [SymbolicPermitStep] = [
+                    .attachNewConnection(connTag: 1),
+                    .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                    .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                    .issueToken(tokenSlot: 1, intentTag: 1, kind: .home, ctxOverride: SymbolicContextOverride()),
+                    .issueToken(tokenSlot: 2, intentTag: 2, kind: .home, ctxOverride: SymbolicContextOverride()),
+                    .consumeTokenSlotWithPreemption(tokenSlot: 1, preemption: preemption)
+                ]
+                #expect(SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: nil)
+                } == nil)
+                let fail = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: .keepOutstandingTokensOnRevoke)
+                }
+                #expect(fail?.invariant == "INV-4-ZeroTokensAfterRevoke", "抢占 \(preemption) 残留令牌必须捕获 INV-4-ZeroTokensAfterRevoke，实际：\(String(describing: fail))")
+            }
+        }
+
+        // (28) R4 P2-1：符号轨迹严格保留 touchUp(gestureSlot:) / touchMove(gestureSlot:) 指定槽位身份，绝不静默改写成当前活跃手势！
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            var model = ReferencePermitModel(config: cfg)
+            let surfaceList = SymbolicTraceRunner.surfaces(for: cfg.deviceID)
+            var tokensBySlot: [Int: RefPermitToken] = [:]
+            let intentsBySlot: [Int: RefInputIntent] = [:]
+            var nextSeq: UInt64 = 1
+            var nextFrame: UInt64 = 1
+
+            let steps: [SymbolicPermitStep] = [
+                .attachNewConnection(connTag: 1),
+                .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                .issueToken(tokenSlot: 1, intentTag: 1, kind: .touchDown(gestureSlot: 1), ctxOverride: SymbolicContextOverride()),
+                .consumeTokenSlot(tokenSlot: 1),
+                // 故意用错误的 gestureSlot: 2 请求 touchUp -> 必须按槽位 2 解析并被拒绝！
+                .issueToken(tokenSlot: 2, intentTag: 2, kind: .touchUp(gestureSlot: 2), ctxOverride: SymbolicContextOverride()),
+                .consumeTokenSlot(tokenSlot: 2)
+            ]
+            for (idx, step) in steps.enumerated() {
+                guard let concrete = SymbolicTraceRunner.resolveStep(
+                    step,
+                    snapshot: model.snapshot,
+                    config: cfg,
+                    surfaces: surfaceList,
+                    tokensBySlot: tokensBySlot,
+                    intentsBySlot: intentsBySlot,
+                    nextSeq: &nextSeq,
+                    nextFrame: &nextFrame
+                ) else { continue }
+                let out = model.apply(concrete)
+                if idx == 5 {
+                    #expect(out == .issuedToken(.failure(.gestureMismatch)), "错误槽位 touchUp(gestureSlot: 2) 必须被拒，绝不可自动替换成活跃手势 1")
+                }
+                if case .issueToken(let slot, _, _, _) = step, case .issuedToken(.success(let tok)) = out {
+                    tokensBySlot[slot] = tok
+                }
+            }
+            #expect(model.globalCommittedRecords.count == 1)
+            #expect(model.snapshot.activeGesture?.gestureID == SymbolicTraceRunner.deterministicUUID(namespace: 0x6E57, tag: 1))
+
+            // 使用正确的 gestureSlot: 1 才可正常结束手势
+            if let up1 = SymbolicTraceRunner.resolveStep(
+                .issueToken(tokenSlot: 3, intentTag: 3, kind: .touchUp(gestureSlot: 1), ctxOverride: SymbolicContextOverride()),
+                snapshot: model.snapshot,
+                config: cfg,
+                surfaces: surfaceList,
+                tokensBySlot: tokensBySlot,
+                intentsBySlot: intentsBySlot,
+                nextSeq: &nextSeq,
+                nextFrame: &nextFrame
+            ), case .issuedToken(.success(let upTok)) = model.apply(up1) {
+                if case .dispatch(.committed) = model.apply(.consumeToken(upTok)) {} else {
+                    Issue.record("匹配槽位 1 的 touchUp 应正常提交")
+                }
+            } else {
+                Issue.record("匹配槽位 1 的 touchUp 应成功签发")
+            }
+            #expect(model.globalCommittedRecords.count == 2)
+            #expect(model.snapshot.activeGesture == nil)
         }
     }
 

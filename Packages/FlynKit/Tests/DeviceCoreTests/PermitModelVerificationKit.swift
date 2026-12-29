@@ -3357,12 +3357,13 @@ struct StandaloneInvariantTracker: Sendable {
             }
         }
 
-        // INV-2（P1-4 & R3 P1-3）：逐次写入尝试核验 — 覆盖 committed / notSent / deliveryUnknown 全三种结果！
-        // 即使写入返回 deliveryUnknown 或 notSent，也必须审计写入尝试发生瞬间的全部许可安全条件（锁屏/只读/授权/连接归属等），
-        // 同时核验每枚令牌最多 1 次写入尝试且异常后连接永久关闭。
+        // INV-2 & INV-5（P1-4 / R3 P1-3 / R4 P1-1）：逐次写入尝试核验 — 覆盖 committed / notSent / deliveryUnknown 全三种结果！
+        // 即使写入返回 deliveryUnknown 或 notSent，也必须审计写入尝试发生瞬间的全部许可安全条件与手势良构性（禁止重叠 touchDown），
+        // 仅在 .committed 时推进连接上的活跃手势态；同时核验每枚令牌最多 1 次写入尝试且异常后连接永久关闭。
         var writeAttemptsByToken: [UInt64: Int] = [:]
         for conn in subject.allConnections.values {
             var sawTerminalWriteFailure = false
+            var connActiveGesture: UUID? = nil
             for attempt in conn.writeAttempts {
                 if commitRejectedTokenIDs.contains(attempt.tokenID) {
                     return PermitVerificationFailure(
@@ -3384,6 +3385,31 @@ struct StandaloneInvariantTracker: Sendable {
                     stepIndex: stepIndex
                 ) {
                     return fail
+                }
+                switch attempt.action {
+                case .touchDown:
+                    guard let gid = attempt.gestureID else {
+                        return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "touchDown 写入尝试缺少 gestureID")
+                    }
+                    if let existing = connActiveGesture {
+                        return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(conn.connectionID) 上已有未结束手势 \(existing)，却又触发新 touchDown \(gid) 写入尝试（outcome=\(attempt.outcome)）")
+                    }
+                    if attempt.outcome == .committed {
+                        connActiveGesture = gid
+                    }
+                case .touchMove:
+                    guard let gid = attempt.gestureID, connActiveGesture == gid else {
+                        return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "孤立或不匹配的 touchMove 写入尝试（outcome=\(attempt.outcome)）")
+                    }
+                case .touchUp, .touchCancel:
+                    guard let gid = attempt.gestureID, connActiveGesture == gid else {
+                        return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "孤立或不匹配的 touchUp/touchCancel 写入尝试（outcome=\(attempt.outcome)）")
+                    }
+                    if attempt.outcome == .committed {
+                        connActiveGesture = nil
+                    }
+                default:
+                    break
                 }
                 writeAttemptsByToken[attempt.tokenID, default: 0] += 1
                 if writeAttemptsByToken[attempt.tokenID]! > 1 {
@@ -3500,6 +3526,13 @@ struct StandaloneInvariantTracker: Sendable {
             return humanTakeover || !(prev.authorizationState.isAuthorized && prev.authorizationState.ownerID == newOwnerID)
         case .setScreenLock(let state):
             return !state.allowsRegularInput
+        case .consumeTokenWithInterleavedPreemption(_, let preemption):
+            switch preemption {
+            case .revokeAuthorization, .lockScreen, .setViewOnlyTrue, .invalidateSession:
+                return true
+            case .detachAndAttachNewConnection:
+                return curr.connectionEpoch > prev.connectionEpoch
+            }
         default:
             return false
         }
@@ -3859,9 +3892,9 @@ struct SymbolicTraceRunner: Sendable {
             case .touchDown(let gSlot):
                 gid = deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchDown(u: 0.3, v: 0.3)
             case .touchMove(let gSlot):
-                gid = snap.activeGesture?.gestureID ?? deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchMove(u: 0.5, v: 0.5)
+                gid = deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchMove(u: 0.5, v: 0.5)
             case .touchUp(let gSlot):
-                gid = snap.activeGesture?.gestureID ?? deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchUp(u: 0.7, v: 0.7)
+                gid = deterministicUUID(namespace: 0x6E57, tag: gSlot); act = .touchUp(u: 0.7, v: 0.7)
             case .home:
                 gid = nil; act = .home
             case .keyDown:
@@ -3906,6 +3939,7 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
         var commitRejectedSlots: [Int] = []
         var shadowRejectedIssueSlots: [Int] = []
         var presentedFrameBySurface: [Int: RefPresentedFrameWaterMark] = [:]
+        var gestureSlotByUUID: [UUID: Int] = [:]
         var steps: [SymbolicPermitStep] = []
         steps.reserveCapacity(stepCount)
 
@@ -4071,16 +4105,20 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
                     let slot = nextTokenSlot; nextTokenSlot += 1
                     let iTag = nextIntentTag; nextIntentTag += 1
                     let kind: SymbolicIntentKind
-                    if snap.activeGesture != nil {
-                        // 手势进行中时高密度探索竞争 touchDown、合法 touchMove 与收尾 touchUp
+                    if let activeGesture = snap.activeGesture {
+                        let activeSlot = gestureSlotByUUID[activeGesture.gestureID] ?? max(1, nextGestureSlot - 1)
+                        // 手势进行中时高密度探索竞争 touchDown、显式匹配活跃槽位的合法 touchMove/touchUp（及偶发错槽位拒绝）
                         switch rng.nextInt(upperBound: 6) {
                         case 0, 1:
                             let gSlot = nextGestureSlot; nextGestureSlot += 1
+                            gestureSlotByUUID[SymbolicTraceRunner.deterministicUUID(namespace: 0x6E57, tag: gSlot)] = gSlot
                             kind = .touchDown(gestureSlot: gSlot)
                         case 2:
-                            kind = .touchMove(gestureSlot: max(1, nextGestureSlot - 1))
+                            let targetSlot = rng.nextInt(upperBound: 8) == 0 ? (nextGestureSlot + 100) : activeSlot
+                            kind = .touchMove(gestureSlot: targetSlot)
                         case 3, 4:
-                            kind = .touchUp(gestureSlot: max(1, nextGestureSlot - 1))
+                            let targetSlot = rng.nextInt(upperBound: 8) == 0 ? (nextGestureSlot + 100) : activeSlot
+                            kind = .touchUp(gestureSlot: targetSlot)
                         default:
                             kind = .tapInBounds
                         }
@@ -4089,6 +4127,7 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
                         case 0, 1: kind = rng.nextInt(upperBound: 8) == 0 ? .tapOutOfBounds : .tapInBounds
                         case 2, 3, 4, 5:
                             let gSlot = nextGestureSlot; nextGestureSlot += 1
+                            gestureSlotByUUID[SymbolicTraceRunner.deterministicUUID(namespace: 0x6E57, tag: gSlot)] = gSlot
                             kind = .touchDown(gestureSlot: gSlot)
                         case 6: kind = .home
                         default: kind = rng.nextBool() ? .keyDown : .commitText
