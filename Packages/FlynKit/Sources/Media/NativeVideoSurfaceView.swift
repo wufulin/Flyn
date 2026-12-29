@@ -279,6 +279,7 @@ public final class NativeVideoSurfaceView: MTKView {
             bindingKey: newKey,
             onPresented: onPresented
         )
+        self.delegate = self.renderer
     }
 
     /// 使指定及更早代次立即失效（用于断线或退出投屏时第一时间拦截已排队的旧代次回调）。

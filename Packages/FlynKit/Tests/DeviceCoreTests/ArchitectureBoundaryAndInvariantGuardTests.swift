@@ -1142,4 +1142,79 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(transport.receivedCommands.count == 1)
         #expect(transport.receivedCommands[0].session == newKey)
     }
+
+    @Test("生产代码防崩溃守卫：Packages/FlynKit/Sources 禁止 try! 及非 init(coder:) 的 fatalError")
+    func productionSourcesBanForceTryAndUnexpectedFatalError() throws {
+        let root = try Self.repositoryRootURL()
+        let sourcesDir = root.appendingPathComponent("Packages/FlynKit/Sources")
+        let files = try Self.swiftFiles(under: sourcesDir)
+        #expect(!files.isEmpty)
+
+        var violations: [String] = []
+        for file in files {
+            let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
+            let raw = try String(contentsOf: file, encoding: .utf8)
+            let stripped = Self.stripSwiftCommentsAndStrings(raw)
+            let rawLines = raw.components(separatedBy: "\n")
+            let strippedLines = stripped.components(separatedBy: "\n")
+            for (idx, line) in strippedLines.enumerated() {
+                if line.contains("try!") {
+                    violations.append("\(rel):\(idx + 1) 禁止在生产代码使用 try!")
+                }
+                if line.contains("fatalError(") {
+                    let prevContext = (max(0, idx - 3)...idx).map { rawLines[$0] }.joined(separator: " ")
+                    if !prevContext.contains("init(coder:") {
+                        violations.append("\(rel):\(idx + 1) 禁止在 init(coder:) 之外使用 fatalError(")
+                    }
+                }
+            }
+        }
+        #expect(violations.isEmpty, "生产代码崩溃守卫违规：\n\(violations.joined(separator: "\n"))")
+    }
+
+    @Test("验证技能与功能地图完整性守卫：.agents/skills/verify-flyn 须具备有效入口、可执行脚本与 4 段式 Feature Map")
+    func verificationSkillAndFeatureMapContract() throws {
+        let root = try Self.repositoryRootURL()
+        let skillRoot = root.appendingPathComponent(".agents/skills/verify-flyn")
+        let skillMd = skillRoot.appendingPathComponent("SKILL.md")
+        let helper = skillRoot.appendingPathComponent("scripts/verify-flyn.sh")
+        let mapIndex = skillRoot.appendingPathComponent("features/README.md")
+
+        #expect(FileManager.default.fileExists(atPath: skillMd.path), "缺少 \(skillMd.path)")
+        #expect(FileManager.default.isExecutableFile(atPath: helper.path), "验证脚本不可执行或缺失：\(helper.path)")
+        #expect(FileManager.default.fileExists(atPath: mapIndex.path), "缺少 Feature Map 索引：\(mapIndex.path)")
+
+        let skillText = try String(contentsOf: skillMd, encoding: .utf8)
+        #expect(skillText.hasPrefix("---\n"))
+        #expect(skillText.contains("name: verify-flyn"))
+        for section in ["## Launch", "## Doctor", "## Drive", "## Evidence", "## Cleanup"] {
+            #expect(skillText.contains(section), "SKILL.md 缺少章节 \(section)")
+        }
+
+        let indexText = try String(contentsOf: mapIndex, encoding: .utf8)
+        let regex = try NSRegularExpression(pattern: #"\]\(\./([a-z0-9-]+\.md)\)"#)
+        let nsIndex = indexText as NSString
+        let matches = regex.matches(in: indexText, range: NSRange(location: 0, length: nsIndex.length))
+        #expect(matches.count >= 4, "Feature Map 至少应索引 4 个核心用户功能文件")
+
+        let requiredH2 = [
+            "## Sub-features",
+            "## How to get to it (user POV)",
+            "## Driving it with verify-flyn",
+            "## Gotchas"
+        ]
+        for match in matches {
+            let filename = nsIndex.substring(with: match.range(at: 1))
+            let featureFile = skillRoot.appendingPathComponent("features/\(filename)")
+            #expect(FileManager.default.fileExists(atPath: featureFile.path), "Feature Map 断链：\(filename)")
+            let text = try String(contentsOf: featureFile, encoding: .utf8)
+            var lastPos = 0
+            for heading in requiredH2 {
+                let range = (text as NSString).range(of: heading)
+                #expect(range.location != NSNotFound, "\(filename) 缺少章节 \(heading)")
+                #expect(range.location >= lastPos, "\(filename) 章节顺序不符合契约：\(heading)")
+                lastPos = range.location
+            }
+        }
+    }
 }
