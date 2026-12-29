@@ -1143,16 +1143,23 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(transport.receivedCommands[0].session == newKey)
     }
 
-    @Test("生产代码防崩溃守卫：Packages/FlynKit/Sources 禁止 try! 及非 init(coder:) 的 fatalError")
+    @Test("生产代码防崩溃守卫：Packages/FlynKit/Sources 与 App/Flyn 禁止 try! 及非 init(coder:) 的 fatalError")
     func productionSourcesBanForceTryAndUnexpectedFatalError() throws {
         let root = try Self.repositoryRootURL()
-        let sourcesDir = root.appendingPathComponent("Packages/FlynKit/Sources")
-        let files = try Self.swiftFiles(under: sourcesDir)
-        #expect(!files.isEmpty)
+        let guardedDirs = [
+            root.appendingPathComponent("Packages/FlynKit/Sources"),
+            root.appendingPathComponent("App/Flyn")
+        ]
+        var files: [URL] = []
+        for dir in guardedDirs {
+            let found = try Self.swiftFiles(under: dir)
+            #expect(!found.isEmpty, "受保护目录不应为空：\(dir.path)")
+            files.append(contentsOf: found)
+        }
 
         let forceTryRegex = try NSRegularExpression(pattern: #"\btry!"#)
         let fatalErrorRegex = try NSRegularExpression(pattern: #"\bfatalError\s*\("#)
-        let initCoderRegex = try NSRegularExpression(pattern: #"\binit\s*\(\s*coder\s*:"#)
+        let initCoderRegex = try NSRegularExpression(pattern: #"\binit\??\s*\(\s*coder\s*:"#)
 
         // 自检：注释伪造 `// init(coder:)` 加带空格 `fatalError ("...")` 绝不可绕过剥离后的上下文校验
         let adversarialStripped = Self.stripSwiftCommentsAndStrings("// init(coder:)\nfunc bad() {\n    fatalError (\"boom\")\n}")
@@ -1182,6 +1189,68 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             }
         }
         #expect(violations.isEmpty, "生产代码崩溃守卫违规：\n\(violations.joined(separator: "\n"))")
+    }
+
+    @Test("主线程与核心域防阻塞守卫：App/Flyn 视图层与 DeviceCore 禁止同步休眠及主线程阻塞调用")
+    func uiAndDeviceCoreBanBlockingMainThreadAndSleepCalls() throws {
+        let root = try Self.repositoryRootURL()
+        let appBlockingPatterns: [(pattern: String, label: String)] = [
+            (#"\bThread\s*\.\s*sleep\b"#, "Thread.sleep"),
+            (#"(?<!\.)\b(?:usleep|sleep|nanosleep)\s*\("#, "POSIX sleep/usleep/nanosleep"),
+            (#"\bDispatchQueue\s*\.\s*main\s*\.\s*sync\b"#, "DispatchQueue.main.sync"),
+            (#"(?<!\.)\bDispatchSemaphore\b"#, "DispatchSemaphore"),
+            (#"\bwaitUntilExit\s*\("#, "waitUntilExit()"),
+            (#"\bRunLoop\s*\.\s*(?:current|main)\s*\.\s*run\s*\("#, "RunLoop.run()")
+        ]
+        let coreBlockingPatterns: [(pattern: String, label: String)] = [
+            (#"\bThread\s*\.\s*sleep\b"#, "Thread.sleep"),
+            (#"(?<!\.)\b(?:usleep|sleep|nanosleep)\s*\("#, "POSIX sleep/usleep/nanosleep"),
+            (#"\bDispatchQueue\s*\.\s*main\b"#, "DispatchQueue.main"),
+            (#"\bRunLoop\s*\.\s*(?:current|main)\s*\.\s*run\s*\("#, "RunLoop.run()")
+        ]
+
+        // 自检：注释与纯字符串字面量不误报，字符串插值与空白拆分变体必须命中。
+        let safeSample = Self.stripSwiftCommentsAndStrings("""
+        // Thread.sleep(forTimeInterval: 1)
+        let msg = "DispatchQueue.main.sync / DispatchSemaphore"
+        """)
+        #expect(!appBlockingPatterns.contains { Self.hasWordMatch(in: safeSample, pattern: $0.pattern) })
+
+        for bypass in [
+            #"let s = "\(Thread.sleep(forTimeInterval: 0.1))""#,
+            "DispatchQueue . main . sync { }",
+            "let sem = DispatchSemaphore(value: 0)",
+            "proc.waitUntilExit()"
+        ] {
+            let strippedBypass = Self.stripSwiftCommentsAndStrings(bypass)
+            #expect(
+                appBlockingPatterns.contains { Self.hasWordMatch(in: strippedBypass, pattern: $0.pattern) },
+                "防阻塞守卫应拦截：\(bypass)"
+            )
+        }
+
+        let scanPlan: [(relativeDir: String, rules: [(pattern: String, label: String)])] = [
+            ("App/Flyn", appBlockingPatterns),
+            ("Packages/FlynKit/Sources/DeviceCore", coreBlockingPatterns)
+        ]
+
+        var violations: [String] = []
+        for entry in scanPlan {
+            let dir = root.appendingPathComponent(entry.relativeDir)
+            let files = try Self.swiftFiles(under: dir)
+            #expect(!files.isEmpty, "目录不应为空：\(entry.relativeDir)")
+            for file in files {
+                let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
+                let raw = try String(contentsOf: file, encoding: .utf8)
+                let strippedLines = Self.stripSwiftCommentsAndStrings(raw).components(separatedBy: "\n")
+                for (idx, line) in strippedLines.enumerated() {
+                    for rule in entry.rules where Self.hasWordMatch(in: line, pattern: rule.pattern) {
+                        violations.append("\(rel):\(idx + 1) 禁止使用阻塞调用 \(rule.label)")
+                    }
+                }
+            }
+        }
+        #expect(violations.isEmpty, "主线程与核心域防阻塞守卫违规：\n\(violations.joined(separator: "\n"))")
     }
 
     @Test("验证技能与功能地图完整性守卫：.agents/skills/verify-flyn 须具备有效入口、可执行脚本、无断链文档与 4 段式 Feature Map")
