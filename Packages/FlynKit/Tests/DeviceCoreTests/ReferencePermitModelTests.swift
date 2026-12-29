@@ -3,7 +3,7 @@ import Foundation
 import Testing
 import os
 
-@Suite("ReferencePermitModel 独立规格、符号反例缩减、线性化与 10 项强制变异自检")
+@Suite("ReferencePermitModel 独立规格、符号反例缩减、线性化与 10 项强制变异自检", .serialized)
 struct ReferencePermitModelTests {
 
     private static let testDeviceID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
@@ -75,7 +75,7 @@ struct ReferencePermitModelTests {
 
     // MARK: - 1. 评审核心反例与边界规格验证（覆盖全部 P0/P1/P2 红线）
 
-    @Test("核心反例 1–31：活跃手势禁穿插 tap/hold、显式画布绑定必验有效呈现、符号错误标志严格失配与全部 P0/P1/P2 红线")
+    @Test("核心反例 1–33：跨设备同号令牌隔离、同纪元 gestureID 唯一性、活跃手势禁穿插 tap/hold、显式画布绑定呈现与全部 P0/P1/P2 红线")
     func coreCounterexamplesEnforcedByReferenceModel() throws {
         // (1) P0-1 + P1-5：E1 签发令牌后换到 E2，E1 令牌绝不能写入 E2，E1 关闭后不可重用；
         // 且 attachNewConnection(E2) 必须清空 controlReady、bindingProof、置 requiresFreshFrameForControl=true 并撤权！
@@ -1043,7 +1043,7 @@ struct ReferencePermitModelTests {
                     MutantPermitModel(config: $0, mutation: nil)
                 } == nil)
                 let fail = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
-                    MutantPermitModel(config: $0, mutation: .allowSecondTouchDownOverwrite)
+                    MutantPermitModel(config: $0, mutation: nil, extraOverlapMode: .allowCompositePointerDuringActiveGesture)
                 }
                 #expect(fail?.invariant == "INV-5-GestureOverlap", "活跃手势期穿插 tap（outcome=\(outcome)）必须捕获 INV-5-GestureOverlap，实际：\(String(describing: fail))")
             }
@@ -1161,12 +1161,97 @@ struct ReferencePermitModelTests {
             )
             #expect(model.apply(issueOnlyOtherOwner!) == .issuedToken(.failure(.ownerMismatch)))
         }
+
+        // (32) R6 P2-1：双设备各签发 tokenID == 1，设备 A 消费设备 B 的令牌返回 .deviceMismatch 后，再消费 A 自己的令牌 #1 正常提交且独立追踪器零误报！
+        do {
+            let devA = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+            let devB = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+            let cfgA = RefModelConfig(deviceID: devA, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            let cfgB = RefModelConfig(deviceID: devB, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            var modelA = ReferencePermitModel(config: cfgA)
+            var modelB = ReferencePermitModel(config: cfgB)
+            var trackerA = StandaloneInvariantTracker(initialSnapshot: modelA.snapshot)
+
+            let initActs: [RefPermitAction] = [
+                .attachNewConnection(connectionID: UUID()),
+                .acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)),
+                .enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1)
+            ]
+            for (idx, act) in initActs.enumerated() {
+                let outA = modelA.apply(act)
+                #expect(trackerA.observeStep(subject: modelA, action: act, outcome: outA, stepIndex: idx) == nil)
+            }
+            _ = modelB.apply(.attachNewConnection(connectionID: UUID()))
+            _ = modelB.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
+            _ = modelB.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+
+            let intentA = RefInputIntent(intentID: UUID(), context: modelA.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .home, enqueuedAtNanoseconds: modelA.snapshot.nowNanoseconds)
+            let intentB = RefInputIntent(intentID: UUID(), context: modelB.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .home, enqueuedAtNanoseconds: modelB.snapshot.nowNanoseconds)
+            let outIssueA = modelA.apply(.issueToken(intentA))
+            #expect(trackerA.observeStep(subject: modelA, action: .issueToken(intentA), outcome: outIssueA, stepIndex: 3) == nil)
+            guard case .issuedToken(.success(let tokA)) = outIssueA,
+                  case .issuedToken(.success(let tokB)) = modelB.apply(.issueToken(intentB)) else {
+                Issue.record("双设备签发令牌应成功")
+                return
+            }
+            #expect(tokA.tokenID == 1 && tokB.tokenID == 1)
+
+            // A 消费 B 的 #1 令牌 -> 正确 .deviceMismatch，绝不污染 A 的拒绝集合
+            let outForeign = modelA.apply(.consumeToken(tokB))
+            #expect(outForeign == .dispatch(.rejected(.deviceMismatch)))
+            #expect(trackerA.observeStep(subject: modelA, action: .consumeToken(tokB), outcome: outForeign, stepIndex: 4) == nil)
+
+            // A 消费自己的 #1 令牌 -> 正确提交，独立追踪器零误报！
+            let outOwn = modelA.apply(.consumeToken(tokA))
+            if case .dispatch(.committed) = outOwn {} else {
+                Issue.record("设备 A 自己的令牌 #1 应正常提交")
+            }
+            #expect(trackerA.observeStep(subject: modelA, action: .consumeToken(tokA), outcome: outOwn, stepIndex: 5) == nil)
+        }
+
+        // (33) R6 边界契约：同纪元内严禁复用已提交过的 gestureID 发起新 touchDown，防止旧手势遗留的 touchUp 误结束新手势！
+        do {
+            var (model, _) = makeReadyModel()
+            let ctx = model.snapshot.currentInputContext()
+            let sharedGestureID = UUID()
+            let down1 = RefInputIntent(intentID: UUID(), context: ctx, gestureID: sharedGestureID, sequence: 1, action: .touchDown(u: 0.2, v: 0.2), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            guard case .issuedToken(.success(let tokDown1)) = model.apply(.issueToken(down1)) else {
+                Issue.record("首次 touchDown 签发应成功")
+                return
+            }
+            _ = model.apply(.consumeToken(tokDown1))
+
+            // 预签发两枚同一手势的 touchUp，先消费其中一枚结束手势 1
+            let up1a = RefInputIntent(intentID: UUID(), context: ctx, gestureID: sharedGestureID, sequence: 2, action: .touchUp(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let up1b = RefInputIntent(intentID: UUID(), context: ctx, gestureID: sharedGestureID, sequence: 3, action: .touchUp(u: 0.3, v: 0.3), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            guard case .issuedToken(.success(let tokUp1a)) = model.apply(.issueToken(up1a)),
+                  case .issuedToken(.success(let tokUp1b)) = model.apply(.issueToken(up1b)) else {
+                Issue.record("两枚 touchUp 签发应成功")
+                return
+            }
+            _ = model.apply(.consumeToken(tokUp1a))
+            #expect(model.snapshot.activeGesture == nil)
+
+            // 试图在同一纪元复用 sharedGestureID 发起第二次 touchDown -> 必须因 .gestureMismatch 拒绝！
+            let down2Reused = RefInputIntent(intentID: UUID(), context: ctx, gestureID: sharedGestureID, sequence: 4, action: .touchDown(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            #expect(model.apply(.issueToken(down2Reused)) == .issuedToken(.failure(.gestureMismatch)))
+            // 使用全新的 gestureID 发起手势 2，遗留的 tokUp1b 绝不可能结束手势 2！
+            let freshGestureID = UUID()
+            let down2Fresh = RefInputIntent(intentID: UUID(), context: ctx, gestureID: freshGestureID, sequence: 5, action: .touchDown(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            guard case .issuedToken(.success(let tokDown2)) = model.apply(.issueToken(down2Fresh)) else {
+                Issue.record("新手势 ID 应成功签发")
+                return
+            }
+            _ = model.apply(.consumeToken(tokDown2))
+            #expect(model.apply(.consumeToken(tokUp1b)) == .dispatch(.rejected(.gestureMismatch)))
+            #expect(model.snapshot.activeGesture?.gestureID == freshGestureID)
+        }
     }
 
     // MARK: - 2. 64 种子 + seed=1310 永久回归随机交错差分对账（无缺陷主体 0 误报）
 
     @Test("确定性随机交错差分对账：无缺陷模型在 FLYN_FUZZ_SEED、64 默认种子及 seed=1310 永久回归种子下 0 违规")
-    func cleanModelPassesSeededRandomizedInterleaving() {
+    func cleanModelPassesSeededRandomizedInterleaving() async {
         var seeds = PermitFuzzEnvironment.configuredSeeds(defaultCount: 64)
         // 永久回归护栏：把曾暴露 P1-8 的 seed=1310 固定纳入必跑集合。
         if !seeds.contains(1310) {
@@ -1181,7 +1266,7 @@ struct ReferencePermitModelTests {
 
         for (cfgIdx, cfg) in configs.enumerated() {
             let generator = RandomizedSymbolicTraceGenerator(config: cfg)
-            for seed in seeds {
+            for (seedIdx, seed) in seeds.enumerated() {
                 let steps = generator.generateSteps(seed: seed ^ UInt64(cfgIdx + 1), stepCount: 220)
                 if let failure = SymbolicTraceRunner.runDifferential(
                     config: cfg,
@@ -1190,6 +1275,9 @@ struct ReferencePermitModelTests {
                 ) {
                     Issue.record("无缺陷模型在 cfg=\(cfgIdx) seed=\(seed) 出现误报：\(failure)")
                 }
+                if seedIdx % 4 == 3 {
+                    await Task.yield()
+                }
             }
         }
     }
@@ -1197,7 +1285,7 @@ struct ReferencePermitModelTests {
     // MARK: - 3. 10 项强制变异测试 — 独立不变量真实见证 + 谓词保持型符号缩减（与 FLYN_FUZZ_SEED 解耦）
 
     @Test("10 项强制变异自检：全部 10 类故意缺陷均由独立不变量（零差分依赖）直接捕获目标违规并完成无漂移符号缩减")
-    func allTenMandatoryMutationsAreCaughtByStandaloneInvariantsAndShrunk() {
+    func allTenMandatoryMutationsAreCaughtByStandaloneInvariantsAndShrunk() async {
         // 故意使用固定语料而非 FLYN_FUZZ_SEED，确保 FLYN_FUZZ_SEED=1 等单种子调试不会导致变异测试假失败。
         let corpusSeeds = PermitFuzzEnvironment.defaultCorpus(count: 64)
         let candidateConfigs: [(RefModelConfig, UInt64)] = [
@@ -1275,6 +1363,14 @@ struct ReferencePermitModelTests {
                         mutation.matchesStandaloneInvariant(shrunk.failure.invariant),
                         "缩减后失败不变量发生漂移（mutation=\(mutation.rawValue), actual=\(shrunk.failure.invariant)）"
                     )
+                    // R6 P2-2：对第 7 项变异验证缩减轨迹真实包含至少两次 touchDown，绝不漂移为 touchDown->tap！
+                    if mutation == .allowSecondTouchDownOverwrite {
+                        let touchDownCount = shrunk.shrunkSteps.filter {
+                            if case .issueToken(_, _, .touchDown, _) = $0 { return true }
+                            return false
+                        }.count
+                        #expect(touchDownCount >= 2, "allowSecondTouchDownOverwrite 最小反例必须真实包含两次 touchDown：\(shrunk.shrunkSteps)")
+                    }
                     // 对第 8 项变异额外验证缩减轨迹真实包含冻结动作与呈现回执动作，绝不靠无冻结的无关路径冒充！
                     if mutation == .allowStalePresentationToUnfreeze {
                         let hasFreeze = shrunk.shrunkSteps.contains {
@@ -1314,6 +1410,7 @@ struct ReferencePermitModelTests {
                     )
                 }
             }
+            await Task.yield()
         }
     }
 
@@ -1425,7 +1522,7 @@ struct ReferencePermitModelTests {
     // MARK: - 5. 真实多线程并发 + 线性化 + TSan 烟雾验证
 
     @Test("真实多线程并发竞态与线性化校验（TSan 兼容）：8 线程同令牌双消费竞态与并发撤权历史全部可线性化")
-    func multiThreadedConcurrentRaceAndLinearizabilityUnderTSan() {
+    func multiThreadedConcurrentRaceAndLinearizabilityUnderTSan() async {
         let cfg = RefModelConfig(
             deviceID: Self.testDeviceID,
             initialOwnerID: Self.ownerA,
@@ -1487,9 +1584,14 @@ struct ReferencePermitModelTests {
                 }
             }
 
-            readyGroup.wait()
-            for _ in 0..<workerCount { startSemaphore.signal() }
-            doneGroup.wait()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                readyGroup.notify(queue: .global(qos: .default)) {
+                    for _ in 0..<workerCount { startSemaphore.signal() }
+                    doneGroup.notify(queue: .global(qos: .default)) {
+                        continuation.resume()
+                    }
+                }
+            }
 
             let history = opsLock.withLock { $0 }
             let committedCount = history.filter {
@@ -1568,9 +1670,14 @@ struct ReferencePermitModelTests {
                 }
             }
 
-            readyGroup.wait()
-            for _ in 0..<actions.count { startSemaphore.signal() }
-            doneGroup.wait()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                readyGroup.notify(queue: .global(qos: .default)) {
+                    for _ in 0..<actions.count { startSemaphore.signal() }
+                    doneGroup.notify(queue: .global(qos: .default)) {
+                        continuation.resume()
+                    }
+                }
+            }
 
             let history = opsLock.withLock { $0 }
             let linResult = LinearizabilityChecker.verify(initialModel: initOracle, history: history)

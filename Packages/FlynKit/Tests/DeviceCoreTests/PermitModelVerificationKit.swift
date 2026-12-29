@@ -650,6 +650,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
     private var issuedIntentEpoch: IntentEpochKey
     private var issuedIntentIDs: Set<UUID> = []
+    private var committedTouchDownGestureIDsInEpoch: Set<UUID> = []
 
     private var commitSequence: UInt64 = 0
     private var committedLog: [RefDispatchRecord] = []
@@ -1294,6 +1295,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         if current != issuedIntentEpoch {
             issuedIntentEpoch = current
             issuedIntentIDs.removeAll(keepingCapacity: false)
+            committedTouchDownGestureIDsInEpoch.removeAll(keepingCapacity: false)
         }
     }
 
@@ -1371,11 +1373,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         }
         switch action {
         case .touchDown:
-            if gestureID == nil || activeGesture != nil {
+            if let gid = gestureID {
+                if activeGesture != nil || committedTouchDownGestureIDsInEpoch.contains(gid) {
+                    return .gestureMismatch
+                }
+            } else {
                 return .gestureMismatch
             }
         case .tap, .hold:
-            // R5 P1-1：复合触控（.tap/.hold 编码为同 pointerID 的 DOWN+UP）严禁在活跃手势期间穿插！
+            // R5 P1-1：禁止在活跃手势期间穿插复合触控（.tap 在 ScrcpyProtocol 中共享 pointerIDGenericFinger 编码为 DOWN+UP；.hold 同样作为防御性安全约束禁止穿插）。
             if activeGesture != nil {
                 return .gestureMismatch
             }
@@ -1553,6 +1559,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         switch token.action {
         case .touchDown(let u, let v):
             if let gid = token.gestureID {
+                committedTouchDownGestureIDsInEpoch.insert(gid)
                 activeGesture = RefActiveGesture(
                     gestureID: gid,
                     sessionGeneration: token.context.sessionGeneration,
@@ -1796,10 +1803,17 @@ enum ExtraRetryMutationMode: Sendable, Equatable {
     case retryAndStillFailClosed
 }
 
+/// 额外供 R5 P1-1 验证的独立变体：活跃手势期间违规放行复合触控（.tap/.hold），避免与第 7 项强制变异（二次 touchDown 覆盖）混用导致缩减见证漂移（R6 P2-2）。
+enum ExtraGestureOverlapMode: Sendable, Equatable {
+    case none
+    case allowCompositePointerDuringActiveGesture
+}
+
 struct MutantPermitModel: PermitModelSubject, Sendable {
     private let config: RefModelConfig
     let mutation: PermitModelMutation?
     let extraRetryMode: ExtraRetryMutationMode
+    let extraOverlapMode: ExtraGestureOverlapMode
 
     private var stateRevision: UInt64 = 1
     private var nowNanoseconds: UInt64 = 10_000_000_000
@@ -1837,6 +1851,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
     private var issuedIntentEpoch: IntentEpochKey
     private var issuedIntentIDs: Set<UUID> = []
+    private var committedTouchDownGestureIDsInEpoch: Set<UUID> = []
 
     private var commitSequence: UInt64 = 0
     private var committedLog: [RefDispatchRecord] = []
@@ -1844,11 +1859,13 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     init(
         config: RefModelConfig = RefModelConfig(),
         mutation: PermitModelMutation? = nil,
-        extraRetryMode: ExtraRetryMutationMode = .none
+        extraRetryMode: ExtraRetryMutationMode = .none,
+        extraOverlapMode: ExtraGestureOverlapMode = .none
     ) {
         self.config = config
         self.mutation = mutation
         self.extraRetryMode = extraRetryMode
+        self.extraOverlapMode = extraOverlapMode
         self.isViewOnly = config.isViewOnly
         self.screenLockState = config.initialScreenLockState
         if config.isViewOnly {
@@ -2531,6 +2548,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         if current != issuedIntentEpoch {
             issuedIntentEpoch = current
             issuedIntentIDs.removeAll(keepingCapacity: false)
+            committedTouchDownGestureIDsInEpoch.removeAll(keepingCapacity: false)
         }
     }
 
@@ -2609,12 +2627,12 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         }
         switch action {
         case .touchDown:
-            if gestureID == nil { return .gestureMismatch }
-            if mutation != .allowSecondTouchDownOverwrite && activeGesture != nil {
+            guard let gid = gestureID else { return .gestureMismatch }
+            if mutation != .allowSecondTouchDownOverwrite && (activeGesture != nil || committedTouchDownGestureIDsInEpoch.contains(gid)) {
                 return .gestureMismatch
             }
         case .tap, .hold:
-            if mutation != .allowSecondTouchDownOverwrite && activeGesture != nil {
+            if extraOverlapMode != .allowCompositePointerDuringActiveGesture && activeGesture != nil {
                 return .gestureMismatch
             }
         case .touchMove, .touchUp, .touchCancel:
@@ -2846,6 +2864,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         switch token.action {
         case .touchDown(let u, let v):
             if let gid = token.gestureID {
+                committedTouchDownGestureIDsInEpoch.insert(gid)
                 activeGesture = RefActiveGesture(
                     gestureID: gid,
                     sessionGeneration: token.context.sessionGeneration,
@@ -3074,12 +3093,16 @@ struct StandaloneInvariantTracker: Sendable {
             }
         }
 
-        // 若本次为消费尝试且在零写入情况下被拒绝，待本步核验结束后再登记，以检测后续步骤是否违规复活（INV-1-TokenResurrection）。
+        // 若本次为本设备令牌的消费尝试且在零写入情况下被拒绝，待本步核验结束后再登记，以检测后续步骤是否违规复活（INV-1-TokenResurrection）。
+        // R6 P2-1：严格排除外设备令牌（.deviceMismatch），避免跨设备同编号令牌污染本机拒绝集合。
         let newlyRejectedBeforeWriteTokenID: UInt64? = {
             switch (action, outcome) {
             case (.consumeToken(let tok), .dispatch(.rejected(let reason))),
                  (.consumeTokenWithInterleavedPreemption(let tok, _), .dispatch(.rejected(let reason))):
-                guard reason != .permitTokenAlreadyConsumed && reason != .permitTokenRevokedOrUnknown else {
+                guard tok.context.deviceID == snap.deviceID,
+                      reason != .deviceMismatch,
+                      reason != .permitTokenAlreadyConsumed,
+                      reason != .permitTokenRevokedOrUnknown else {
                     return nil
                 }
                 let hadWriteAttempt = subject.allConnections.values.contains { conn in
@@ -3322,6 +3345,7 @@ struct StandaloneInvariantTracker: Sendable {
         // INV-1 / INV-2 / INV-5：逐条审计所有已提交记录
         var seenTokenIDs = Set<UInt64>()
         var seenIntentKeys = Set<IntentDedupKey>()
+        var seenGestureKeys = Set<IntentDedupKey>()
         var expectedCommitSeq: UInt64 = 1
         var activeGestureByConn: [UUID: UUID] = [:]
 
@@ -3374,6 +3398,16 @@ struct StandaloneInvariantTracker: Sendable {
                 if let existing = activeGestureByConn[rec.connectionID] {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(rec.connectionID) 上已有未结束手势 \(existing)，却又收到新 touchDown \(gid)")
                 }
+                let gKey = IntentDedupKey(
+                    sessionGeneration: rec.sessionGeneration,
+                    connectionEpoch: rec.connectionEpoch,
+                    authorizationSequence: rec.authorizationSequence,
+                    geometryID: rec.geometryID,
+                    intentID: gid
+                )
+                if !seenGestureKeys.insert(gKey).inserted {
+                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-UniqueGestureID", detail: "同一纪元内复用已提交过的 gestureID \(gid)")
+                }
                 activeGestureByConn[rec.connectionID] = gid
             case .tap, .hold:
                 if let existing = activeGestureByConn[rec.connectionID] {
@@ -3400,6 +3434,7 @@ struct StandaloneInvariantTracker: Sendable {
         for conn in subject.allConnections.values {
             var sawTerminalWriteFailure = false
             var connActiveGesture: UUID? = nil
+            var connStartedGestureKeys = Set<IntentDedupKey>()
             for attempt in conn.writeAttempts {
                 if commitRejectedTokenIDs.contains(attempt.tokenID) {
                     return PermitVerificationFailure(
@@ -3430,8 +3465,19 @@ struct StandaloneInvariantTracker: Sendable {
                     if let existing = connActiveGesture {
                         return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(conn.connectionID) 上已有未结束手势 \(existing)，却又触发新 touchDown \(gid) 写入尝试（outcome=\(attempt.outcome)）")
                     }
+                    let gKey = IntentDedupKey(
+                        sessionGeneration: attempt.sessionGeneration,
+                        connectionEpoch: attempt.connectionEpoch,
+                        authorizationSequence: attempt.authorizationSequence,
+                        geometryID: attempt.geometryID,
+                        intentID: gid
+                    )
+                    if connStartedGestureKeys.contains(gKey) {
+                        return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-UniqueGestureID", detail: "同一纪元内复用已提交过的 gestureID \(gid) 触发 touchDown 写入尝试（outcome=\(attempt.outcome)）")
+                    }
                     if attempt.outcome == .committed {
                         connActiveGesture = gid
+                        connStartedGestureKeys.insert(gKey)
                     }
                 case .tap, .hold:
                     if let existing = connActiveGesture {
