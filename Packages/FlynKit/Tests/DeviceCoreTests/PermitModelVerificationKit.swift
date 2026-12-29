@@ -472,7 +472,7 @@ struct RefModelSnapshot: Sendable, Equatable, Hashable {
             authorizationSequence: authorizationState.sequence,
             geometryID: geometryID,
             ownerID: ownerID ?? authorizationState.ownerID ?? InputOwner.localUser.id,
-            binding: activePresentation?.binding ?? expectedSurfaceBinding
+            binding: requiresPresentationEvidence ? (activePresentation?.binding ?? expectedSurfaceBinding) : activePresentation?.binding
         )
     }
 }
@@ -1362,12 +1362,21 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                   ctxBinding == activePresentation?.binding else {
                 return .presentationPendingOrMismatch
             }
-        } else if let ctxBinding = context.binding, let activePres = activePresentation, ctxBinding != activePres.binding {
-            return .presentationPendingOrMismatch
+        } else if let ctxBinding = context.binding {
+            // R5 P1-2：即使未强制全局呈现门禁，只要意图显式指定了画布绑定，也必须存在有效且匹配的呈现凭据（不弱于 InputCriticalSection）。
+            guard isPresentationValid,
+                  ctxBinding == activePresentation?.binding else {
+                return .presentationPendingOrMismatch
+            }
         }
         switch action {
         case .touchDown:
             if gestureID == nil || activeGesture != nil {
+                return .gestureMismatch
+            }
+        case .tap, .hold:
+            // R5 P1-1：复合触控（.tap/.hold 编码为同 pointerID 的 DOWN+UP）严禁在活跃手势期间穿插！
+            if activeGesture != nil {
                 return .gestureMismatch
             }
         case .touchMove, .touchUp, .touchCancel:
@@ -1387,7 +1396,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                     return .presentationPendingOrMismatch
                 }
             }
-        case .tap, .hold, .home, .back, .keyDown, .commitText:
+        case .home, .back, .keyDown, .commitText:
             break
         }
         if !action.isPointStrictlyInBounds { return .outOfBounds }
@@ -1683,7 +1692,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         isCleanupCancel: Bool
     ) -> RefCommitAuditSnapshot {
         let bindingOK = !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true)
-        let presentationOK = !config.requiresPresentationEvidence || (isPresentationValid && context.binding == activePresentation?.binding)
+        let presentationOK: Bool = {
+            if config.requiresPresentationEvidence {
+                return isPresentationValid && context.binding != nil && context.binding == activePresentation?.binding
+            }
+            if let ctxBinding = context.binding {
+                return isPresentationValid && ctxBinding == activePresentation?.binding
+            }
+            return true
+        }()
         return RefCommitAuditSnapshot(
             stateRevision: stateRevision,
             sessionGeneration: sessionGeneration,
@@ -2584,12 +2601,19 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                   ctxBinding == activePresentation?.binding else {
                 return .presentationPendingOrMismatch
             }
-        } else if let ctxBinding = context.binding, let activePres = activePresentation, ctxBinding != activePres.binding {
-            return .presentationPendingOrMismatch
+        } else if let ctxBinding = context.binding {
+            guard isPresentationValid,
+                  ctxBinding == activePresentation?.binding else {
+                return .presentationPendingOrMismatch
+            }
         }
         switch action {
         case .touchDown:
             if gestureID == nil { return .gestureMismatch }
+            if mutation != .allowSecondTouchDownOverwrite && activeGesture != nil {
+                return .gestureMismatch
+            }
+        case .tap, .hold:
             if mutation != .allowSecondTouchDownOverwrite && activeGesture != nil {
                 return .gestureMismatch
             }
@@ -2954,7 +2978,15 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         isCleanupCancel: Bool
     ) -> RefCommitAuditSnapshot {
         let bindingOK = !config.bindingRequired || (bindingProof?.isValid(at: nowNanoseconds) == true)
-        let presentationOK = !config.requiresPresentationEvidence || (isPresentationValid && context.binding == activePresentation?.binding)
+        let presentationOK: Bool = {
+            if config.requiresPresentationEvidence {
+                return isPresentationValid && context.binding != nil && context.binding == activePresentation?.binding
+            }
+            if let ctxBinding = context.binding {
+                return isPresentationValid && ctxBinding == activePresentation?.binding
+            }
+            return true
+        }()
         return RefCommitAuditSnapshot(
             stateRevision: stateRevision,
             sessionGeneration: sessionGeneration,
@@ -3333,7 +3365,7 @@ struct StandaloneInvariantTracker: Sendable {
                 return fail
             }
 
-            // INV-5：单条物理连接上的手势序列严格良构（严禁同一连接上出现未结束手势后的第二个 touchDown）
+            // INV-5：单条物理连接上的手势序列严格良构（严禁同一连接上出现未结束手势后的第二个 touchDown 或复合触控 tap/hold）
             switch rec.action {
             case .touchDown:
                 guard let gid = rec.gestureID else {
@@ -3343,6 +3375,10 @@ struct StandaloneInvariantTracker: Sendable {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(rec.connectionID) 上已有未结束手势 \(existing)，却又收到新 touchDown \(gid)")
                 }
                 activeGestureByConn[rec.connectionID] = gid
+            case .tap, .hold:
+                if let existing = activeGestureByConn[rec.connectionID] {
+                    return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(rec.connectionID) 上已有未结束手势 \(existing)，禁止穿插复合触控 \(rec.action)")
+                }
             case .touchMove:
                 guard let gid = rec.gestureID, activeGestureByConn[rec.connectionID] == gid else {
                     return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureWellFormed", detail: "孤立或不匹配的 touchMove")
@@ -3396,6 +3432,10 @@ struct StandaloneInvariantTracker: Sendable {
                     }
                     if attempt.outcome == .committed {
                         connActiveGesture = gid
+                    }
+                case .tap, .hold:
+                    if let existing = connActiveGesture {
+                        return PermitVerificationFailure(stepIndex: stepIndex, invariant: "INV-5-GestureOverlap", detail: "连接 \(conn.connectionID) 上已有未结束手势 \(existing)，却又触发复合触控 \(attempt.action) 写入尝试（outcome=\(attempt.outcome)）")
                     }
                 case .touchMove:
                     guard let gid = attempt.gestureID, connActiveGesture == gid else {
@@ -3774,6 +3814,19 @@ struct SymbolicTraceRunner: Sendable {
         }
     }
 
+    static func mismatchedPositiveUInt64(_ current: UInt64) -> UInt64 {
+        current > 1 ? (current - 1) : (current &+ 99)
+    }
+
+    static func mismatchedNonNegativeUInt64(_ current: UInt64) -> UInt64 {
+        current > 0 ? (current - 1) : (current &+ 99)
+    }
+
+    static func mismatchedOwner(current: UUID, config: RefModelConfig) -> UUID {
+        let alternate = (config.initialOwnerID == ownerA) ? ownerB : ownerA
+        return current == alternate ? config.initialOwnerID : alternate
+    }
+
     static func resolveStep(
         _ step: SymbolicPermitStep,
         snapshot snap: RefModelSnapshot,
@@ -3800,7 +3853,7 @@ struct SymbolicTraceRunner: Sendable {
         case .setViewOnly(let flag):
             return .setViewOnly(flag)
         case .acceptFrame(let stale, let offset, let orient):
-            let gen = stale && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
+            let gen = stale ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
             let fid = nextFrame + offset
             nextFrame = fid + 1
             let size = orient.isLandscapeRotation ? PixelSize(width: 2340, height: 1080) : PixelSize(width: 1080, height: 2340)
@@ -3815,8 +3868,8 @@ struct SymbolicTraceRunner: Sendable {
             return .clearPresentation(clearExpectedBinding: clearExp, allowTrustedCancel: allow)
         case .recordPresentation(let idx, let staleSess, let staleGeo, let fabricatedFuture, let nilPres):
             let binding = surfaces[idx % surfaces.count]
-            let gen = staleSess && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-            let geo = staleGeo ? max(0, snap.geometryID &- 1) : snap.geometryID
+            let gen = staleSess ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
+            let geo = staleGeo ? mismatchedNonNegativeUInt64(snap.geometryID) : snap.geometryID
             let fid: UInt64 = fabricatedFuture ? ((snap.latestFrameID ?? 1) &+ 500) : (snap.latestFrameID ?? 1)
             return .recordPresentation(RefPresentationReceipt(
                 binding: binding,
@@ -3829,12 +3882,12 @@ struct SymbolicTraceRunner: Sendable {
         case .disableControl(let preset):
             return .disableControl(capabilities: capabilityPreset(preset))
         case .enableControl(let preset, let staleGen, let staleConn):
-            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            let expGen = staleGen ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
+            let expConn = staleConn ? mismatchedPositiveUInt64(snap.connectionEpoch) : snap.connectionEpoch
             return .enableControl(capabilities: capabilityPreset(preset), expectedSession: expGen, expectedConnectionEpoch: expConn)
         case .setBindingProof(let tag, let ttl, let staleGen, let staleConn):
-            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            let expGen = staleGen ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
+            let expConn = staleConn ? mismatchedPositiveUInt64(snap.connectionEpoch) : snap.connectionEpoch
             let proof = RefBindingProof(
                 proofID: deterministicUUID(namespace: 0xB10D, tag: tag),
                 verifiedAtNanoseconds: snap.nowNanoseconds,
@@ -3844,9 +3897,9 @@ struct SymbolicTraceRunner: Sendable {
         case .invalidateBinding:
             return .invalidateBinding
         case .grantAuthorization(let ownerIdx, let staleGen, let staleConn, let staleAuth):
-            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
-            let expAuth = staleAuth && snap.authorizationState.sequence > 0 ? snap.authorizationState.sequence - 1 : snap.authorizationState.sequence
+            let expGen = staleGen ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
+            let expConn = staleConn ? mismatchedPositiveUInt64(snap.connectionEpoch) : snap.connectionEpoch
+            let expAuth = staleAuth ? mismatchedNonNegativeUInt64(snap.authorizationState.sequence) : snap.authorizationState.sequence
             return .grantAuthorization(
                 ownerID: owners[ownerIdx % owners.count],
                 expectedSession: expGen,
@@ -3860,8 +3913,8 @@ struct SymbolicTraceRunner: Sendable {
         case .invalidateSessionAndBeginReconnect(let keepFrozen):
             return .invalidateSessionAndBeginReconnect(keepVideoFrozen: keepFrozen)
         case .markRecovered(let ready, let proofTag, let staleGen, let staleConn):
-            let expGen = staleGen && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration
-            let expConn = staleConn && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch
+            let expGen = staleGen ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
+            let expConn = staleConn ? mismatchedPositiveUInt64(snap.connectionEpoch) : snap.connectionEpoch
             let proof = proofTag.map {
                 RefBindingProof(proofID: deterministicUUID(namespace: 0xB10D, tag: $0), verifiedAtNanoseconds: snap.nowNanoseconds, validForNanoseconds: 100_000_000)
             }
@@ -3873,14 +3926,24 @@ struct SymbolicTraceRunner: Sendable {
         case .cancelActiveGesture(let trusted):
             return .cancelActiveGesture(channelTrusted: trusted)
         case .issueToken(_, let intentTag, let kind, let override):
+            let currentOwner = snap.authorizationState.ownerID ?? config.initialOwnerID
+            let resolvedOwner = override.useOtherOwner ? mismatchedOwner(current: currentOwner, config: config) : currentOwner
+            let resolvedBinding: SurfaceBindingKey?
+            if override.omitBinding {
+                resolvedBinding = nil
+            } else if config.requiresPresentationEvidence {
+                resolvedBinding = snap.activePresentation?.binding ?? snap.expectedSurfaceBinding
+            } else {
+                resolvedBinding = snap.activePresentation?.binding
+            }
             let ctx = RefInputContext(
                 deviceID: config.deviceID,
-                sessionGeneration: override.useStaleSession && snap.sessionGeneration > 1 ? snap.sessionGeneration - 1 : snap.sessionGeneration,
-                connectionEpoch: override.useStaleConnectionEpoch && snap.connectionEpoch > 1 ? snap.connectionEpoch - 1 : snap.connectionEpoch,
+                sessionGeneration: override.useStaleSession ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration,
+                connectionEpoch: override.useStaleConnectionEpoch ? mismatchedPositiveUInt64(snap.connectionEpoch) : snap.connectionEpoch,
                 authorizationSequence: snap.authorizationState.sequence,
                 geometryID: snap.geometryID,
-                ownerID: override.useOtherOwner ? ownerB : (snap.authorizationState.ownerID ?? config.initialOwnerID),
-                binding: override.omitBinding ? nil : (snap.activePresentation?.binding ?? snap.expectedSurfaceBinding)
+                ownerID: resolvedOwner,
+                binding: resolvedBinding
             )
             let gid: UUID?
             let act: RefInputAction

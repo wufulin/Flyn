@@ -75,7 +75,7 @@ struct ReferencePermitModelTests {
 
     // MARK: - 1. 评审核心反例与边界规格验证（覆盖全部 P0/P1/P2 红线）
 
-    @Test("核心反例 1–28：换代清证明与画布、视频中断界限、全写入尝试安全与手势重叠审计、抢占撤权 INV-4、显式手势槽位与全部 P0/P1/P2 红线")
+    @Test("核心反例 1–31：活跃手势禁穿插 tap/hold、显式画布绑定必验有效呈现、符号错误标志严格失配与全部 P0/P1/P2 红线")
     func coreCounterexamplesEnforcedByReferenceModel() throws {
         // (1) P0-1 + P1-5：E1 签发令牌后换到 E2，E1 令牌绝不能写入 E2，E1 关闭后不可重用；
         // 且 attachNewConnection(E2) 必须清空 controlReady、bindingProof、置 requiresFreshFrameForControl=true 并撤权！
@@ -996,6 +996,170 @@ struct ReferencePermitModelTests {
             }
             #expect(model.globalCommittedRecords.count == 2)
             #expect(model.snapshot.activeGesture == nil)
+        }
+
+        // (29) R5 P1-1：活跃手势期间严禁穿插复合触控（.tap / .hold），覆盖直接签发、预签发后消费及全三种写入结果（INV-5-GestureOverlap）！
+        do {
+            var (model, _) = makeReadyModel()
+            let ctx = model.snapshot.currentInputContext()
+            let g1 = UUID()
+            // 预先签发 tap、hold 与 touchDown 令牌
+            let preTapIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 1, action: .tap(u: 0.4, v: 0.4), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let preHoldIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 2, action: .hold(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let downIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: g1, sequence: 3, action: .touchDown(u: 0.2, v: 0.2), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            guard case .issuedToken(.success(let preTapTok)) = model.apply(.issueToken(preTapIntent)),
+                  case .issuedToken(.success(let preHoldTok)) = model.apply(.issueToken(preHoldIntent)),
+                  case .issuedToken(.success(let downTok)) = model.apply(.issueToken(downIntent)) else {
+                Issue.record("无活跃手势时应允许预签发")
+                return
+            }
+            if case .dispatch(.committed) = model.apply(.consumeToken(downTok)) {} else {
+                Issue.record("touchDown 应提交成功")
+            }
+            // 活跃手势期间新签发 tap/hold 必须拒绝
+            let newTapIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 4, action: .tap(u: 0.6, v: 0.6), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            let newHoldIntent = RefInputIntent(intentID: UUID(), context: ctx, gestureID: nil, sequence: 5, action: .hold(u: 0.6, v: 0.6), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            #expect(model.apply(.issueToken(newTapIntent)) == .issuedToken(.failure(.gestureMismatch)))
+            #expect(model.apply(.issueToken(newHoldIntent)) == .issuedToken(.failure(.gestureMismatch)))
+            // 活跃手势期间消费预签发的 tap/hold 必须拒绝并永久烧毁
+            #expect(model.apply(.consumeToken(preTapTok)) == .dispatch(.rejected(.gestureMismatch)))
+            #expect(model.apply(.consumeToken(preHoldTok)) == .dispatch(.rejected(.gestureMismatch)))
+            #expect(model.globalCommittedRecords.count == 1)
+
+            // 变异体在活跃手势期间放行 tap（覆盖 .committed / .deliveryUnknown / .notSent）-> 独立检查器全部捕获 INV-5-GestureOverlap！
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .authorizedUntilRevoked, initialScreenLockState: .unlocked)
+            for outcome in [RefWriteOutcome.committed, .deliveryUnknown(reason: "partial"), .notSent(reason: "broken pipe")] {
+                let steps: [SymbolicPermitStep] = [
+                    .attachNewConnection(connTag: 1),
+                    .acceptFrame(useStaleSession: false, frameOffset: 0, orientation: .portrait0),
+                    .enableControl(capPreset: 0, staleSessionGuard: false, staleConnGuard: false),
+                    .issueToken(tokenSlot: 1, intentTag: 1, kind: .tapInBounds, ctxOverride: SymbolicContextOverride()),
+                    .issueToken(tokenSlot: 2, intentTag: 2, kind: .touchDown(gestureSlot: 1), ctxOverride: SymbolicContextOverride()),
+                    .consumeTokenSlot(tokenSlot: 2),
+                    .setNextWriteOutcome(outcome),
+                    .consumeTokenSlot(tokenSlot: 1)
+                ]
+                #expect(SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: nil)
+                } == nil)
+                let fail = SymbolicTraceRunner.runStandaloneInvariants(config: cfg, steps: steps) {
+                    MutantPermitModel(config: $0, mutation: .allowSecondTouchDownOverwrite)
+                }
+                #expect(fail?.invariant == "INV-5-GestureOverlap", "活跃手势期穿插 tap（outcome=\(outcome)）必须捕获 INV-5-GestureOverlap，实际：\(String(describing: fail))")
+            }
+        }
+
+        // (30) R5 P1-2：即使 requiresPresentationEvidence == false，显式携带画布绑定时也必须存在有效且匹配的呈现凭据！
+        do {
+            var (model, _) = makeReadyModel(policy: .explicitGrantRequired, bindingRequired: false, requiresPresentation: false)
+            _ = model.apply(.bindSurface(Self.surface1, allowTrustedCancel: false))
+            // 此时 expectedSurfaceBinding == surface1，但尚无 activePresentation，且重新授权后控制就绪
+            _ = model.apply(.grantAuthorization(ownerID: Self.ownerA, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: model.snapshot.authorizationState.sequence))
+            #expect(model.snapshot.activePresentation == nil)
+
+            // 显式指定画布 B（甚至画布 A）在无有效呈现凭据时都必须被拒！
+            let baseCtx = model.snapshot.currentInputContext()
+            let ctxSurfaceB = RefInputContext(
+                deviceID: baseCtx.deviceID,
+                sessionGeneration: baseCtx.sessionGeneration,
+                connectionEpoch: baseCtx.connectionEpoch,
+                authorizationSequence: baseCtx.authorizationSequence,
+                geometryID: baseCtx.geometryID,
+                ownerID: baseCtx.ownerID,
+                binding: Self.surface2
+            )
+            let intentB = RefInputIntent(intentID: UUID(), context: ctxSurfaceB, gestureID: nil, sequence: 1, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            #expect(model.apply(.issueToken(intentB)) == .issuedToken(.failure(.presentationPendingOrMismatch)))
+
+            let ctxSurfaceA = RefInputContext(
+                deviceID: baseCtx.deviceID,
+                sessionGeneration: baseCtx.sessionGeneration,
+                connectionEpoch: baseCtx.connectionEpoch,
+                authorizationSequence: baseCtx.authorizationSequence,
+                geometryID: baseCtx.geometryID,
+                ownerID: baseCtx.ownerID,
+                binding: Self.surface1
+            )
+            let intentA = RefInputIntent(intentID: UUID(), context: ctxSurfaceA, gestureID: nil, sequence: 2, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            #expect(model.apply(.issueToken(intentA)) == .issuedToken(.failure(.presentationPendingOrMismatch)))
+
+            // 仅在不指定绑定（binding == nil）时，requiresPresentationEvidence == false 才放行；记录有效 A 呈现后，A 通过而 B 仍拒。
+            let intentNil = RefInputIntent(intentID: UUID(), context: baseCtx, gestureID: nil, sequence: 3, action: .tap(u: 0.5, v: 0.5), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+            if case .issuedToken(.success) = model.apply(.issueToken(intentNil)) {} else {
+                Issue.record("未指定绑定且关闭呈现门禁时应允许签发")
+            }
+            let presA = RefPresentationReceipt(binding: Self.surface1, sessionGeneration: 1, frameID: 1, geometryID: model.snapshot.geometryID, producedAtNanoseconds: model.snapshot.nowNanoseconds, presentedAtNanoseconds: model.snapshot.nowNanoseconds + 1_000)
+            #expect(model.apply(.recordPresentation(presA)) == .boolResult(true))
+            if case .issuedToken(.success) = model.apply(.issueToken(intentA)) {} else {
+                Issue.record("记录有效 A 呈现后，匹配 A 绑定的意图应放行")
+            }
+            #expect(model.apply(.issueToken(intentB)) == .issuedToken(.failure(.presentationPendingOrMismatch)))
+        }
+
+        // (31) R5 P2-1：符号轨迹的全部错误标志（staleSession/staleConn/staleAuth/staleGeo/useOtherOwner）在初始代次与任意操作者下均严格解析为失配值！
+        do {
+            let cfg = RefModelConfig(deviceID: Self.testDeviceID, authorizationPolicy: .explicitGrantRequired, initialScreenLockState: .unlocked)
+            var model = ReferencePermitModel(config: cfg)
+            _ = model.apply(.attachNewConnection(connectionID: UUID()))
+            _ = model.apply(.acceptFrame(sessionGeneration: 1, frameID: 1, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340)))
+            // 此时 sessionGeneration == 1, connectionEpoch == 1, authSeq == 0, geometryID == 1
+            let surfaces = SymbolicTraceRunner.surfaces(for: cfg.deviceID)
+            var seq: UInt64 = 1
+            var fid: UInt64 = 2
+
+            // staleSessionGuard=true & staleConnGuard=true 在 (1, 1) 下绝不能解析成 (1, 1)
+            let enableAct = SymbolicTraceRunner.resolveStep(
+                .enableControl(capPreset: 0, staleSessionGuard: true, staleConnGuard: true),
+                snapshot: model.snapshot,
+                config: cfg,
+                surfaces: surfaces,
+                tokensBySlot: [:],
+                intentsBySlot: [:],
+                nextSeq: &seq,
+                nextFrame: &fid
+            )
+            if case .enableControl(_, let expGen, let expConn) = enableAct {
+                #expect(expGen != model.snapshot.sessionGeneration)
+                #expect(expConn != model.snapshot.connectionEpoch)
+                #expect(model.apply(enableAct!) == .boolResult(false))
+            } else {
+                Issue.record("预期解析出 enableControl")
+            }
+
+            // 切当前操作者为 ownerB 后，useOtherOwner=true 必须解析成 != ownerB！
+            _ = model.apply(.enableControl(capabilities: nil, expectedSession: 1, expectedConnectionEpoch: 1))
+            _ = model.apply(.grantAuthorization(ownerID: Self.ownerB, expectedSession: 1, expectedConnectionEpoch: 1, expectedAuthSequence: 0))
+            #expect(model.snapshot.authorizationState.ownerID == Self.ownerB)
+            let issueOtherOwner = SymbolicTraceRunner.resolveStep(
+                .issueToken(tokenSlot: 1, intentTag: 1, kind: .tapInBounds, ctxOverride: SymbolicContextOverride(useStaleSession: true, useStaleConnectionEpoch: true, useOtherOwner: true, omitBinding: false)),
+                snapshot: model.snapshot,
+                config: cfg,
+                surfaces: surfaces,
+                tokensBySlot: [:],
+                intentsBySlot: [:],
+                nextSeq: &seq,
+                nextFrame: &fid
+            )
+            if case .issueToken(let intent) = issueOtherOwner {
+                #expect(intent.context.sessionGeneration != model.snapshot.sessionGeneration)
+                #expect(intent.context.connectionEpoch != model.snapshot.connectionEpoch)
+                #expect(intent.context.ownerID != Self.ownerB)
+            } else {
+                Issue.record("预期解析出 issueToken")
+            }
+
+            // 仅测试 useOtherOwner=true 单独作用 -> 必须因 .ownerMismatch 被拒！
+            let issueOnlyOtherOwner = SymbolicTraceRunner.resolveStep(
+                .issueToken(tokenSlot: 2, intentTag: 2, kind: .tapInBounds, ctxOverride: SymbolicContextOverride(useOtherOwner: true)),
+                snapshot: model.snapshot,
+                config: cfg,
+                surfaces: surfaces,
+                tokensBySlot: [:],
+                intentsBySlot: [:],
+                nextSeq: &seq,
+                nextFrame: &fid
+            )
+            #expect(model.apply(issueOnlyOtherOwner!) == .issuedToken(.failure(.ownerMismatch)))
         }
     }
 
