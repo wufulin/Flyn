@@ -1,0 +1,86 @@
+# DeviceCore 许可模型重设计执行计划
+
+- **对应目标**：按单一权威许可状态机、一次性许可令牌与自动化机器反例引擎（随机交错 + 线性化校验 + 变异测试 + TSan）重构 `DeviceCore` 输入许可模型，并收口双平台桥接连接与旁路。
+- **开始日期**：2026-12-29
+- **基线提交**：`b898638`（`t3/devicecore-permit-model`）
+- **关联文档**：[架构说明](../../architecture.md)、[术语表](../../glossary.md)、[ADR 0006 并发模型与输入临界区](../../decisions/0006-concurrency-model.md)、[开发约定](../../../AGENTS.md)
+
+## 1. 基线与目标
+
+当前原生工程中，设备许可状态分散在 `DeviceSession` actor 字段、`AtomicInputPermitBox`、`snapshotLock` 与 `DeviceInputExecutor.stateLock` 四处，且底层控制连接可重复 `attach`/`detach`、缺少连接纪元、命令可重复提交、`VerifiedInputCommand` 可被外部构造或经回放/驱动公开属性旁路重放、锁屏停发尚未在核心层落地。
+
+本阶段完成后，全仓须满足五条不可突破的许可不变量：
+
+1. **唯一权威**：影响输入许可的全部状态只由 `DevicePermitStateMachine` 独占托管；非安全会话编排态与许可态零字段重叠。
+2. **固定归属**：操作产生瞬间钉死不可变 `InputContext`（含 `session`、`connectionEpoch`、`authorizationSequence`、`geometryID`、`owner`、`binding`），绝不迁移到新会话、新连接或新授权。
+3. **一次提交**：每条原始操作（`intentID`）同纪元最多签发一次；每枚一次性令牌（`tokenID`）采用 Burn-Before-Verify（先销毁后校验再写入），首次提交无论成功、被拒或结果未知均永久终态；写入结果明确区分 `committed` / `rejected` / `deliveryUnknown`。
+4. **原子撤权与不可重绑连接**：每次底层连接建立独立、不可重绑定的 `ControlConnection` 实例，由状态机独占；撤权、连接关闭与最终写入在同一临界区内全序串行；`cleanupTouchCancel` 与常规输入共用唯一原子提交入口并按独立策略表放行。
+5. **失败安全与机器反例覆盖**：只读、撤权持续禁控、锁屏（`.locked`）与锁屏状态不明（`.unknown`）均 fail-closed；全部核心逻辑由独立纯值参考模型、随机交错缩减器、短历史线性化校验器、10 项变异测试与 TSan 持续检验。
+
+## 2. 完成定义（每个小 PR 通用准出条件）
+
+- 一 PR 一单一边界，先验后合，不把重构、桥接迁移与文档大改塞进同一笔 PR。
+- 全程离线验证（显式禁用 `FLYN_LIVE_*`），不连接物理手机、不唤起桌面窗口、不触碰真实会话账本。
+- 涉及输入许可内核、连接所有权、撤权或旁路守卫的高风险 PR（**PR 2、PR 3a、PR 3b**），合并前各自另开全新上下文的 agent 完成独立反例复核，再由人审。
+- 每次改动构建/检查入口时同步更新 [README.md](../../../README.md)；全部阶段完成后将本施工单移入 `docs/exec-plans/completed/`。
+
+## 3. 拆分任务（5 个小 PR，严格串行递进）
+
+1. [x] **PR 1：测试尺子、TSan 本地入口与本施工单（0 行生产代码改动）**
+   - 范围：
+     - 新增本执行计划；
+     - [Makefile](../../../Makefile) 新增 `make test-flynkit-tsan`（使用独立 `.build-tsan` 缓存，先本地实测稳定性与耗时，暂不改 CI），同步更新 [README.md](../../../README.md) 与 `.gitignore`；
+     - 在 `Packages/FlynKit/Tests/DeviceCoreTests/` 新增独立纯值参考模型 `ReferencePermitModel`、Delta-Debugging 反例缩减器、Wing-Gong 短历史线性化校验器、固定种子随机交错驱动框架与 10 项强制变异自检。
+   - 验收命令：
+     - `make test-flynkit FILTER=ReferencePermitModel`
+     - `make test-flynkit-tsan FILTER=DeviceCoreTests`
+     - `make check`
+
+2. [ ] **PR 2：`DeviceCore` 单一权威许可内核（仅改 `DeviceCore` + 测试）**
+   - 范围：
+     - 新增 `DevicePermitStateMachine`（纳入热路径零 `await`/零 `Task` 守卫）、`InputContext`、`InputPermitToken`、`InputCommandPayload`、`InputDispatchRecord`、`ControlConnection`、`CommitWriteCapability`、`ControlWriteOutcome`、`ScreenLockState`（`.unlocked` / `.locked` / `.unknown`，核心默认 `.unknown`）、`InputAuthorizationPolicy` / `InputAuthorizationState`、`SessionOrchestrationStore`、`SnapshotBroadcaster`、`ReplayControlConnection`；
+     - 重构 `DeviceSession`、`DeviceInputExecutor`、`InputRouter`、`OfflineWorkspaceController` 切到单一权威内核，删除多副本与 `reconcile` 代码；
+     - 仅保留极薄 `@available(*, deprecated)` 兼容垫片承接旧 `SynchronousInputTransport` / `revokePermitAndDrain` / `VerifiedInputCommand`，让 `AndroidBridge`、`AppleBridge`、`App/Flyn` 本 PR 内 0 改动全绿编译（**全部临时垫片记入 PR 3b 必删清债**）；
+     - 将 PR 1 的随机交错、核心反例、并发双消费、短历史线性化与 TSan 正式接到真实 `DevicePermitStateMachine` 与 `DeviceSession`。
+   - 验收命令：
+     - `make test-flynkit FILTER=DeviceCoreTests`
+     - `make test-flynkit-tsan FILTER=DeviceCoreTests`
+     - `make check`
+   - 合并前要求：全新上下文独立反例复核。
+
+3. [ ] **PR 3a：双平台桥接收口（`AndroidBridge` + `AppleBridge` 迁移）**
+   - 范围：
+     - `AndroidBridge`：实现不可重绑定 `ScrcpyControlConnection`（有界写入 + 三态结果 + 先 `detachControlConnection` 再关 FD），删除 `ScrcpySessionDriver` 直接改写 `permitBox` 的旋转 hack 改用 `freezeVideoInputForGeometryTransition`，隐藏可写 `inputTransport` 仅暴露只读连接状态，编码测试迁移至 `InputCommandPayload`，离线有控测试夹具显式设置 `ScreenLockState.unlocked`；
+     - `AppleBridge`：实现不可重绑定 `CoreDeviceControlConnection` 并隐藏可写传输，为 `IPhoneMirroringSessionController` 的控制恢复路径补齐 `expectedSession` 护栏，离线有控测试夹具显式设置 `ScreenLockState.unlocked`（iPhone 桥接 `touch_cancel` 的 `(0.5, 0.5)` 语义差异单独标明待真机验证）。
+   - 验收命令：
+     - `make test-flynkit`
+     - `make test-flynkit-tsan FILTER=AndroidBridgeTests` 与 `make test-flynkit-tsan FILTER=AppleBridgeTests`（实测双桥接 TSan 基线）
+     - `make check`
+   - 合并前要求：全新上下文独立反例复核。
+
+4. [ ] **PR 3b：拔除 `DeviceCore` 临时垫片与旧 API + 封死旁路守卫**
+   - 范围：
+     - **彻底删除** PR 2 留下的临时兼容垫片、`AtomicInputPermitBox`、`InputPermit`、旧 `SynchronousInputTransport` 与公开 `VerifiedInputCommand.init`；
+     - 确认外部模块既无法构造发送凭据也无法直接取得可写连接；
+     - 在 `ArchitectureBoundaryAndInvariantGuardTests` 增加热路径与防旁路静态守卫（禁止 `DeviceCore` 外引用已废弃许可类型或绕过 `ControlConnection` / 令牌提交）。
+   - 验收命令：
+     - `make test-flynkit`
+     - `make test-flynkit-tsan`（按 PR 2/3a 实测确认的干净范围）
+     - `make check` + `.agents/skills/verify-flyn/scripts/verify-flyn.sh drive arch-guardrails`
+   - 合并前要求：全新上下文独立反例复核。
+
+5. [ ] **PR 4：CI TSan 门禁 + 架构/ADR 文档同步 + 施工单归档**
+   - 范围：
+     - 按 PR 2 / PR 3a / PR 3b 实测的稳定性与耗时结果，将确认无系统框架噪音的 TSan 范围接入 [.github/workflows/native.yml](../../../.github/workflows/native.yml)；
+     - 同步更新 [README.md](../../../README.md)、[架构说明](../../architecture.md)、[ADR 0006](../../decisions/0006-concurrency-model.md) 与 [Feature Map](../../../.agents/skills/verify-flyn/features/README.md)；
+     - 将本施工单移入 `docs/exec-plans/completed/`。
+   - 验收命令：
+     - `make check`
+     - `make test-flynkit-tsan`
+
+## 4. 中途决定与发现的问题（仅末尾追加）
+
+- `2026-12-29`：完成 v1 设计评审并收口为 v2 方案，采纳全部 P0/P1 意见：改为不可重绑定 `ControlConnection` 消除连接纪元 TOCTOU、操作产生瞬间钉死全必填 `InputContext`、Burn-Before-Verify 消除被拒令牌复活、收紧连接独占与只读 `InputDispatchRecord` 封死发送旁路、撤权持续生效且提升控制须带预期护栏、`ScreenLockState` 增加 `.unknown` 且核心 fail-closed、写入结果区分 `committed`/`rejected`/`deliveryUnknown`、先写独立纯值参考模型与 10 项变异测试再重构生产代码。
+- `2026-12-29`：决定将整体落地拆为 5 个严格递进的小 PR（PR 1 → PR 2 → PR 3a → PR 3b → PR 4），将双平台桥接迁移（PR 3a）与旧 API/垫片清理加旁路守卫（PR 3b）进一步拆开，降低单笔 diff 体积并让每次独立反例复核更聚焦。
+- `2026-12-29`：完成 PR 1 离线验证基线（0 行生产代码改动）：`ReferencePermitModel` 5/5 通过（含 9 类核心反例、64 种子随机交错差分、10 项强制变异 100% 捕获并缩减、短历史线性化正反例、8 线程并发双消费）；`make test-flynkit-tsan FILTER=DeviceCoreTests` 实测 90 项 / 14 套件全部通过（3.582s，0 条 TSan 警告）。
+- `2026-12-29`：在 Apple Swift 6.4.4（默认 `--build-system swiftbuild`）上发现既有 `AppleBridgeTests` 符号链接 `WorkspaceViewModel.swift` 间接 `import AndroidBridge` 导致独立 `.xctest` 链接失败；在 [Makefile](../../../Makefile) 中通过按工具链默认构建系统自动探测追加 `--build-system native`（不影响 Swift 6.0/6.1 CI，不破坏既有分层约束）兼容处理。
