@@ -646,6 +646,19 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         let session: SessionKey
         let connectionEpoch: UInt64
         let capabilities: Capabilities
+        let restoreLegacyAuthOnFirstFrame: Bool
+    }
+
+    private struct LegacyRestoreGeometry {
+        let sourceSize: PixelSize
+        let orientation: VideoOrientation
+        let activeCrop: NormalizedRect
+    }
+
+    private enum ActiveConnectionProbeResult {
+        case none
+        case open
+        case faultedNow
     }
 
     private struct IntentEpochKey: Equatable {
@@ -730,11 +743,20 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
 
         var commitSequence: UInt64 = 0
         var lastDispatchedAtNanoseconds: UInt64? = nil
-        /// PR 2 过渡期旧兼容标记：一旦发生显式撤权、锁屏撤权、断连或跨传输替换，禁止普通 `updateControl(.ready)` 自动复活授权，直至显式 `grantAuthorization`。
+        /// 最近一次经权威状态机确立的有效输入操作者（确保人工接管或显式授权后，旧兼容恢复路径绝不倒退回初始操作者，R6 P1-2）。
+        var lastKnownOwner: InputOwner
+        /// PR 2 过渡期单向永久锁存器（R6 P0-1 / P0-2 / P0-3）：一旦发生规范换连、显式断开、停投、显式禁控、故障收口或跨连接替换，
+        /// 永久禁止旧兼容重挂、伪帧合成、待启控自动提升与自动续权，即使后续显式 `grantAuthorization` 亦绝不清零。
+        var legacyCompatibilityPermanentlyRevoked: Bool = false
+        /// PR 2 过渡期旧兼容标记：一旦发生显式撤权、锁屏撤权、画布重绑/清呈现或断连，禁止普通 `updateControl(.ready)` 自动复活授权，直至显式 `grantAuthorization`。
         var legacyAutoAuthorizeBlockedByRevocation: Bool = false
-        /// PR 2 过渡期旧兼容标记：会话重建/中断/停投/断开/绑定失效后，在真实新帧到达前禁止借旧几何合成伪帧恢复。
+        /// PR 2 过渡期旧兼容标记：会话重建/中断/停投/断开/绑定失效/冻结后，在真实新帧到达前禁止借旧几何合成伪帧恢复。
         var legacyViewOnlyRestoreBlockedUntilFreshFrame: Bool = false
-        /// PR 2 过渡期旧兼容待启控缓存（R5 P0-1 / P1-5）：严格托管于权威单锁内并绑定 `(session, connectionEpoch)`，换连或禁控即原子清空。
+        /// PR 2 过渡期仅投屏期间发生流中旋转失效（等待真实旋转帧到达后才能恢复控制，严禁合成旧竖屏伪帧，R6 P0-5）。
+        var legacyViewOnlyRotationAwaitingFrame: Bool = false
+        /// PR 2 过渡期托管于权威单锁内的最近有效真实画面几何（供同源健康会话退出仅投屏时使用，避免与垫片影子副本漂移，R6 P0-5）。
+        var legacyViewOnlyRestoreGeometry: LegacyRestoreGeometry? = nil
+        /// PR 2 过渡期旧兼容待启控缓存（R5 P0-1 / P1-5 / R6 P0-4）：严格托管于权威单锁内并绑定 `(session, connectionEpoch)`，换连、禁控或受护栏启控/恢复即原子清空。
         var legacyPendingControlReady: LegacyPendingControlReady? = nil
     }
 
@@ -789,7 +811,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             authorizationState: initialAuth,
             controlState: initialControl,
             capabilities: initialCaps,
-            issuedIntentEpoch: IntentEpochKey(gen: 1, conn: 0, auth: initialAuth.sequence, geo: 0)
+            issuedIntentEpoch: IntentEpochKey(gen: 1, conn: 0, auth: initialAuth.sequence, geo: 0),
+            lastKnownOwner: configuration.initialOwner ?? .localUser
         )
 
         if let initialConnection,
@@ -881,10 +904,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     : .disabled(reason: "新控制连接等待启用"))
             state.bindingProof = nil
             state.legacyPendingControlReady = nil
+            state.legacyCompatibilityPermanentlyRevoked = true
+            state.legacyAutoAuthorizeBlockedByRevocation = true
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
             if isReconnect {
                 state.requiresFreshFrameForControl = true
                 Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
-                state.legacyAutoAuthorizeBlockedByRevocation = true
                 Self.revokeAuthorizationLocked(&state, reason: "新控制连接需重新核对与授权")
             }
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -913,7 +940,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 : .disabled(reason: reason)
             state.bindingProof = nil
             state.legacyPendingControlReady = nil
+            state.legacyCompatibilityPermanentlyRevoked = true
             state.legacyAutoAuthorizeBlockedByRevocation = true
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
             Self.revokeAuthorizationLocked(&state, reason: reason)
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             state.activeGesture = nil
@@ -933,6 +964,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 // 锁屏或状态不明：严禁发 touchCancel；若存在未闭合远端手势则关闭受污染连接。
                 Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 state.legacyPendingControlReady = nil
+                state.legacyViewOnlyRotationAwaitingFrame = false
                 state.legacyAutoAuthorizeBlockedByRevocation = true
                 Self.revokeAuthorizationLocked(&state, reason: newLockState.userMessage)
                 Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -1130,17 +1162,24 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             geometryChanged = true
         }
 
-        var faultedDuringGeometryCleanup = false
+        let connProbe = Self.probeActiveConnectionOrFaultLocked(
+            &state,
+            now: now,
+            reason: "控制连接已断开",
+            revokeAuthorization: true
+        )
+        var faultedDuringGeometryCleanup = (connProbe == .faultedNow)
         if geometryChanged {
-            let hadOpenConn = isActiveConnectionOpenLocked(state)
-            let cancelRes = attemptCleanupTouchCancelLocked(&state, trigger: .midStreamRotationFreeze, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
-            if cancelRes != .committed {
-                abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
-                if hadOpenConn && !isActiveConnectionOpenLocked(state) {
+            if connProbe == .open && state.activeGesture != nil {
+                let cancelRes = attemptCleanupTouchCancelLocked(&state, trigger: .midStreamRotationFreeze, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
+                if cancelRes == .connectionFaulted {
                     faultedDuringGeometryCleanup = true
+                } else if cancelRes != .committed {
+                    abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
+                    faultedDuringGeometryCleanup = true
+                } else {
+                    state.activeGesture = nil
                 }
-            } else {
-                state.activeGesture = nil
             }
             state.activePresentation = nil
             state.acceptedFrameIDsForCurrentGeometry.removeAll()
@@ -1174,29 +1213,48 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         if !faultedDuringGeometryCleanup {
             state.requiresFreshFrameForControl = false
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = false
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            if !state.legacyCompatibilityPermanentlyRevoked {
+                state.legacyViewOnlyRestoreGeometry = LegacyRestoreGeometry(
+                    sourceSize: sourceSize,
+                    orientation: orientation,
+                    activeCrop: activeCrop
+                )
+            }
         }
         state.capabilities.video = .available
         state.capabilities.capture = .available
 
-        // R5 P0-1 / P1-5：若旧兼容会话在首帧前登记了待启控请求，在权威单锁内原子验证归属 `(session, connectionEpoch)`、
-        // 连接仍打开、未禁控/未撤权/未故障且控制态仍处于 `.awaitingBinding`，否则直接丢弃，绝不迁移到新连接 B 或覆盖显式禁控。
+        // R5 P0-1 / P1-5 / R6 P0-4 / P0-5：若旧兼容会话在首帧前登记了待启控请求，在权威单锁内原子验证归属 `(session, connectionEpoch)`、
+        // 连接仍打开、未永久锁闭/未禁控/未撤权/未故障且控制态仍处于 `.awaitingBinding`，否则直接丢弃，绝不迁移到新连接 B 或覆盖显式禁控/窄化能力。
         if let pending = state.legacyPendingControlReady {
             state.legacyPendingControlReady = nil
             if !faultedDuringGeometryCleanup,
                !state.isViewOnly,
                !state.requiresFreshFrameForControl,
                !state.videoInputFrozen,
+               !state.legacyCompatibilityPermanentlyRevoked,
                !state.legacyAutoAuthorizeBlockedByRevocation,
                !state.legacyViewOnlyRestoreBlockedUntilFreshFrame,
                pending.session == state.session,
                pending.connectionEpoch == state.connectionEpoch,
-               isActiveConnectionOpenLocked(state),
+               connProbe == .open,
+               state.activeConnection != nil,
                case .awaitingBinding = state.controlState {
                 var nextCaps = pending.capabilities
                 nextCaps.video = .available
                 nextCaps.capture = .available
                 state.capabilities = nextCaps
                 state.controlState = .ready
+                if pending.restoreLegacyAuthOnFirstFrame,
+                   state.config.authorizationPolicy == .authorizedUntilRevoked,
+                   !state.authorizationState.isAuthorized,
+                   !state.config.isPermanentlyViewOnly,
+                   state.screenLockState.allowsRegularInput,
+                   (!state.config.bindingRequired || state.bindingProof?.isValid(at: now) == true) {
+                    let nextSeq = state.authorizationState.sequence &+ 1
+                    state.authorizationState = .authorized(sequence: nextSeq, owner: state.lastKnownOwner)
+                }
             }
         }
 
@@ -1219,14 +1277,16 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             } else {
                 Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
             }
+            state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             if !state.isViewOnly {
                 state.videoInputFrozen = true
                 state.geometryFreezeEpoch &+= 1
                 state.frozenAtGeometryID = state.geometryID
                 state.frozenAtNanoseconds = now
                 Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
-                state.legacyPendingControlReady = nil
-                state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             }
             state.activePresentation = nil
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -1245,6 +1305,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             if !state.isViewOnly {
                 state.controlState = .awaitingBinding(reason: "视频中断，等待核对新画面")
@@ -1296,6 +1358,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             }
             state.expectedSurfaceBinding = binding
             state.activePresentation = nil
+            state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyAutoAuthorizeBlockedByRevocation = true
             Self.revokeAuthorizationLocked(&state, reason: "画布重绑")
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -1344,6 +1409,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             if clearExpectedBinding {
                 state.expectedSurfaceBinding = nil
             }
+            state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyAutoAuthorizeBlockedByRevocation = true
             Self.revokeAuthorizationLocked(&state, reason: "呈现凭据清空")
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -1488,21 +1556,27 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             }
             Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            let isAwaitingBindingOverride: Bool
+            if let overrideState, case .awaitingBinding = overrideState {
+                isAwaitingBindingOverride = true
+            } else {
+                isAwaitingBindingOverride = false
+            }
+            // R6 P0-2：无论是否处于仅投屏态，显式禁控或故障降级均必须永久锁闭旧兼容自动复活，
+            // 仅对等待同机核对的 `.awaitingBinding` 过渡覆写保留后续核验证明后的正常启控路径。
+            if !isAwaitingBindingOverride {
+                state.legacyCompatibilityPermanentlyRevoked = true
+                state.legacyAutoAuthorizeBlockedByRevocation = true
+            }
             if state.isViewOnly {
                 state.controlState = .disabled(reason: "仅投屏模式已关闭控制")
             } else if let overrideState, !overrideState.isReady {
                 state.controlState = overrideState
-                state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
-                if case .awaitingBinding = overrideState {
-                    // 仅投屏/等待核对态由旧桥接（如 IPhoneMirroringSessionController）在证明就绪前下发；
-                    // 仍禁止合成伪帧，但不阻断随后核验新证明并由真实新帧恢复。
-                } else {
-                    state.legacyAutoAuthorizeBlockedByRevocation = true
-                }
             } else {
                 state.controlState = .disabled(reason: reason)
-                state.legacyAutoAuthorizeBlockedByRevocation = true
-                state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             }
             Self.revokeAuthorizationLocked(&state, reason: reason)
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -1522,60 +1596,100 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         requireAwaitingBinding: Bool = false
     ) -> Bool {
         stateLock.withLock { state in
-            guard expectedSession == state.session,
-                  expectedConnectionEpoch == state.connectionEpoch,
-                  !state.isViewOnly else {
-                return false
-            }
-            if let expectedStateRevision, state.stateRevision != expectedStateRevision {
-                return false
-            }
-            if requireAwaitingBinding {
-                guard case .awaitingBinding = state.controlState else {
-                    return false
-                }
-            }
-            let now = clock.nowNanoseconds()
-            // R5 P0-3：若已挂载连接底层已断开，必须在同一权威锁内执行完整故障收口，绝不让后续只读开关误将其当作健康连接复活。
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
-                return false
-            }
-            guard state.activeConnection != nil else {
-                return false
-            }
-            if let newCapabilities {
-                let willDropDrag = state.capabilities.drag.isAvailable && !newCapabilities.drag.isAvailable
-                if willDropDrag {
-                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
-                    if res == .connectionFaulted {
-                        state.capabilities = newCapabilities
-                        state.stateRevision &+= 1
-                        return false
-                    } else if res != .committed {
-                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
-                        if !Self.isActiveConnectionOpenLocked(state) {
-                            state.capabilities = newCapabilities
-                            state.stateRevision &+= 1
-                            return false
-                        }
-                    } else {
-                        state.activeGesture = nil
-                    }
-                }
-                state.capabilities = newCapabilities
-            }
-
-            if state.requiresFreshFrameForControl || state.latestFrameSessionGeneration != state.session.generation {
-                state.controlState = .awaitingBinding(reason: "需先核对当前会话新画面，暂未开放输入")
-            } else {
-                state.controlState = .ready
-            }
-            Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
-            Self.syncIntentDedupEpochIfChangedLocked(&state)
-            state.stateRevision &+= 1
-            return true
+            Self.enableControlLocked(
+                &state,
+                now: clock.nowNanoseconds(),
+                capabilities: newCapabilities,
+                expectedSession: expectedSession,
+                expectedConnectionEpoch: expectedConnectionEpoch,
+                expectedStateRevision: expectedStateRevision,
+                requireAwaitingBinding: requireAwaitingBinding,
+                registerLegacyPendingIfAwaitingFirstFrame: false,
+                restoreLegacyAuthOnPendingFirstFrame: false
+            )
         }
+    }
+
+    private static func enableControlLocked(
+        _ state: inout PermitState,
+        now: UInt64,
+        capabilities newCapabilities: Capabilities?,
+        expectedSession: SessionKey,
+        expectedConnectionEpoch: UInt64,
+        expectedStateRevision: UInt64?,
+        requireAwaitingBinding: Bool,
+        registerLegacyPendingIfAwaitingFirstFrame: Bool,
+        restoreLegacyAuthOnPendingFirstFrame: Bool
+    ) -> Bool {
+        guard expectedSession == state.session,
+              expectedConnectionEpoch == state.connectionEpoch,
+              !state.isViewOnly else {
+            return false
+        }
+        if let expectedStateRevision, state.stateRevision != expectedStateRevision {
+            return false
+        }
+        if requireAwaitingBinding {
+            guard case .awaitingBinding = state.controlState else {
+                return false
+            }
+        }
+        // R5 P0-3 / R6 P0-3：若已挂载连接底层已断开，必须在同一权威锁内执行完整故障收口，绝不让后续只读开关误将其当作健康连接复活。
+        switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) {
+        case .none:
+            return false
+        case .faultedNow:
+            state.stateRevision &+= 1
+            return false
+        case .open:
+            break
+        }
+        // R6 P0-4：任何受护栏的新启控调用均先清空旧待启控缓存，防止旧缓存随后覆盖本轮窄化后的能力集。
+        state.legacyPendingControlReady = nil
+
+        if let newCapabilities {
+            let willDropDrag = state.capabilities.drag.isAvailable && !newCapabilities.drag.isAvailable
+            if willDropDrag && state.activeGesture != nil {
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
+                if res == .connectionFaulted {
+                    state.capabilities = newCapabilities
+                    state.stateRevision &+= 1
+                    return false
+                } else if res != .committed {
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
+                    state.capabilities = newCapabilities
+                    state.stateRevision &+= 1
+                    return false
+                } else {
+                    state.activeGesture = nil
+                }
+            }
+            state.capabilities = newCapabilities
+        }
+
+        if state.requiresFreshFrameForControl || state.latestFrameSessionGeneration != state.session.generation {
+            state.controlState = .awaitingBinding(reason: "需先核对当前会话新画面，暂未开放输入")
+            if registerLegacyPendingIfAwaitingFirstFrame,
+               state.latestFrame == nil,
+               !state.requiresFreshFrameForControl,
+               !state.videoInputFrozen,
+               !state.legacyCompatibilityPermanentlyRevoked,
+               !state.legacyAutoAuthorizeBlockedByRevocation,
+               !state.legacyViewOnlyRestoreBlockedUntilFreshFrame {
+                state.legacyPendingControlReady = LegacyPendingControlReady(
+                    session: state.session,
+                    connectionEpoch: state.connectionEpoch,
+                    capabilities: state.capabilities,
+                    restoreLegacyAuthOnFirstFrame: restoreLegacyAuthOnPendingFirstFrame
+                )
+            }
+        } else {
+            state.controlState = .ready
+        }
+        Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+        Self.syncIntentDedupEpochIfChangedLocked(&state)
+        state.stateRevision &+= 1
+        return true
     }
 
     /// 权限提升：写入同机绑定证明，强制携带非可选 `expectedSession` 与 `expectedConnectionEpoch`。
@@ -1591,12 +1705,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 return false
             }
             let now = clock.nowNanoseconds()
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+            switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) {
+            case .none:
                 return false
-            }
-            guard state.activeConnection != nil else {
+            case .faultedNow:
+                state.stateRevision &+= 1
                 return false
+            case .open:
+                break
             }
             state.bindingProof = proof
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -1612,6 +1728,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             state.bindingProof = nil
             state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
             state.expectedSurfaceBinding = nil
             state.session = state.session.nextGeneration()
             state.videoState = .waiting
@@ -1654,9 +1772,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                   !state.config.isPermanentlyViewOnly else {
                 return nil
             }
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+            switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) {
+            case .none:
                 return nil
+            case .faultedNow:
+                state.stateRevision &+= 1
+                return nil
+            case .open:
+                break
             }
             guard state.screenLockState.allowsRegularInput,
                   state.videoState.isReady,
@@ -1664,8 +1787,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                   state.latestFrame != nil,
                   !state.videoInputFrozen,
                   !state.requiresFreshFrameForControl,
-                  state.controlState.isReady,
-                  state.activeConnection != nil else {
+                  state.controlState.isReady else {
                 return nil
             }
             if state.config.bindingRequired {
@@ -1693,6 +1815,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
 
             let nextSeq = state.authorizationState.sequence &+ 1
             state.authorizationState = .authorized(sequence: nextSeq, owner: owner)
+            state.lastKnownOwner = owner
             state.legacyAutoAuthorizeBlockedByRevocation = false
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -1745,18 +1868,22 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             } else {
                 state.activeGesture = nil
             }
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.faultCloseActiveConnectionLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: false)
-            }
+            let connProbe = Self.probeActiveConnectionOrFaultLocked(
+                &state,
+                now: now,
+                reason: "控制连接已断开",
+                revokeAuthorization: false
+            )
             let nextSeq = state.authorizationState.sequence &+ 1
             if state.authorizationState.isAuthorized
                 && !state.isViewOnly
                 && state.screenLockState.allowsRegularInput
-                && Self.isActiveConnectionOpenLocked(state) {
+                && connProbe == .open {
                 state.authorizationState = .authorized(
                     sequence: humanTakeover ? (nextSeq &+ 1) : nextSeq,
                     owner: newOwner
                 )
+                state.lastKnownOwner = newOwner
             } else {
                 state.authorizationState = .revoked(
                     sequence: nextSeq,
@@ -1790,13 +1917,16 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.closeActiveConnectionLocked(&state)
-                state.connectionEpoch &+= 1
+            switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: reason, revokeAuthorization: false) {
+            case .open:
+                break
+            case .none:
                 state.legacyAutoAuthorizeBlockedByRevocation = true
-            } else if !Self.isActiveConnectionOpenLocked(state) {
-                state.legacyAutoAuthorizeBlockedByRevocation = true
+            case .faultedNow:
+                break
             }
             let lastTime = state.latestFrame?.receivedAtNanoseconds
             if keepVideoFrozen {
@@ -1843,13 +1973,17 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 }
             }
             let now = clock.nowNanoseconds()
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+            switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) {
+            case .none:
                 return false
-            }
-            guard state.activeConnection != nil else {
+            case .faultedNow:
+                state.stateRevision &+= 1
                 return false
+            case .open:
+                break
             }
+            // R6 P0-4：任何受护栏的 markRecovered 均先清除旧待启控缓存，避免随后首帧覆盖本次窄化后的能力集或 `controlReady: false`。
+            state.legacyPendingControlReady = nil
             if let newProof {
                 state.bindingProof = newProof
             }
@@ -1862,14 +1996,17 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     updatedCapabilities.video = preservedVideo
                     updatedCapabilities.capture = preservedCapture
                 }
-                if willDropDrag {
+                if willDropDrag && state.activeGesture != nil {
                     let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
                     if res == .connectionFaulted {
                         state.capabilities = updatedCapabilities
                         state.stateRevision &+= 1
                         return false
                     } else if res != .committed {
-                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
+                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
+                        state.capabilities = updatedCapabilities
+                        state.stateRevision &+= 1
+                        return false
                     } else {
                         state.activeGesture = nil
                     }
@@ -1879,7 +2016,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
 
             let canEnableControl = wantsControlReady
                 && !state.isViewOnly
-                && Self.isActiveConnectionOpenLocked(state)
+                && state.activeConnection != nil
                 && !state.requiresFreshFrameForControl
                 && state.latestFrameSessionGeneration == state.session.generation
                 && (!state.config.bindingRequired || (state.bindingProof?.isValid(at: now) == true))
@@ -1890,7 +2027,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 if state.isViewOnly {
                     state.controlState = .disabled(reason: "仅投屏模式已关闭控制")
-                } else if !Self.isActiveConnectionOpenLocked(state) {
+                } else if state.activeConnection == nil {
                     state.controlState = .fault(reason: "控制连接已关闭", recoverable: true)
                 } else if state.requiresFreshFrameForControl || state.latestFrameSessionGeneration != state.session.generation {
                     state.controlState = .awaitingBinding(reason: "已恢复连接，等待核对新画面")
@@ -1898,6 +2035,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     state.controlState = .awaitingBinding(reason: "已恢复连接，等待同机核对")
                 } else {
                     state.controlState = .disabled(reason: "恢复态未开放控制")
+                }
+                if !wantsControlReady {
+                    // R6 P0-2 / P0-4：显式以 `controlReady: false` 降级，永久锁闭旧兼容自动续权与伪帧复活。
+                    state.legacyCompatibilityPermanentlyRevoked = true
+                    state.legacyAutoAuthorizeBlockedByRevocation = true
+                    state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+                    state.legacyViewOnlyRotationAwaitingFrame = false
+                    state.legacyViewOnlyRestoreGeometry = nil
                 }
                 if state.authorizationState.isAuthorized || !wantsControlReady {
                     Self.revokeAuthorizationLocked(
@@ -1940,6 +2085,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = false
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             // 换代必须丢弃旧同机证明；新证明须经受护栏保护的 `setBindingProof` 安装。
             state.bindingProof = nil
@@ -1998,8 +2145,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyPendingControlReady = nil
+            state.legacyCompatibilityPermanentlyRevoked = true
             state.legacyAutoAuthorizeBlockedByRevocation = true
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
             state.controlState = .disabled(reason: reason)
             Self.revokeAuthorizationLocked(&state, reason: reason)
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -2028,8 +2178,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyPendingControlReady = nil
+            state.legacyCompatibilityPermanentlyRevoked = true
             state.legacyAutoAuthorizeBlockedByRevocation = true
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
             state.controlState = .disabled(reason: reason)
             Self.revokeAuthorizationLocked(&state, reason: reason)
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -2096,7 +2249,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     connectionFaulted = true
                 }
             }
-            if connectionFaulted || !Self.isActiveConnectionOpenLocked(state) {
+            let stillOpen = !connectionFaulted
+                && Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) == .open
+            if !stillOpen {
                 Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             } else {
                 Self.purgeOutstandingTokensLocked(&state, matchingGestureID: gestureID, reason: .revokedByTransition)
@@ -2123,8 +2278,13 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 action: intent.action,
                 now: now
             ) {
-                // R3 P0-4：若检测到已挂载连接底层已断开，立即在同一权威锁内永久关闭并推进纪元、撤权与停控。
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+                // R3 P0-4 / R6 P0-3：若已观测到活跃连接断开（`.transportDisconnected`），无须二次探针即在同一锁内强制故障收口，杜绝抖动连接绕过。
+                if rejection == .transportDisconnected && state.activeConnection != nil {
+                    Self.faultCloseActiveConnectionLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true)
+                    state.stateRevision &+= 1
+                } else {
+                    Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+                }
                 return .failure(rejection)
             }
 
@@ -2192,8 +2352,15 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 now: now
             ) {
             case .failure(let rejection):
-                // R3 P0-4：写入前发现活跃连接底层已断开时，绝不保留原连接/控制就绪/授权，立即原子故障收口。
-                let closedLink = Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+                // R3 P0-4 / R6 P0-3：写入前若已观测到活跃连接底层断开，无须二次探针即在同一锁内强制故障收口，绝不让抖动连接绕过。
+                let closedLink: Bool
+                if rejection == .transportDisconnected && state.activeConnection != nil {
+                    Self.faultCloseActiveConnectionLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true)
+                    state.stateRevision &+= 1
+                    closedLink = true
+                } else {
+                    closedLink = Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+                }
                 state.tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
                 if !closedLink {
                     state.stateRevision &+= 1
@@ -2204,13 +2371,12 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             }
 
             guard let bound = state.activeConnection,
-                  bound.connection.isOpen,
                   bound.boundEpoch == state.connectionEpoch else {
-                let closedLink = Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
-                state.tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
-                if !closedLink {
-                    state.stateRevision &+= 1
+                if state.activeConnection != nil {
+                    Self.faultCloseActiveConnectionLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true)
                 }
+                state.tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
+                state.stateRevision &+= 1
                 return .rejected(.transportDisconnected)
             }
 
@@ -2321,7 +2487,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 guard state.session == expectedSession else { return nil }
             }
             if requireEmptyActiveConnection {
-                guard state.activeConnection == nil else { return nil }
+                guard state.activeConnection == nil,
+                      !state.legacyCompatibilityPermanentlyRevoked else { return nil }
                 if !markAsReplacedTransport {
                     guard !state.legacyAutoAuthorizeBlockedByRevocation,
                           !state.legacyViewOnlyRestoreBlockedUntilFreshFrame else {
@@ -2356,11 +2523,16 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     ? .awaitingBinding(reason: "新控制连接等待同机核对")
                     : .disabled(reason: "新控制连接等待启用"))
             state.bindingProof = nil
+            state.legacyPendingControlReady = nil
             if isReconnect {
                 state.requiresFreshFrameForControl = true
                 if markAsReplacedTransport {
                     Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+                    state.legacyCompatibilityPermanentlyRevoked = true
                     state.legacyAutoAuthorizeBlockedByRevocation = true
+                    state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+                    state.legacyViewOnlyRotationAwaitingFrame = false
+                    state.legacyViewOnlyRestoreGeometry = nil
                 }
                 Self.revokeAuthorizationLocked(&state, reason: "旧兼容连接替换必须重新核对与授权")
             } else if preserveFreshFrame && wasFresh {
@@ -2374,10 +2546,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期 `DeviceSession.setTransport` / `DeviceInputExecutor.setTransport` 使用的原子替换/断开入口（R5 P0-2 / P1-4，PR 3b 删除）：
+    /// 仅供 PR 2 过渡期 `DeviceSession.setTransport` / `DeviceInputExecutor.setTransport` 使用的原子替换/断开入口（R5 P0-2 / P1-4 / R6 P1-1，PR 3b 删除）：
     /// 在同一权威锁内严格校验 `(expectedSession, expectedConnectionEpoch)`——
     /// - 若阻塞探测期间已发生换代（G1→G2）或并发挂载新规范连接（E1→E2），立即返回 `false` 不触碰新状态；
-    /// - 若仍在原 `(expectedSession, expectedConnectionEpoch)` 且新连接为 `nil` 或探测/挂载失败，在同一锁内立即关闭并撤权原旧连接，绝不留活旧连接继续发送输入。
+    /// - 首次空槽挂载（`!hasEverAttachedConnection`）保留首帧前待启控兼容路径（R6 P1-1）；
+    /// - 替换已有连接或目标连接为 `nil`/探测失败时，在同一锁内立即关闭、撤权并永久锁闭旧兼容复活。
     @available(*, deprecated, message: "PR 3b 将移除；请改用 attachControlConnection / detachControlConnection")
     internal func replaceLegacyCompatibilityConnection(
         with connection: (any ControlConnection)?,
@@ -2392,8 +2565,6 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             }
             let now = clock.nowNanoseconds()
             state.legacyPendingControlReady = nil
-            state.legacyAutoAuthorizeBlockedByRevocation = true
-            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
 
             if let connection,
                !state.everAttachedConnectionIDs.contains(connection.connectionID),
@@ -2419,6 +2590,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 if isReconnect {
                     state.requiresFreshFrameForControl = true
                     Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+                    state.legacyCompatibilityPermanentlyRevoked = true
+                    state.legacyAutoAuthorizeBlockedByRevocation = true
+                    state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+                    state.legacyViewOnlyRotationAwaitingFrame = false
+                    state.legacyViewOnlyRestoreGeometry = nil
                     Self.revokeAuthorizationLocked(&state, reason: "旧兼容连接替换必须重新核对与授权")
                 } else if preserveFreshFrame && wasFresh {
                     state.requiresFreshFrameForControl = false
@@ -2440,6 +2616,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.activeGesture = nil
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+            state.legacyCompatibilityPermanentlyRevoked = true
+            state.legacyAutoAuthorizeBlockedByRevocation = true
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
             Self.revokeAuthorizationLocked(&state, reason: "旧控制传输已断开或替换失败")
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -2448,76 +2629,99 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期 `CoreDeviceDriver.start()` 在首帧解码到达前先调用 `updateControl(.ready)` 时于权威单锁内登记待启控请求（R5 P0-1 / P1-5，PR 3b 删除）：
-    /// 必须绑定原 `(expectedSession, expectedConnectionEpoch)` 且要求已有已打开的兼容连接，换连、禁控或换代即原子清除。
+    /// 仅供 PR 2 过渡期 `DeviceSession.updateControl(.ready)` 在权威单锁内原子执行 `enableControl` 并在空首帧时登记待启控（R5 P0-1 / P1-5 / R6 P0-4，PR 3b 删除）。
     @available(*, deprecated, message: "PR 3b 将移除；PR 3a 迁移 CoreDeviceDriver 后删除")
-    internal func registerLegacyPendingControlReady(
-        capabilities: Capabilities,
+    internal func enableControlForLegacyUpdateReady(
+        capabilities newCapabilities: Capabilities?,
         expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64
-    ) {
+    ) -> Bool {
         stateLock.withLock { state in
-            let now = clock.nowNanoseconds()
-            guard state.session == expectedSession,
-                  state.connectionEpoch == expectedConnectionEpoch,
-                  !state.isViewOnly,
-                  state.latestFrame == nil,
-                  !state.requiresFreshFrameForControl,
-                  !state.videoInputFrozen,
-                  !state.legacyAutoAuthorizeBlockedByRevocation,
-                  !state.legacyViewOnlyRestoreBlockedUntilFreshFrame else {
-                return
-            }
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
-                return
-            }
-            guard state.activeConnection != nil else { return }
-            state.legacyPendingControlReady = LegacyPendingControlReady(
-                session: expectedSession,
-                connectionEpoch: expectedConnectionEpoch,
-                capabilities: capabilities
+            Self.enableControlLocked(
+                &state,
+                now: clock.nowNanoseconds(),
+                capabilities: newCapabilities,
+                expectedSession: expectedSession,
+                expectedConnectionEpoch: expectedConnectionEpoch,
+                expectedStateRevision: nil,
+                requireAwaitingBinding: false,
+                registerLegacyPendingIfAwaitingFirstFrame: true,
+                restoreLegacyAuthOnPendingFirstFrame: false
             )
+        }
+    }
+
+    /// 仅供 PR 2 过渡期 `DeviceInputExecutor.revokePermitAndDrain` 在仅投屏期间收到流中旋转失效信号时清除旧几何（R6 P0-5，PR 3b 删除）：
+    /// 不额外推进生产时间下界，以便已生成的延迟真实旋转帧到达时可正常接收；在真实旋转帧到达前严禁合成旧竖屏伪帧。
+    @available(*, deprecated, message: "PR 3b 将移除；PR 3a 迁移 ScrcpySessionDriver 后删除")
+    internal func markLegacyViewOnlyGeometryInvalidated() {
+        stateLock.withLock { state in
+            state.legacyPendingControlReady = nil
+            state.legacyViewOnlyRestoreGeometry = nil
+            state.legacyViewOnlyRotationAwaitingFrame = true
             state.stateRevision &+= 1
         }
     }
 
     /// 仅供 PR 2 过渡期 `ScrcpySessionDriver` 在同一未替换连接上执行 `setViewOnly(true) -> setViewOnly(false)` 时同步恢复旧代次元数据帧（或保留仅投屏期间到达的真实旋转帧）；
-    /// R5 P0-4：合成恢复帧使用 `frameID = 0`（且不记入呈现窗口），绝不抢占 Android 桥接随后到达的真实旋转元数据编号 `frameID = 1`，彻底防止错坐标系点击；
-    /// 一旦发生过连接替换、撤权、断开、停投、故障、冻结或会话重建，严禁借旧来源几何合成新连接首帧（P1-1 / R3 P0-1 / R4 P0-3 / R4 P1-4 / R4 P1-5，PR 3a 迁移后 PR 3b 删除）。
+    /// - R5 P0-4：健康同源恢复合成 `frameID = 0`（不记入呈现窗口），绝不抢占后续真实旋转元数据 `frameID = 1`；
+    /// - R6 P0-1 / P0-2 / P0-5 / P1-2：全程仅读取权威单锁内的 `legacyCompatibilityPermanentlyRevoked`、`legacyViewOnlyRestoreGeometry` 与 `lastKnownOwner`；
+    ///   若仅投屏期间已发生流中旋转失效且真实旋转帧尚未到达，绝不合成旧竖屏伪帧，转入 `.awaitingBinding` 等待真实旋转帧到达后再启控。
     @available(*, deprecated, message: "PR 3b 将移除；PR 3a 迁移 ScrcpySessionDriver 后删除")
     internal func applyLegacyViewOnlyRestoreIfNeeded(
         expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64,
-        fallbackSize: PixelSize,
-        fallbackOrientation: VideoOrientation,
-        fallbackCrop: NormalizedRect,
         capabilities: Capabilities?,
-        owner: InputOwner,
         restoreAuthorization: Bool = true
     ) {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             guard !state.isViewOnly,
                   !state.videoInputFrozen,
+                  !state.legacyCompatibilityPermanentlyRevoked,
                   !state.legacyAutoAuthorizeBlockedByRevocation,
                   !state.legacyViewOnlyRestoreBlockedUntilFreshFrame,
                   state.session == expectedSession,
                   state.connectionEpoch == expectedConnectionEpoch else { return }
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+            switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) {
+            case .none:
                 return
+            case .faultedNow:
+                state.stateRevision &+= 1
+                return
+            case .open:
+                break
             }
-            guard state.activeConnection != nil else { return }
+            state.legacyPendingControlReady = nil
+
             if state.latestFrameSessionGeneration != state.session.generation || state.latestFrame == nil {
+                // R6 P0-5：仅投屏期间已发生流中旋转失效且真实旋转帧尚未到达（或无有效权威几何）：
+                // 严禁合成旧竖屏伪帧发送错坐标点击，转入 `.awaitingBinding` 登记待启控，待真实旋转帧到达时原子启控并恢复授权。
+                if state.legacyViewOnlyRotationAwaitingFrame || state.legacyViewOnlyRestoreGeometry == nil {
+                    if let caps = capabilities {
+                        state.capabilities = caps
+                    }
+                    state.controlState = .awaitingBinding(reason: "需先核对当前会话新画面，暂未开放输入")
+                    state.legacyPendingControlReady = LegacyPendingControlReady(
+                        session: state.session,
+                        connectionEpoch: state.connectionEpoch,
+                        capabilities: capabilities ?? state.capabilities,
+                        restoreLegacyAuthOnFirstFrame: restoreAuthorization
+                    )
+                    Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+                    Self.syncIntentDedupEpochIfChangedLocked(&state)
+                    state.stateRevision &+= 1
+                    return
+                }
+                guard let restoreGeometry = state.legacyViewOnlyRestoreGeometry else { return }
                 state.geometryID &+= 1
                 let syntheticFrame = FrameSnapshot(
                     session: state.session,
                     frameID: 0,
                     geometryID: state.geometryID,
-                    sourceSize: fallbackSize,
-                    orientation: fallbackOrientation,
-                    activeCrop: fallbackCrop,
+                    sourceSize: restoreGeometry.sourceSize,
+                    orientation: restoreGeometry.orientation,
+                    activeCrop: restoreGeometry.activeCrop,
                     receivedAtNanoseconds: now,
                     presentedAtNanoseconds: nil
                 )
@@ -2533,6 +2737,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             } else {
                 // R4 P1-4：仅投屏期间或退出后重连前已收到当前代次真实旋转帧，原样保留该真实帧几何并解除同源重连等待标记。
                 state.requiresFreshFrameForControl = false
+                state.legacyViewOnlyRotationAwaitingFrame = false
             }
             if var caps = capabilities {
                 caps.video = .available
@@ -2541,11 +2746,12 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             }
             state.controlState = .ready
             if restoreAuthorization,
+               !state.legacyCompatibilityPermanentlyRevoked,
                !state.legacyAutoAuthorizeBlockedByRevocation,
                state.config.authorizationPolicy == .authorizedUntilRevoked,
                !state.authorizationState.isAuthorized {
                 let nextSeq = state.authorizationState.sequence &+ 1
-                state.authorizationState = .authorized(sequence: nextSeq, owner: owner)
+                state.authorizationState = .authorized(sequence: nextSeq, owner: state.lastKnownOwner)
             }
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -2553,10 +2759,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期未迁移旧测试在 `markRecovered` / `updateControl(.ready)`（且未被显式撤权/换连接）下承接 `.authorizedUntilRevoked`（R4 P0-2，PR 3b 删除）。
+    /// 仅供 PR 2 过渡期未迁移旧测试在 `markRecovered` / `updateControl(.ready)`（且未被显式撤权/换连接）下承接 `.authorizedUntilRevoked`（R4 P0-2 / R6 P1-2，PR 3b 删除）。
     @available(*, deprecated, message: "PR 3b 将移除；显式撤权后须调用受护栏 grantAuthorization")
     internal func restoreLegacyAuthorizedUntilRevokedIfEligible(
-        owner: InputOwner,
         expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64
     ) {
@@ -2564,6 +2769,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             let now = clock.nowNanoseconds()
             guard state.session == expectedSession,
                   state.connectionEpoch == expectedConnectionEpoch,
+                  !state.legacyCompatibilityPermanentlyRevoked,
                   !state.legacyAutoAuthorizeBlockedByRevocation,
                   state.config.authorizationPolicy == .authorizedUntilRevoked,
                   !state.authorizationState.isAuthorized,
@@ -2577,16 +2783,20 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                   state.controlState.isReady else {
                 return
             }
-            if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
-                Self.handleObservedClosedActiveConnectionLocked(&state, now: now, reason: "控制连接已断开")
+            switch Self.probeActiveConnectionOrFaultLocked(&state, now: now, reason: "控制连接已断开", revokeAuthorization: true) {
+            case .none:
                 return
+            case .faultedNow:
+                state.stateRevision &+= 1
+                return
+            case .open:
+                break
             }
-            guard state.activeConnection != nil else { return }
             if state.config.bindingRequired, state.bindingProof?.isValid(at: now) != true {
                 return
             }
             let nextSeq = state.authorizationState.sequence &+ 1
-            state.authorizationState = .authorized(sequence: nextSeq, owner: owner)
+            state.authorizationState = .authorized(sequence: nextSeq, owner: state.lastKnownOwner)
             state.legacyAutoAuthorizeBlockedByRevocation = false
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -2617,9 +2827,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
             Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
-            state.legacyPendingControlReady = nil
+            state.legacyCompatibilityPermanentlyRevoked = true
             state.legacyAutoAuthorizeBlockedByRevocation = true
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
             state.controlState = state.isViewOnly
                 ? .disabled(reason: "仅投屏模式已关闭控制")
                 : .awaitingBinding(reason: "会话已换代，等待核对新画面")
@@ -2648,6 +2860,28 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         return bound.connection.isOpen && bound.boundEpoch == state.connectionEpoch
     }
 
+    /// 统一活跃连接存活探针（R5 P0-3 / R6 P0-3）：
+    /// 任何可变入口一旦观测到已挂载连接 `!isOpen` 或纪元失配，必须立即在同一权威锁内执行完整故障收口，
+    /// 绝不留活僵尸连接、绝不漏清证明/授权/待启控，亦绝不允许后续只读开关复活旧传输。
+    private static func probeActiveConnectionOrFaultLocked(
+        _ state: inout PermitState,
+        now: UInt64,
+        reason: String,
+        revokeAuthorization: Bool
+    ) -> ActiveConnectionProbeResult {
+        guard let bound = state.activeConnection else { return .none }
+        if bound.connection.isOpen && bound.boundEpoch == state.connectionEpoch {
+            return .open
+        }
+        Self.faultCloseActiveConnectionLocked(
+            &state,
+            now: now,
+            reason: reason,
+            revokeAuthorization: revokeAuthorization
+        )
+        return .faultedNow
+    }
+
     private static func isPresentationValidLocked(_ state: PermitState) -> Bool {
         guard let expected = state.expectedSurfaceBinding,
               let receipt = state.activePresentation,
@@ -2668,9 +2902,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         state.activeConnection = nil
     }
 
-    /// 统一连接故障/污染关闭收口（R3 P0-4 / R4 P0-3）：
-    /// 写入 `.notSent`/`.deliveryUnknown`、清理失败、未可信放弃活跃手势及提交前观测断连全部汇入同一收口，
-    /// 强制关连接、递增纪元、置故障态、清证明与手势、要求新帧、推进生产时间下界、撤权、清令牌并阻断旧垫片复活。
+    /// 统一连接故障/污染关闭收口（R3 P0-4 / R4 P0-3 / R6 P0-3）：
+    /// 写入 `.notSent`/`.deliveryUnknown`、清理失败、未可信放弃活跃手势及一切已观测断连全部汇入同一收口，
+    /// 强制关连接、递增纪元、置故障态、清证明与手势、要求新帧、推进生产时间下界、撤权、清令牌并永久锁闭旧垫片复活。
     private static func faultCloseActiveConnectionLocked(
         _ state: inout PermitState,
         now: UInt64,
@@ -2689,8 +2923,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         state.requiresFreshFrameForControl = true
         Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
         if blockLegacyViewOnlyRestore {
+            state.legacyCompatibilityPermanentlyRevoked = true
             state.legacyAutoAuthorizeBlockedByRevocation = true
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.legacyViewOnlyRotationAwaitingFrame = false
+            state.legacyViewOnlyRestoreGeometry = nil
         }
         if revokeAuthorization {
             Self.revokeAuthorizationLocked(&state, reason: reason)
