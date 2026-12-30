@@ -39,8 +39,6 @@ public actor DeviceSession {
     private struct LegacyCompatShimState {
         var transport: (any SynchronousInputTransport)?
         let initialOwner: InputOwner
-        var pendingControlReadySession: SessionKey?
-        var pendingControlReadyCapabilities: Capabilities?
         var didToggleViewOnly: Bool = false
         var wasTransportReplacedOrDetached: Bool = false
         var lastKnownGeometry: (size: PixelSize, orientation: VideoOrientation, crop: NormalizedRect)?
@@ -199,8 +197,7 @@ public actor DeviceSession {
                 shimLock.withLock { shim in
                     shim?.transport = nil
                     shim?.wasTransportReplacedOrDetached = true
-                    shim?.pendingControlReadySession = nil
-                    shim?.pendingControlReadyCapabilities = nil
+                    shim?.didToggleViewOnly = false
                     shim?.lastKnownGeometry = nil
                     shim?.lastKnownGeometryConnectionEpoch = nil
                 }
@@ -290,8 +287,7 @@ public actor DeviceSession {
                 legacyShimLock.withLock { shim in
                     shim?.transport = nil
                     shim?.wasTransportReplacedOrDetached = true
-                    shim?.pendingControlReadySession = nil
-                    shim?.pendingControlReadyCapabilities = nil
+                    shim?.didToggleViewOnly = false
                     shim?.lastKnownGeometry = nil
                     shim?.lastKnownGeometryConnectionEpoch = nil
                 }
@@ -311,8 +307,7 @@ public actor DeviceSession {
             legacyShimLock.withLock { shim in
                 shim?.transport = nil
                 shim?.wasTransportReplacedOrDetached = true
-                shim?.pendingControlReadySession = nil
-                shim?.pendingControlReadyCapabilities = nil
+                shim?.didToggleViewOnly = false
                 shim?.lastKnownGeometry = nil
                 shim?.lastKnownGeometryConnectionEpoch = nil
             }
@@ -349,23 +344,27 @@ public actor DeviceSession {
         // 规范模式严格拒绝废弃旧传输替换入口，绝不创建兼容垫片或迁移旧证明/授权（P0-1）。
         guard !isCanonicalSession else { return }
         let entrySnap = permitStateMachine.snapshot()
+        let candidateConnection: (any ControlConnection)?
+        if let transport, transport.isConnected {
+            candidateConnection = LegacyTransportControlConnectionAdapter(transport: transport)
+        } else {
+            candidateConnection = nil
+        }
+        // R5 P0-2 / P1-4：在权威单锁内原子校验 `(session, connectionEpoch)`，
+        // 探测期间若已换代（G1→G2）或并发挂载新连接则无副作用中止；否则若新连接为空或二次探测失败，同一锁内强制关闭并撤权原旧连接。
+        let applied = permitStateMachine.replaceLegacyCompatibilityConnection(
+            with: candidateConnection,
+            preserveFreshFrame: true,
+            expectedSession: entrySnap.session,
+            expectedConnectionEpoch: entrySnap.connectionEpoch
+        )
+        guard applied else { return }
         legacyShimLock.withLock { shim in
             shim?.transport = nil
             shim?.wasTransportReplacedOrDetached = true
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
+            shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
-        }
-        if let transport, transport.isConnected {
-            _ = permitStateMachine.attachLegacyCompatibilityConnection(
-                LegacyTransportControlConnectionAdapter(transport: transport),
-                preserveFreshFrame: true,
-                expectedSession: entrySnap.session,
-                expectedConnectionEpoch: entrySnap.connectionEpoch
-            )
-        } else if permitStateMachine.currentConnectionEpoch == entrySnap.connectionEpoch {
-            _ = permitStateMachine.detachControlConnection(allowTrustedCancel: false, reason: "旧控制传输已断开")
         }
         inputExecutor.drainPendingQueue()
         publishSnapshot()
@@ -488,8 +487,6 @@ public actor DeviceSession {
             legacyShimLock.withLock { shim in
                 if viewOnly {
                     shim?.didToggleViewOnly = true
-                    shim?.pendingControlReadySession = nil
-                    shim?.pendingControlReadyCapabilities = nil
                 }
             }
         }
@@ -544,30 +541,13 @@ public actor DeviceSession {
 
         if isLegacy {
             let currentSnap = permitStateMachine.snapshot()
-            let pendingCaps: Capabilities? = legacyShimLock.withLock { shim in
+            legacyShimLock.withLock { shim in
                 shim?.lastKnownGeometry = (sourceSize, orientation, activeCrop)
                 shim?.lastKnownGeometryConnectionEpoch = currentSnap.connectionEpoch
-                // R4 P1-4：仅在非仅投屏态收到正常帧后才清除 didToggleViewOnly；
-                // 仅投屏期间因旋转收到的元数据帧绝不能抹掉同源重连标记，否则退出仅投屏后无法恢复正常控制。
-                if !currentSnap.isViewOnly {
+                // R4 P1-4 / R5 P1-3：仅在非仅投屏态且控制连接已重新挂载后才清除 didToggleViewOnly；
+                // 仅投屏期间或 `setViewOnly(false)` 返回后、旧传输尚未重挂前收到的旋转元数据帧绝不能抹掉同源重连标记。
+                if !currentSnap.isViewOnly && currentSnap.activeConnectionID != nil {
                     shim?.didToggleViewOnly = false
-                }
-                if shim?.pendingControlReadySession == accepted.session {
-                    let caps = shim?.pendingControlReadyCapabilities
-                    shim?.pendingControlReadySession = nil
-                    shim?.pendingControlReadyCapabilities = nil
-                    return caps
-                }
-                return nil
-            }
-            if let pendingCaps {
-                if let guardTarget = resolveLegacyElevationGuard(preserveFreshFrame: true),
-                   guardTarget.session == accepted.session {
-                    _ = permitStateMachine.enableControl(
-                        capabilities: pendingCaps,
-                        expectedSession: guardTarget.session,
-                        expectedConnectionEpoch: guardTarget.connectionEpoch
-                    )
                 }
             }
         }
@@ -578,8 +558,6 @@ public actor DeviceSession {
 
     public func handleVideoInterrupted(reason: String) {
         legacyShimLock.withLock { shim in
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
@@ -687,11 +665,13 @@ public actor DeviceSession {
                snap.connectionEpoch == guardTarget.connectionEpoch,
                snap.latestFrame == nil,
                !snap.requiresFreshFrameForControl {
-                // PR 2 过渡：兼容 `CoreDeviceDriver.start()` 在首帧解码到达前先调用 `updateControl(.ready)`。
-                legacyShimLock.withLock { shim in
-                    shim?.pendingControlReadySession = guardTarget.session
-                    shim?.pendingControlReadyCapabilities = updatedCapabilities ?? snap.capabilities
-                }
+                // PR 2 过渡 / R5 P0-1 / P1-5：兼容 `CoreDeviceDriver.start()` 在首帧解码到达前先调用 `updateControl(.ready)`，
+                // 直接登记到权威内核单锁内并严格绑定 `(session, connectionEpoch)`，换连或禁控即原子清空。
+                permitStateMachine.registerLegacyPendingControlReady(
+                    capabilities: updatedCapabilities ?? snap.capabilities,
+                    expectedSession: guardTarget.session,
+                    expectedConnectionEpoch: guardTarget.connectionEpoch
+                )
             }
 
             let enabled = permitStateMachine.enableControl(
@@ -710,10 +690,6 @@ public actor DeviceSession {
             publishSnapshot()
 
         case .disabled(let msg), .awaitingAuthorization(let msg), .awaitingBinding(let msg), .fault(let msg, _):
-            legacyShimLock.withLock { shim in
-                shim?.pendingControlReadySession = nil
-                shim?.pendingControlReadyCapabilities = nil
-            }
             _ = permitStateMachine.disableControl(
                 reason: msg,
                 capabilities: updatedCapabilities,
@@ -724,19 +700,24 @@ public actor DeviceSession {
         }
     }
 
-    /// 规范入口：受非可选护栏保护写入同机绑定证明。
+    /// 规范入口：受非可选护栏保护写入同机绑定证明；若观测到已挂载连接断开触发故障收口，同样清空队列并广播最新故障快照。
     @discardableResult
     public func setBindingProof(
         _ proof: BindingProof,
         expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64
     ) -> Bool {
+        let revBefore = permitStateMachine.snapshot().stateRevision
         let applied = permitStateMachine.setBindingProof(
             proof,
             expectedSession: expectedSession,
             expectedConnectionEpoch: expectedConnectionEpoch
         )
-        if applied {
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        if !applied && mutated {
+            inputExecutor.drainPendingQueue()
+        }
+        if applied || mutated {
             publishSnapshot()
         }
         return applied
@@ -748,20 +729,15 @@ public actor DeviceSession {
         guard let guardTarget = resolveLegacyElevationGuard(preserveFreshFrame: true) else {
             return
         }
-        let applied = permitStateMachine.setBindingProof(
+        _ = setBindingProof(
             proof,
             expectedSession: guardTarget.session,
             expectedConnectionEpoch: guardTarget.connectionEpoch
         )
-        if applied {
-            publishSnapshot()
-        }
     }
 
     public func invalidateBinding(reason: String) {
         legacyShimLock.withLock { shim in
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
@@ -791,8 +767,6 @@ public actor DeviceSession {
         keepVideoFrozen: Bool = true
     ) -> ReconnectStatus {
         legacyShimLock.withLock { shim in
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
@@ -901,8 +875,6 @@ public actor DeviceSession {
         capabilities updatedCapabilities: Capabilities? = nil
     ) -> SessionKey {
         legacyShimLock.withLock { shim in
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
@@ -927,8 +899,6 @@ public actor DeviceSession {
         legacyShimLock.withLock { shim in
             shim?.transport = nil
             shim?.wasTransportReplacedOrDetached = true
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
@@ -943,8 +913,6 @@ public actor DeviceSession {
         legacyShimLock.withLock { shim in
             shim?.transport = nil
             shim?.wasTransportReplacedOrDetached = true
-            shim?.pendingControlReadySession = nil
-            shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
             shim?.lastKnownGeometry = nil
             shim?.lastKnownGeometryConnectionEpoch = nil
