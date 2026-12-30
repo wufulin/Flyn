@@ -33,14 +33,16 @@ struct AppleBridgeTests {
         let verifier = DeviceBindingVerifier(reverifyWindowNanoseconds: 10_000_000_000)
 
         let devAProfile = makeCoreProfile(id: "UDID-A", name: "iPhone 15")
-        let transportA = ReplayInputTransport(connected: true, clock: clock)
+        let connectionA = ReplayControlConnection(initiallyOpen: true, clock: clock)
         let sessionA = DeviceSession(
             record: DeviceRecord(platform: .iOS, verifiedIdentity: devAProfile.verifiedIdentity, displayName: "iPhone 15", transport: .airPlay),
             isViewOnly: false,
             bindingRequired: true,
+            authorizationPolicy: .authorizedUntilRevoked,
             initialCapabilities: .touchOnly(),
+            initialScreenLockState: .unlocked,
             clock: clock,
-            transport: transportA
+            initialConnection: connectionA
         )
         let keyA = await sessionA.currentSessionKey()
         _ = await sessionA.acceptFrameMetadata(session: keyA, frameID: 1, sourceSize: PixelSize(width: 1179, height: 2556), orientation: .portrait0)
@@ -119,7 +121,7 @@ struct AppleBridgeTests {
             ) == .rejected(.screenshotUnavailable)
         )
 
-        #expect(transportA.receivedCommands.isEmpty)
+        #expect(connectionA.committedRecords.isEmpty)
     }
 
     @Test("路线 A′ 有效期内允许触控，过期或接收端换源后立即失效并阻断触控")
@@ -128,16 +130,19 @@ struct AppleBridgeTests {
         let verifier = DeviceBindingVerifier(reverifyWindowNanoseconds: 10_000_000_000)
         let profile = makeCoreProfile(id: "UDID-VALID")
 
-        let transport = ReplayInputTransport(connected: true, clock: clock)
+        let connection = ReplayControlConnection(initiallyOpen: true, clock: clock)
         let session = DeviceSession(
             record: DeviceRecord(platform: .iOS, verifiedIdentity: profile.verifiedIdentity, displayName: "iPhone 15", transport: .airPlay),
             isViewOnly: false,
             bindingRequired: true,
+            authorizationPolicy: .authorizedUntilRevoked,
             initialCapabilities: verifier.buildCapabilities(route: .routeAAirPlayPlusCoreDevice, profile: profile, hasVerifiedBinding: true),
+            initialScreenLockState: .unlocked,
             clock: clock,
-            transport: transport
+            initialConnection: connection
         )
         let key = await session.currentSessionKey()
+        let epoch = await session.currentConnectionEpoch()
         _ = await session.acceptFrameMetadata(session: key, frameID: 1, sourceSize: PixelSize(width: 1179, height: 2556), orientation: .portrait0)
 
         let uniqueSample = CrossChannelBindingSample(
@@ -152,8 +157,8 @@ struct AppleBridgeTests {
             return
         }
 
-        await session.setBindingProof(proof)
-        await session.updateControl(state: .ready)
+        #expect(await session.setBindingProof(proof, expectedSession: key, expectedConnectionEpoch: epoch))
+        #expect(await session.enableControl(expectedSession: key, expectedConnectionEpoch: epoch))
 
         let router = InputRouter(clock: clock)
         router.register(session: session)
@@ -161,18 +166,18 @@ struct AppleBridgeTests {
 
         // 有效期内点击成功。
         #expect(router.sendTap(to: session.deviceID, viewPoint: CGPoint(x: 150, y: 325), viewport: viewport).wasDispatched)
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
 
         // 超过复核窗口后自动被临界区拒绝。
         clock.advance(seconds: 11)
         let expiredTap = router.sendTap(to: session.deviceID, viewPoint: CGPoint(x: 150, y: 325), viewport: viewport)
         #expect(expiredTap == .rejected(.bindingMissingOrExpired))
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
 
         // 重新绑定后，模拟 AirPlay 接收端换源（connectionToken 变化）-> 绑定立即失效且代次递增。
         let freshProof = BindingProof(connectionToken: "rtsp-orig", verifiedAtNanoseconds: clock.nowNanoseconds(), validForNanoseconds: 10_000_000_000)
-        await session.setBindingProof(freshProof)
-        await session.updateControl(state: .ready)
+        #expect(await session.setBindingProof(freshProof, expectedSession: key, expectedConnectionEpoch: epoch))
+        #expect(await session.enableControl(expectedSession: key, expectedConnectionEpoch: epoch))
         let genBeforeSwap = await session.currentSessionKey().generation
 
         await verifier.handleAirPlayConnectionChanged(newConnectionToken: "rtsp-swapped", session: session)
@@ -180,7 +185,7 @@ struct AppleBridgeTests {
 
         let afterSwapTap = router.sendTap(to: session.deviceID, viewPoint: CGPoint(x: 150, y: 325), viewport: viewport)
         #expect(!afterSwapTap.wasDispatched)
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
     }
 
     @Test("路线 B 同会话绑定校验身份与前提，仅投屏严格禁控")

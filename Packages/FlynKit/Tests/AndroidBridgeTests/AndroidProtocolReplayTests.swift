@@ -786,10 +786,12 @@ struct AndroidProtocolReplayTests {
         let session = SessionKey(deviceID: UUID(), generation: 3)
         let pixel = VideoPixelPoint(x: 540, y: 1170, videoWidth: 1080, videoHeight: 2340)
 
-        func makeCommand(_ action: InputAction, point: VideoPixelPoint?) -> VerifiedInputCommand {
-            VerifiedInputCommand(
+        func makeCommand(_ action: InputAction, point: VideoPixelPoint?) -> InputCommandPayload {
+            InputCommandPayload(
                 session: session,
+                connectionEpoch: 1,
                 geometryID: 2,
+                authorizationSequence: 1,
                 gestureID: UUID(),
                 sequence: 7,
                 action: action,
@@ -799,7 +801,7 @@ struct AndroidProtocolReplayTests {
         }
 
         // touchDown 精确大端字节校验（使用通用手指 pointerIDGenericFinger = -2，actionButton/buttons = 0）
-        let downFrames = ScrcpyControlEncoder.encode(command: makeCommand(.touchDown(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
+        let downFrames = ScrcpyControlEncoder.encode(payload: makeCommand(.touchDown(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
         #expect(downFrames.count == 1)
         let down = downFrames[0]
         #expect(down.count == 32)
@@ -815,37 +817,37 @@ struct AndroidProtocolReplayTests {
         #expect(ReplayStreamHelpers.readUInt32BE(down, offset: 28) == 0)
 
         // touchMove / touchUp / touchCancel（含无点位兜底）
-        let moveFrames = ScrcpyControlEncoder.encode(command: makeCommand(.touchMove(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
+        let moveFrames = ScrcpyControlEncoder.encode(payload: makeCommand(.touchMove(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
         #expect(moveFrames.count == 1 && moveFrames[0][1] == ScrcpyControlEncoder.androidActionMove)
         #expect(ReplayStreamHelpers.readUInt64BE(moveFrames[0], offset: 2) == ScrcpyControlEncoder.pointerIDGenericFinger)
         #expect(ReplayStreamHelpers.readUInt32BE(moveFrames[0], offset: 24) == 0)
         #expect(ReplayStreamHelpers.readUInt32BE(moveFrames[0], offset: 28) == 0)
 
-        let upFrames = ScrcpyControlEncoder.encode(command: makeCommand(.touchUp(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
+        let upFrames = ScrcpyControlEncoder.encode(payload: makeCommand(.touchUp(NormalizedPoint(u: 0.5, v: 0.5)), point: pixel))
         #expect(upFrames.count == 1 && upFrames[0][1] == ScrcpyControlEncoder.androidActionUp)
         #expect(ReplayStreamHelpers.readUInt16BE(upFrames[0], offset: 22) == 0)
         #expect(ReplayStreamHelpers.readUInt32BE(upFrames[0], offset: 28) == 0)
 
-        let cancelFallback = ScrcpyControlEncoder.encode(command: makeCommand(.touchCancel, point: nil))
+        let cancelFallback = ScrcpyControlEncoder.encode(payload: makeCommand(.touchCancel, point: nil))
         #expect(cancelFallback.count == 1 && cancelFallback[0].count == 32)
         #expect(cancelFallback[0][1] == ScrcpyControlEncoder.androidActionCancel)
         #expect(ReplayStreamHelpers.readUInt16BE(cancelFallback[0], offset: 18) == 1)
         #expect(ReplayStreamHelpers.readUInt16BE(cancelFallback[0], offset: 20) == 1)
 
         // keyDown / keyUp（如 Back = 4）
-        let keyDown = ScrcpyControlEncoder.encode(command: makeCommand(.keyDown(usage: UInt32(ScrcpyControlEncoder.androidKeycodeBack)), point: nil))
+        let keyDown = ScrcpyControlEncoder.encode(payload: makeCommand(.keyDown(usage: UInt32(ScrcpyControlEncoder.androidKeycodeBack)), point: nil))
         #expect(keyDown.count == 1 && keyDown[0].count == 14)
         #expect(keyDown[0][0] == ScrcpyControlEncoder.messageTypeInjectKeycode)
         #expect(keyDown[0][1] == ScrcpyControlEncoder.androidActionDown)
         #expect(ReplayStreamHelpers.readUInt32BE(keyDown[0], offset: 2) == 4)
 
-        let keyUp = ScrcpyControlEncoder.encode(command: makeCommand(.keyUp(usage: UInt32(ScrcpyControlEncoder.androidKeycodeBack)), point: nil))
+        let keyUp = ScrcpyControlEncoder.encode(payload: makeCommand(.keyUp(usage: UInt32(ScrcpyControlEncoder.androidKeycodeBack)), point: nil))
         #expect(keyUp.count == 1 && keyUp[0][1] == ScrcpyControlEncoder.androidActionUp)
 
         // 未启用动作与缺失像素坐标不产出脏控制帧
-        #expect(ScrcpyControlEncoder.encode(command: makeCommand(.touchDown(NormalizedPoint(u: 0.5, v: 0.5)), point: nil)).isEmpty)
-        #expect(ScrcpyControlEncoder.encode(command: makeCommand(.hold(NormalizedPoint(u: 0.5, v: 0.5), durationMilliseconds: 500), point: pixel)).isEmpty)
-        #expect(ScrcpyControlEncoder.encode(command: makeCommand(.commitText(RedactedTextPayload("你好")), point: nil)).isEmpty)
+        #expect(ScrcpyControlEncoder.encode(payload: makeCommand(.touchDown(NormalizedPoint(u: 0.5, v: 0.5)), point: nil)).isEmpty)
+        #expect(ScrcpyControlEncoder.encode(payload: makeCommand(.hold(NormalizedPoint(u: 0.5, v: 0.5), durationMilliseconds: 500), point: pixel)).isEmpty)
+        #expect(ScrcpyControlEncoder.encode(payload: makeCommand(.commitText(RedactedTextPayload("你好")), point: nil)).isEmpty)
     }
 
     @Test("ScrcpySessionDriver 首部前断流与非法 codec 时立即报错并清理单会话 reverse 与子进程")
@@ -1012,7 +1014,8 @@ struct AndroidProtocolReplayTests {
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-server"),
             supervisor: supervisor,
             adbExecutor: mockAdb,
-            timeline: timeline
+            timeline: timeline,
+            initialScreenLockState: .unlocked
         )
 
         let report = try await driver.start()
@@ -1059,7 +1062,7 @@ struct AndroidProtocolReplayTests {
 
         let postDropGen = await driver.session.currentSessionKey().generation
         #expect(postDropGen == initialGeneration + 1)
-        #expect(driver.inputTransport.isConnected == false)
+        #expect(driver.isControlConnected == false)
         #expect(driver.session.currentSnapshot.videoState.isReady == false)
 
         // 断流后输入必须被拦截，控制通道不得新增任何字节
@@ -1144,7 +1147,8 @@ struct AndroidProtocolReplayTests {
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-server"),
             supervisor: supervisor,
             adbExecutor: mockAdb,
-            timeline: timeline
+            timeline: timeline,
+            initialScreenLockState: .unlocked
         )
 
         let report = try await driver.start()
@@ -1165,7 +1169,7 @@ struct AndroidProtocolReplayTests {
         }
 
         #expect(await driver.session.currentSessionKey().generation == genBefore + 1)
-        #expect(driver.inputTransport.isConnected == false)
+        #expect(driver.isControlConnected == false)
         #expect(driver.session.currentSnapshot.videoState.isReady == false)
 
         let router = InputRouter()
@@ -1359,7 +1363,8 @@ struct AndroidProtocolReplayTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-server"),
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         _ = try await driver.start()
@@ -1373,7 +1378,7 @@ struct AndroidProtocolReplayTests {
         await driver.setViewOnly(true)
         let genInViewOnly = await driver.session.currentSessionKey().generation
         await driver.setViewOnly(false)
-        #expect(driver.inputTransport.isConnected == true)
+        #expect(driver.isControlConnected == true)
 
         // 切回后新代次关键帧仍能正常解码
         let framesBefore = driver.decoder.metrics.decodedFrames
@@ -1392,7 +1397,7 @@ struct AndroidProtocolReplayTests {
         }
 
         #expect(await driver.session.currentSessionKey().generation == genInViewOnly + 1)
-        #expect(driver.inputTransport.isConnected == false)
+        #expect(driver.isControlConnected == false)
         #expect(driver.session.currentSnapshot.videoState.isReady == false)
 
         let router = InputRouter()
@@ -1507,7 +1512,8 @@ struct AndroidProtocolReplayTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-server"),
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         let report = try await driver.start()
@@ -1534,7 +1540,7 @@ struct AndroidProtocolReplayTests {
 
         // 无论时序如何交错：最终必须处于视频中断态、控制已摘除、代次单调递增且输入被阻断
         #expect(driver.session.currentSnapshot.videoState.isReady == false)
-        #expect(driver.inputTransport.isConnected == false)
+        #expect(driver.isControlConnected == false)
         #expect(await driver.session.currentSessionKey().generation > report.session.generation)
 
         let router = InputRouter()
@@ -1602,7 +1608,8 @@ struct AndroidProtocolReplayTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-server"),
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         _ = try await driver.start()
@@ -1626,7 +1633,7 @@ struct AndroidProtocolReplayTests {
             try? await Task.sleep(for: .milliseconds(25))
         }
         #expect(driver.decoder.metrics.decodedFrames > decodedBefore)
-        #expect(driver.inputTransport.isConnected == true)
+        #expect(driver.isControlConnected == true)
 
         keepOpenSemaphore.signal()
         let stopReport = await driver.stop()
@@ -1671,7 +1678,8 @@ struct AndroidProtocolReplayTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-server"),
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         // 在 start() 前切仅投屏，使 DeviceSession.generation 提前递增到 2
