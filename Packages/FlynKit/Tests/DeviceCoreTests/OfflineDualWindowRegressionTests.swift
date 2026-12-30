@@ -165,7 +165,7 @@ struct OfflineDualWindowRegressionTests {
         let lb = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: CGPoint(x: 10, y: 320))
         #expect(lb.down == .ignoredLetterbox)
         #expect(ctrl.globalInputTargetID == nil)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 3. 首击 A（真实连击序列 down/up(1) -> down/up(2) + 拖动抬起）：整段只选中 A，绝不发送输入！
         let firstDownA = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport, clickCount: 1)
@@ -176,7 +176,7 @@ struct OfflineDualWindowRegressionTests {
         _ = ctrl.pointerDragged(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 220, y: 360), viewport: rig.viewport)
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 220, y: 360), viewport: rig.viewport)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 4. 下一次独立点击 A 及连续快速连击（clickCount 1..5）：全部立即下发，零漏发！
         for c in 1...5 {
@@ -185,33 +185,33 @@ struct OfflineDualWindowRegressionTests {
                 Issue.record("已选 A 第 \(c) 次快速点按应立即下发，得到 \(up)")
             }
         }
-        #expect(devA.transport.receivedCommands.count == 5)
-        #expect(devB.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.count == 5)
+        #expect(ctrl.deviceB.committedRecords.isEmpty)
 
         // 5. 切到 B：首击只选中 B 且撤销 A，拖动抬起 0 发送；第二次点击 B 才 +1。
         _ = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceB, deviceID: devB.id, viewPoint: center, viewport: rig.viewport, clickCount: 1)
         _ = ctrl.pointerDragged(in: .main, surfaceID: rig.surfaceB, deviceID: devB.id, viewPoint: CGPoint(x: 230, y: 350), viewport: rig.viewport)
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceB, deviceID: devB.id, viewPoint: CGPoint(x: 230, y: 350), viewport: rig.viewport)
         #expect(ctrl.globalInputTargetID == devB.id)
-        #expect(devB.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceB.committedRecords.isEmpty)
         #expect(devA.session.currentSnapshot.isInputAuthorized == false)
 
         _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
-        #expect(devB.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceB.committedRecords.count == 1)
 
         // 6. 切到副窗并点击/拖动 C：立即撤权，回主窗不自动恢复，C 永远只读 0 发送。
         _ = await ctrl.pointerDown(in: .secondary, surfaceID: rig.surfaceC, deviceID: devC.id, viewPoint: center, viewport: rig.viewport)
         _ = ctrl.pointerDragged(in: .secondary, surfaceID: rig.surfaceC, deviceID: devC.id, viewPoint: CGPoint(x: 240, y: 360), viewport: rig.viewport)
         _ = ctrl.pointerUp(in: .secondary, surfaceID: rig.surfaceC, deviceID: devC.id, viewPoint: CGPoint(x: 240, y: 360), viewport: rig.viewport)
         #expect(ctrl.globalInputTargetID == nil)
-        #expect(devC.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceC.committedRecords.isEmpty)
 
         // 试图关闭 C 的仅投屏必须永久无效，直接绕过 UI 发给 router 也被分发层阻断。
         await devC.session.setViewOnly(false)
         #expect(devC.session.currentSnapshot.isViewOnly == true)
         let directC = ctrl.inputRouter.sendTap(to: devC.id, viewPoint: center, viewport: rig.viewport)
         if case .rejected(.viewOnlyBlocked) = directC {} else { Issue.record("C 必须在分发层阻断输入") }
-        #expect(devC.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceC.committedRecords.isEmpty)
 
         // 回到主窗：绝不自动恢复先前输入目标 B。
         await ctrl.activateWindow(.main)
@@ -225,7 +225,7 @@ struct OfflineDualWindowRegressionTests {
         _ = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
         _ = ctrl.pointerDragged(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 230, y: 360), viewport: rig.viewport)
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 230, y: 360), viewport: rig.viewport)
-        #expect(devA.transport.receivedCommands.count == 5) // 零新增
+        #expect(ctrl.deviceA.committedRecords.count == 5) // 零新增
 
         // Esc 还原退出总览。
         _ = await ctrl.handleShortcut(.escapeRestore, focus: .canvas)
@@ -268,7 +268,8 @@ struct OfflineDualWindowRegressionTests {
     func flny005CriticalSectionBarrierInterleavingsTenRounds() async throws {
         let rig = await makeRig()
         await rig.bindAndPresentAll()
-        let devA = rig.controller.deviceA
+        let ctrl = rig.controller
+        let devA = ctrl.deviceA
         let bindingA = try #require(rig.controller.currentSurfaceBinding(for: devA.id))
         var seenAuthSequences: Set<UInt64> = []
 
@@ -285,7 +286,7 @@ struct OfflineDualWindowRegressionTests {
 
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
-            let beforeCount = devA.transport.receivedCommands.count
+            let beforeCount = ctrl.deviceA.committedRecords.count
 
             let enteredBarrier = DispatchSemaphore(value: 0)
             let releaseBarrier = DispatchSemaphore(value: 0)
@@ -333,7 +334,7 @@ struct OfflineDualWindowRegressionTests {
                 Issue.record("第 \(round) 轮撤权先于消费临界区生效，已签发一次性令牌必须被主动销毁拒绝，实际得到 \(result)")
             }
             // 以真实回放收包端为唯一断言依据！
-            #expect(devA.transport.receivedCommands.count == beforeCount)
+            #expect(ctrl.deviceA.committedRecords.count == beforeCount)
         }
 
         // 交错场景 2（10 轮真正并发屏障）：并发发送线程先在临界区完成首笔收包（增量恰 1）-> 通知并发撤权线程立即撤权 ->
@@ -350,7 +351,7 @@ struct OfflineDualWindowRegressionTests {
 
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
-            let beforeCount = devA.transport.receivedCommands.count
+            let beforeCount = ctrl.deviceA.committedRecords.count
             let firstSeq = UInt64(100 + round * 2)
             let secondSeq = UInt64(100 + round * 2 + 1)
 
@@ -391,8 +392,8 @@ struct OfflineDualWindowRegressionTests {
             if case .rejected(.unauthorizedOrRevoked) = secondResult {} else {
                 Issue.record("撤权后复用旧授权应拒绝，实际得到 \(secondResult)")
             }
-            #expect(devA.transport.receivedCommands.count == beforeCount + 1)
-            #expect(devA.transport.receivedCommands.last?.sequence == firstSeq)
+            #expect(ctrl.deviceA.committedRecords.count == beforeCount + 1)
+            #expect(ctrl.deviceA.committedRecords.last?.payload.sequence == firstSeq)
         }
     }
 
@@ -407,7 +408,7 @@ struct OfflineDualWindowRegressionTests {
 
         // 首击选中 A。
         _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: CGPoint(x: 200, y: 260))
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 开始拖动 A。
         let down = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: CGPoint(x: 200, y: 260), viewport: rig.viewport)
@@ -428,7 +429,7 @@ struct OfflineDualWindowRegressionTests {
         }
 
         // 回放收包端收到 touchDown + touchMove + touchMove + touchUp，无 touchCancel。
-        let actions = devA.transport.receivedCommands.map(\.action)
+        let actions = ctrl.deviceA.committedRecords.map(\.payload.action)
         #expect(actions.count == 4)
         #expect(!actions.contains(.touchCancel))
         if case .touchDown = actions[0] {} else { Issue.record("首条应为 touchDown") }
@@ -445,13 +446,12 @@ struct OfflineDualWindowRegressionTests {
         let ctrl = rig.controller
         let devA = ctrl.deviceA
         let devB = ctrl.deviceB
-        let devC = ctrl.deviceC
         let center = CGPoint(x: 200, y: 320)
 
         for round in UInt64(2)...11 {
-            let beforeA = devA.transport.receivedCommands.count
-            let beforeB = devB.transport.receivedCommands.count
-            let beforeC = devC.transport.receivedCommands.count
+            let beforeA = ctrl.deviceA.committedRecords.count
+            let beforeB = ctrl.deviceB.committedRecords.count
+            let beforeC = ctrl.deviceC.committedRecords.count
 
             // 1. 重绑 B（清空旧呈现凭据，延迟新帧呈现）。
             let bindingB = await ctrl.bindSurface(windowID: .main, surfaceID: rig.surfaceB, bindingGeneration: round, deviceID: devB.id)
@@ -527,18 +527,18 @@ struct OfflineDualWindowRegressionTests {
             if case .blockedNotReady(devB.id, _) = upAfterPresent {} else {
                 Issue.record("按住跨过首帧再抬起应维持阻断，得到 \(upAfterPresent)")
             }
-            #expect(devB.transport.receivedCommands.count == beforeB)
+            #expect(ctrl.deviceB.committedRecords.count == beforeB)
             #expect(ctrl.globalInputTargetID != devB.id)
 
             // 4. 呈现后须重新显式首击选中 B（仍 0 发送），再下一次独立点击 -> 仅 B +1！
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
             #expect(ctrl.globalInputTargetID == devB.id)
-            #expect(devB.transport.receivedCommands.count == beforeB)
+            #expect(ctrl.deviceB.committedRecords.count == beforeB)
 
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
-            #expect(devB.transport.receivedCommands.count == beforeB + 1)
-            #expect(devA.transport.receivedCommands.count == beforeA)
-            #expect(devC.transport.receivedCommands.count == beforeC)
+            #expect(ctrl.deviceB.committedRecords.count == beforeB + 1)
+            #expect(ctrl.deviceA.committedRecords.count == beforeA)
+            #expect(ctrl.deviceC.committedRecords.count == beforeC)
         }
     }
 
@@ -559,8 +559,8 @@ struct OfflineDualWindowRegressionTests {
 
         for round in 1...10 {
             let prevBGen = devB.session.currentSnapshot.session.generation
-            let prevBCount = devB.transport.receivedCommands.count
-            let prevACount = devA.transport.receivedCommands.count
+            let prevBCount = ctrl.deviceB.committedRecords.count
+            let prevACount = ctrl.deviceA.committedRecords.count
             let oldBKey = devB.session.currentSnapshot.session
             let oldBGeo = devB.session.currentSnapshot.latestFrame?.geometryID ?? 1
 
@@ -592,33 +592,33 @@ struct OfflineDualWindowRegressionTests {
                 )
             )
             #expect(!staleDirect.wasDispatched)
-            #expect(devB.transport.receivedCommands.count == prevBCount)
+            #expect(ctrl.deviceB.committedRecords.count == prevBCount)
 
             // B 掉线期间 A 完全不受中断：切回 A 并独立点击 -> A 计数 +1。
             if ctrl.globalInputTargetID != devA.id {
                 _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
             }
             _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-            #expect(devA.transport.receivedCommands.count == prevACount + 1)
+            #expect(ctrl.deviceA.committedRecords.count == prevACount + 1)
             #expect(devA.session.currentSnapshot.session.generation == initialAGen)
 
             // 恢复 B：新帧呈现前点击仍为 0；真实呈现匹配新帧后不自动恢复输入权，重选再点击 -> B 累计计数 +1。
             _ = await ctrl.simulateRecover(deviceID: devB.id, produceMetadataFrame: true)
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
-            #expect(devB.transport.receivedCommands.count == prevBCount)
+            #expect(ctrl.deviceB.committedRecords.count == prevBCount)
 
             #expect(await rig.presentCurrentFrame(for: devB.id, binding: bindingB) == true)
             // 未重选前旧代次仍拒绝。
             #expect(ctrl.globalInputTargetID != devB.id)
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center) // 重选 B
-            #expect(devB.transport.receivedCommands.count == prevBCount)
+            #expect(ctrl.deviceB.committedRecords.count == prevBCount)
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center) // 独立点击 B
-            #expect(devB.transport.receivedCommands.count == prevBCount + 1)
+            #expect(ctrl.deviceB.committedRecords.count == prevBCount + 1)
         }
 
         // 10 轮结束后：A/B 累计计数完整保留，A 代次始终未重建。
-        #expect(devA.transport.receivedCommands.count == 10)
-        #expect(devB.transport.receivedCommands.count == 10)
+        #expect(ctrl.deviceA.committedRecords.count == 10)
+        #expect(ctrl.deviceB.committedRecords.count == 10)
         #expect(devA.session.currentSnapshot.session.generation == initialAGen)
     }
 
@@ -637,7 +637,7 @@ struct OfflineDualWindowRegressionTests {
 
         for round in 1...10 {
             let prevGeo = devA.session.currentSnapshot.latestFrame?.geometryID ?? 0
-            let prevCount = devA.transport.receivedCommands.count
+            let prevCount = ctrl.deviceA.committedRecords.count
 
             let rotatedFrame = try #require(await ctrl.rotateDevice(devA.id))
             #expect(rotatedFrame.geometryID == prevGeo + 1)
@@ -645,13 +645,13 @@ struct OfflineDualWindowRegressionTests {
 
             // 旋转后未呈现新帧前点击 -> 0 发送。
             _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-            #expect(devA.transport.receivedCommands.count == prevCount)
+            #expect(ctrl.deviceA.committedRecords.count == prevCount)
 
             // 新几何帧真实呈现后 -> 新点击生效 (+1)。
             #expect(await rig.presentCurrentFrame(for: devA.id, binding: bindingA) == true)
             _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-            #expect(devA.transport.receivedCommands.count == prevCount + 1)
-            #expect(devA.transport.receivedCommands.last?.geometryID == rotatedFrame.geometryID, "第 \(round) 轮应使用新几何版本")
+            #expect(ctrl.deviceA.committedRecords.count == prevCount + 1)
+            #expect(ctrl.deviceA.committedRecords.last?.payload.geometryID == rotatedFrame.geometryID, "第 \(round) 轮应使用新几何版本")
         }
     }
 
@@ -673,13 +673,13 @@ struct OfflineDualWindowRegressionTests {
         _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
         let genA = devA.session.currentSnapshot.session.generation
         let genB = devB.session.currentSnapshot.session.generation
-        #expect(devA.transport.receivedCommands.count == 1)
-        #expect(devB.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
+        #expect(ctrl.deviceB.committedRecords.count == 1)
 
         var cBindingGen: UInt64 = 10
         for _ in 1...10 {
-            let countABefore = devA.transport.receivedCommands.count
-            let countBBefore = devB.transport.receivedCommands.count
+            let countABefore = ctrl.deviceA.committedRecords.count
+            let countBBefore = ctrl.deviceB.committedRecords.count
 
             // 1. 关闭副窗口：C 保持只读迁至主窗末尾。
             await ctrl.closeSecondaryWindow()
@@ -695,7 +695,7 @@ struct OfflineDualWindowRegressionTests {
             let mainCBinding = await ctrl.bindSurface(windowID: .main, surfaceID: rig.surfaceC, bindingGeneration: cBindingGen, deviceID: originalCID)
             _ = await rig.presentCurrentFrame(for: originalCID, binding: mainCBinding)
             _ = await rig.click(window: .main, surface: rig.surfaceC, deviceID: originalCID, at: center)
-            #expect(ctrl.deviceC.transport.receivedCommands.isEmpty)
+            #expect(ctrl.deviceC.committedRecords.isEmpty)
 
             // 2. 重开副窗口：显式将同一设备 C 移回副窗口。
             await ctrl.reopenSecondaryWindow()
@@ -710,17 +710,17 @@ struct OfflineDualWindowRegressionTests {
             #expect(ctrl.deviceB.id == devB.id)
             #expect(devA.session.currentSnapshot.session.generation == genA)
             #expect(devB.session.currentSnapshot.session.generation == genB)
-            #expect(devA.transport.receivedCommands.count == countABefore)
-            #expect(devB.transport.receivedCommands.count == countBBefore)
+            #expect(ctrl.deviceA.committedRecords.count == countABefore)
+            #expect(ctrl.deviceB.committedRecords.count == countBBefore)
 
             _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
             _ = await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-            #expect(devA.transport.receivedCommands.count == countABefore + 1)
+            #expect(ctrl.deviceA.committedRecords.count == countABefore + 1)
         }
 
-        #expect(devA.transport.receivedCommands.count == 11)
-        #expect(devB.transport.receivedCommands.count == 1)
-        #expect(ctrl.deviceC.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.count == 11)
+        #expect(ctrl.deviceB.committedRecords.count == 1)
+        #expect(ctrl.deviceC.committedRecords.isEmpty)
     }
 
     // MARK: - 6. 目标归属与精度（每路 ≥100 次有效点按 + ≥100 轮跨窗切换 + 横竖 5×5 网格与黑边）
@@ -750,17 +750,17 @@ struct OfflineDualWindowRegressionTests {
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
 
-            #expect(devA.transport.receivedCommands.count == round)
-            #expect(devB.transport.receivedCommands.count == round)
-            #expect(devC.transport.receivedCommands.isEmpty)
+            #expect(ctrl.deviceA.committedRecords.count == round)
+            #expect(ctrl.deviceB.committedRecords.count == round)
+            #expect(ctrl.deviceC.committedRecords.isEmpty)
         }
 
         // 逐条核对真实回放收包端与回显归属：错发、漏发、重复、只读误发均为 0。
-        let cmdsA = devA.transport.receivedCommands
-        let cmdsB = devB.transport.receivedCommands
+        let cmdsA = ctrl.deviceA.committedRecords.map(\.payload)
+        let cmdsB = ctrl.deviceB.committedRecords.map(\.payload)
         #expect(cmdsA.count == 100)
         #expect(cmdsB.count == 100)
-        #expect(devC.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceC.committedRecords.isEmpty)
         #expect(cmdsA.allSatisfy { $0.session.deviceID == devA.id })
         #expect(cmdsB.allSatisfy { $0.session.deviceID == devB.id })
         #expect(Set(cmdsA.map(\.sequence)).count == 100)
@@ -971,6 +971,65 @@ struct OfflineDualWindowRegressionTests {
                 continuation.resume(returning: tuple)
             }
         }
+    }
+
+    @Test("PR #36 P2-2 回归：拖动中途掉线退役污染连接，恢复换新连接后新点击精确写入新连接并更新回显与色相")
+    @MainActor
+    func midDragDisconnectThenRecoverSwapsReplayConnectionAndEchoesNewTaps() async throws {
+        let rig = await makeRig()
+        await rig.bindAndPresentAll()
+        let ctrl = rig.controller
+        let devB = ctrl.deviceB
+        let bindingB = try #require(ctrl.currentSurfaceBinding(for: devB.id))
+        let initialConnection = devB.controlConnection
+        let center = CGPoint(x: 200, y: 320)
+
+        // 选中 B 并开启一次拖动（按下并拖动但未抬起）。
+        await ctrl.activateWindow(.main)
+        _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
+        #expect(ctrl.globalInputTargetID == devB.id)
+
+        _ = await ctrl.pointerDown(
+            in: .main,
+            surfaceID: rig.surfaceB,
+            deviceID: devB.id,
+            viewPoint: center,
+            viewport: rig.viewport
+        )
+        _ = ctrl.pointerDragged(
+            in: .main,
+            surfaceID: rig.surfaceB,
+            deviceID: devB.id,
+            viewPoint: CGPoint(x: 215, y: 340),
+            viewport: rig.viewport
+        )
+        #expect(initialConnection.committedRecords.count >= 1)
+
+        // 拖动中途模拟掉线：未闭合手势使旧连接被污染关闭。
+        await ctrl.simulateDisconnect(deviceID: devB.id)
+        #expect(initialConnection.isOpen == false)
+        let archivedCountAtDisconnect = initialConnection.committedRecords.count
+
+        // 恢复流：归档旧连接并挂载全新不可重绑定 ReplayControlConnection，真实呈现新代次首帧解锁输入。
+        _ = try #require(await ctrl.simulateRecover(deviceID: devB.id, produceMetadataFrame: true))
+        let newConnection = ctrl.deviceB.controlConnection
+        #expect(newConnection.connectionID != initialConnection.connectionID)
+        #expect(newConnection.isOpen == true)
+        #expect(ctrl.deviceB.archivedControlConnections.contains { $0.connectionID == initialConnection.connectionID })
+
+        #expect(await rig.presentCurrentFrame(for: devB.id, binding: bindingB) == true)
+
+        // 恢复后首次点按选中 B，随后二次点按真实派发到新连接。
+        _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
+        #expect(ctrl.globalInputTargetID == devB.id)
+        _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
+
+        // 新点击只写入新连接，旧归档连接保持 0 新增；新连接回显与色相均正常更新。
+        #expect(initialConnection.committedRecords.count == archivedCountAtDisconnect)
+        #expect(newConnection.committedRecords.count == 1)
+        #expect(newConnection.recentEchoes.count == 1)
+        #expect(newConnection.activeColorIndex == 1)
+        #expect(ctrl.deviceB.receivedTapCount == 1)
     }
 
     private static func waitForSemaphore(_ semaphore: DispatchSemaphore, timeoutSeconds: Double) async -> Bool {

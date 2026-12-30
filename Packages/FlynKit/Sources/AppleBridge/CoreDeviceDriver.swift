@@ -421,7 +421,11 @@ public actor CoreDeviceDriver {
     private var isStopped: Bool = false
     private var lastVerifiedProfile: CoreDeviceIdentityProfile?
     private var cleanViewOnlyPause: CleanViewOnlyPauseQualification?
+    private var pendingCleanDetach: PendingDetachContext?
     private var controlChannelPermanentlyRetired: Bool = false
+    private var desiredViewOnly: Bool?
+    private var isApplyingViewOnly: Bool = false
+    private var viewOnlyWaiters: [CheckedContinuation<Void, Never>] = []
     private var metadataSyncContinuation: AsyncStream<FrameSnapshot>.Continuation?
     private var metadataSyncTask: Task<Void, Never>?
     private let syncedGeoLock = OSAllocatedUnfairLock<(PixelSize, VideoOrientation)?>(initialState: nil)
@@ -431,6 +435,13 @@ public actor CoreDeviceDriver {
         let expectedSession: SessionKey
         let expectedAuthSequence: UInt64
         let expectedConnectionEpoch: UInt64
+    }
+
+    private struct PendingDetachContext: Sendable {
+        let ownerToRestore: InputOwner
+        let sessionBeforeDetach: SessionKey
+        let authSeqAfterDetach: UInt64
+        let epochAfterDetach: UInt64
     }
 
     private struct VideoStreamTrackingState: Sendable {
@@ -830,258 +841,342 @@ public actor CoreDeviceDriver {
         }
     }
 
-    /// 切换仅投屏模式：
-    /// - 进入仅投屏时先在权威状态机摘除控制连接并通知桥接关闭 HID，同时推进视频会话代次与解码器水位线以保持只读视频连续；
+    /// 在进入仅投屏前经权威单锁原子摘除控制连接并核对健康资格（`detachControlConnectionWithReceipt`），
+    /// 彻底消除 `activeGesture == nil` 快照检查与实际摘除之间的并发手势窗口（PR #35 Round 3 P1-B）。
+    private func detachForViewOnlyPreservingQualificationIfHealthy(reason: String) {
+        if pendingCleanDetach != nil {
+            if session.currentPermitSnapshot.activeConnectionID != nil {
+                _ = session.detachControlConnection(allowTrustedCancel: false, reason: reason)
+            }
+            return
+        }
+        let fastSnap = session.currentPermitSnapshot
+        if fastSnap.isViewOnly {
+            if fastSnap.activeConnectionID != nil {
+                _ = session.detachControlConnection(allowTrustedCancel: false, reason: reason)
+                cleanViewOnlyPause = nil
+                controlChannelPermanentlyRetired = true
+            }
+            return
+        }
+        let previousTicket = pendingControlResumeLock.withLock { current -> PendingControlResumeTicket? in
+            let prev = current
+            current = nil
+            return prev
+        }
+
+        let receipt = session.detachControlConnectionWithReceipt(allowTrustedCancel: false, reason: reason)
+        var qualifiedOwner: InputOwner?
+        if !controlChannelPermanentlyRetired && !receipt.wasViewOnly {
+            if receipt.hadActiveConnection,
+               receipt.activeConnectionWasOpen,
+               !receipt.hadActiveGesture,
+               receipt.wasControlReady,
+               receipt.wasInputAuthorized,
+               let owner = receipt.previousOwner {
+                qualifiedOwner = owner
+            } else if let previousTicket,
+                      receipt.hadActiveConnection,
+                      receipt.activeConnectionWasOpen,
+                      !receipt.hadActiveGesture,
+                      receipt.session == previousTicket.session,
+                      receipt.previousConnectionEpoch == previousTicket.connectionEpoch,
+                      receipt.previousAuthorizationSequence == previousTicket.expectedAuthSequence,
+                      receipt.wasAwaitingBinding,
+                      let owner = previousTicket.ownerToRestore ?? receipt.previousOwner {
+                qualifiedOwner = owner
+            } else if let existingPause = cleanViewOnlyPause,
+                      !receipt.hadActiveConnection,
+                      !receipt.hadActiveGesture,
+                      receipt.session == existingPause.expectedSession,
+                      receipt.previousConnectionEpoch == existingPause.expectedConnectionEpoch,
+                      receipt.previousAuthorizationSequence == existingPause.expectedAuthSequence {
+                // PR #36 P1-1：退出仅投屏 RPC 尚未返回（尚未挂载新控制连接）即并发切回仅投屏，
+                // 且期间未发生任何外部撤权/禁控/锁屏/换代，沿用既有健康暂停资格，绝不误判为永久退役。
+                cleanViewOnlyPause = nil
+                qualifiedOwner = existingPause.ownerToRestore
+            } else {
+                cleanViewOnlyPause = nil
+                if receipt.hadActiveGesture
+                    || (receipt.hadActiveConnection && !receipt.activeConnectionWasOpen)
+                    || !receipt.hadActiveConnection {
+                    controlChannelPermanentlyRetired = true
+                }
+            }
+        }
+
+        if let qualifiedOwner,
+           receipt.newConnectionEpoch == receipt.previousConnectionEpoch &+ 1,
+           receipt.newAuthorizationSequence == receipt.previousAuthorizationSequence &+ 1 {
+            pendingCleanDetach = PendingDetachContext(
+                ownerToRestore: qualifiedOwner,
+                sessionBeforeDetach: receipt.session,
+                authSeqAfterDetach: receipt.newAuthorizationSequence,
+                epochAfterDetach: receipt.newConnectionEpoch
+            )
+        } else {
+            pendingCleanDetach = nil
+            cleanViewOnlyPause = nil
+        }
+    }
+
+    /// 切换仅投屏模式（单飞行串行合并、重复进入仅投屏幂等、单锁原子摘除校验）：
+    /// - 进入仅投屏时先经 `detachControlConnectionWithReceipt` 在权威单锁内原子核对健康态并关闭控制连接，再推进会话代次并通知桥接关闭 HID；
+    /// - 重复调用 `setViewOnly(true)` 保持幂等，不重复推进代次与授权序号，不误伤既有暂停资格；
     /// - 全周期核对 `(expectedSession, expectedConnectionEpoch, expectedAuthSequence)`（覆盖仅投屏期间及跨 RPC 等待窗口的外部显式撤权/禁控），
     ///   且退出仅投屏时必须由桥接重建 Indigo HID、返回新同机令牌并通过核验，才挂载全新 `CoreDeviceControlConnection` 并等待当前精确代次的新帧。
     public func setViewOnly(_ viewOnly: Bool) async {
         if viewOnly {
-            let preSnap = session.currentPermitSnapshot
-            let previousTicket = pendingControlResumeLock.withLock { current -> PendingControlResumeTicket? in
-                let prev = current
-                current = nil
-                return prev
+            detachForViewOnlyPreservingQualificationIfHealthy(reason: "仅投屏模式已关闭控制")
+        }
+        desiredViewOnly = viewOnly
+
+        if isApplyingViewOnly {
+            await withCheckedContinuation { continuation in
+                viewOnlyWaiters.append(continuation)
             }
-            var qualifiedOwner: InputOwner?
-            if !controlChannelPermanentlyRetired && !preSnap.isViewOnly {
-                if preSnap.activeConnectionID != nil,
-                   preSnap.activeGesture == nil,
-                   preSnap.controlState.isReady,
-                   preSnap.isInputAuthorized,
-                   let owner = preSnap.activeOwner {
-                    qualifiedOwner = owner
-                } else if let previousTicket,
-                          preSnap.activeConnectionID != nil,
-                          preSnap.activeGesture == nil,
-                          preSnap.session == previousTicket.session,
-                          preSnap.connectionEpoch == previousTicket.connectionEpoch,
-                          preSnap.authorizationSequence == previousTicket.expectedAuthSequence,
-                          case .awaitingBinding = preSnap.controlState,
-                          let owner = previousTicket.ownerToRestore ?? preSnap.activeOwner {
-                    qualifiedOwner = owner
-                } else {
-                    cleanViewOnlyPause = nil
-                    if preSnap.activeGesture != nil || preSnap.activeConnectionID == nil {
+            return
+        }
+
+        isApplyingViewOnly = true
+        defer {
+            isApplyingViewOnly = false
+            let waiters = viewOnlyWaiters
+            viewOnlyWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        while let target = desiredViewOnly {
+            desiredViewOnly = nil
+            if target {
+                if pendingCleanDetach == nil && session.currentPermitSnapshot.isViewOnly {
+                    if session.currentPermitSnapshot.activeConnectionID != nil {
+                        _ = session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
+                        cleanViewOnlyPause = nil
                         controlChannelPermanentlyRetired = true
                     }
+                    continue
                 }
-            }
+                detachForViewOnlyPreservingQualificationIfHealthy(reason: "仅投屏模式已关闭控制")
 
-            var detachExpectedEpoch: UInt64?
-            var detachExpectedAuthSeq: UInt64?
-            if preSnap.activeConnectionID != nil {
-                session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
-                let postDetachSnap = session.currentPermitSnapshot
-                if qualifiedOwner != nil,
-                   postDetachSnap.session == preSnap.session,
-                   postDetachSnap.connectionEpoch == preSnap.connectionEpoch &+ 1,
-                   postDetachSnap.authorizationSequence == preSnap.authorizationSequence &+ 1 {
-                    detachExpectedEpoch = postDetachSnap.connectionEpoch
-                    detachExpectedAuthSeq = postDetachSnap.authorizationSequence
-                } else {
-                    qualifiedOwner = nil
-                    cleanViewOnlyPause = nil
+                await session.setViewOnly(true)
+                let key = await session.currentSessionKey()
+                let postViewOnlySnap = session.currentPermitSnapshot
+                if let detachCtx = pendingCleanDetach {
+                    pendingCleanDetach = nil
+                    if !controlChannelPermanentlyRetired,
+                       postViewOnlySnap.isViewOnly,
+                       postViewOnlySnap.session.generation == detachCtx.sessionBeforeDetach.generation &+ 1,
+                       postViewOnlySnap.connectionEpoch == detachCtx.epochAfterDetach,
+                       postViewOnlySnap.authorizationSequence == detachCtx.authSeqAfterDetach &+ 1 {
+                        cleanViewOnlyPause = CleanViewOnlyPauseQualification(
+                            ownerToRestore: detachCtx.ownerToRestore,
+                            expectedSession: postViewOnlySnap.session,
+                            expectedAuthSequence: postViewOnlySnap.authorizationSequence,
+                            expectedConnectionEpoch: postViewOnlySnap.connectionEpoch
+                        )
+                    } else {
+                        cleanViewOnlyPause = nil
+                    }
                 }
-            } else if !preSnap.isViewOnly {
-                qualifiedOwner = nil
-                cleanViewOnlyPause = nil
-            }
 
-            await session.setViewOnly(true)
-            let key = await session.currentSessionKey()
-            let postViewOnlySnap = session.currentPermitSnapshot
-            if let owner = qualifiedOwner,
-               let expectedEpoch = detachExpectedEpoch,
-               let expectedAuth = detachExpectedAuthSeq,
-               !controlChannelPermanentlyRetired,
-               postViewOnlySnap.isViewOnly,
-               postViewOnlySnap.session.generation == preSnap.session.generation &+ 1,
-               postViewOnlySnap.connectionEpoch == expectedEpoch,
-               postViewOnlySnap.authorizationSequence == expectedAuth &+ 1 {
-                cleanViewOnlyPause = CleanViewOnlyPauseQualification(
-                    ownerToRestore: owner,
-                    expectedSession: postViewOnlySnap.session,
-                    expectedAuthSequence: postViewOnlySnap.authorizationSequence,
-                    expectedConnectionEpoch: postViewOnlySnap.connectionEpoch
+                videoStreamStateLock.withLock { state in
+                    state.activeSession = key
+                }
+                decoder.adoptSessionKey(key)
+                syncedGeoLock.withLock { $0 = nil }
+                _ = try? await sendRPC(
+                    method: "set_view_only",
+                    parameters: ["viewOnly": "true"],
+                    sessionKey: key
                 )
-            } else if !preSnap.isViewOnly {
-                cleanViewOnlyPause = nil
+                continue
             }
 
+            // 退出仅投屏前先核对仅投屏期间或并发切换合并窗口内是否发生外部显式撤权/禁控/锁屏/换代。
+            if let detachCtx = pendingCleanDetach {
+                pendingCleanDetach = nil
+                let preExitSnap = session.currentPermitSnapshot
+                if !controlChannelPermanentlyRetired,
+                   preExitSnap.session == detachCtx.sessionBeforeDetach,
+                   preExitSnap.connectionEpoch == detachCtx.epochAfterDetach,
+                   preExitSnap.authorizationSequence == detachCtx.authSeqAfterDetach {
+                    cleanViewOnlyPause = CleanViewOnlyPauseQualification(
+                        ownerToRestore: detachCtx.ownerToRestore,
+                        expectedSession: preExitSnap.session,
+                        expectedAuthSequence: preExitSnap.authorizationSequence,
+                        expectedConnectionEpoch: preExitSnap.connectionEpoch
+                    )
+                } else {
+                    cleanViewOnlyPause = nil
+                    controlChannelPermanentlyRetired = true
+                }
+            } else if let pause = cleanViewOnlyPause {
+                let preExitSnap = session.currentPermitSnapshot
+                if preExitSnap.session != pause.expectedSession
+                    || preExitSnap.connectionEpoch != pause.expectedConnectionEpoch
+                    || preExitSnap.authorizationSequence != pause.expectedAuthSequence {
+                    cleanViewOnlyPause = nil
+                    controlChannelPermanentlyRetired = true
+                }
+            }
+            await session.setViewOnly(false)
+            let key = await session.currentSessionKey()
             videoStreamStateLock.withLock { state in
                 state.activeSession = key
             }
-            decoder.adoptSessionKey(key)
-            syncedGeoLock.withLock { $0 = nil }
-            _ = try? await sendRPC(
+            let resp = try? await sendRPC(
                 method: "set_view_only",
-                parameters: ["viewOnly": "true"],
+                parameters: ["viewOnly": "false"],
                 sessionKey: key
             )
-            return
-        }
+            if desiredViewOnly != nil {
+                continue
+            }
+            guard !isStopped,
+                  !videoStreamStateLock.withLock({ $0.interrupted }),
+                  !session.currentSnapshot.isViewOnly,
+                  session.currentPermitSnapshot.activeConnectionID == nil else {
+                continue
+            }
 
-        // 退出仅投屏前先核对仅投屏期间是否发生外部显式撤权/禁控/锁屏/换代。
-        if let pause = cleanViewOnlyPause {
-            let preExitSnap = session.currentPermitSnapshot
-            if preExitSnap.session != pause.expectedSession
-                || preExitSnap.connectionEpoch != pause.expectedConnectionEpoch
-                || preExitSnap.authorizationSequence != pause.expectedAuthSequence {
+            // 跨 RPC await 返回后必须再次核对全周期暂停资格（捕获在途 RPC 期间发生的外部显式撤权/禁控/锁屏/换代）。
+            let beforeAttachSnap = session.currentPermitSnapshot
+            let indigoReconnected = resp?.payload["indigoConnected"] == "true"
+            let rsdToken = resp?.payload["rsdSessionToken"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !controlChannelPermanentlyRetired,
+                  let pause = cleanViewOnlyPause,
+                  beforeAttachSnap.session == pause.expectedSession,
+                  beforeAttachSnap.connectionEpoch == pause.expectedConnectionEpoch,
+                  beforeAttachSnap.authorizationSequence == pause.expectedAuthSequence,
+                  let handle = processHandle,
+                  handle.isRunning,
+                  indigoReconnected,
+                  !rsdToken.isEmpty,
+                  let profile = lastVerifiedProfile else {
+                let priorPause = cleanViewOnlyPause
                 cleanViewOnlyPause = nil
-                controlChannelPermanentlyRetired = true
+                pendingControlResumeLock.withLock { $0 = nil }
+                if let priorPause,
+                   (beforeAttachSnap.session != priorPause.expectedSession
+                       || beforeAttachSnap.connectionEpoch != priorPause.expectedConnectionEpoch
+                       || beforeAttachSnap.authorizationSequence != priorPause.expectedAuthSequence) {
+                    controlChannelPermanentlyRetired = true
+                }
+                if case .disabled = beforeAttachSnap.controlState {
+                    continue
+                }
+                if case .fault = beforeAttachSnap.controlState {
+                    continue
+                }
+                let reason = "退出仅投屏后尚未重新建立已核验 Indigo HID 控制通道"
+                let blockedCaps = lastVerifiedProfile.map {
+                    bindingVerifier.buildCapabilities(route: .routeBUnifiedCoreDevice, profile: $0, hasVerifiedBinding: false)
+                }
+                _ = await session.disableControl(
+                    reason: reason,
+                    capabilities: blockedCaps,
+                    controlState: .awaitingBinding(reason: reason)
+                )
+                continue
             }
-        }
-        await session.setViewOnly(false)
-        let key = await session.currentSessionKey()
-        videoStreamStateLock.withLock { state in
-            state.activeSession = key
-        }
-        let resp = try? await sendRPC(
-            method: "set_view_only",
-            parameters: ["viewOnly": "false"],
-            sessionKey: key
-        )
-        guard !isStopped,
-              !videoStreamStateLock.withLock({ $0.interrupted }),
-              !session.currentSnapshot.isViewOnly,
-              session.currentPermitSnapshot.activeConnectionID == nil else {
-            return
-        }
 
-        // 跨 RPC await 返回后必须再次核对全周期暂停资格（捕获在途 RPC 期间发生的外部显式撤权/禁控/锁屏/换代）。
-        let beforeAttachSnap = session.currentPermitSnapshot
-        let indigoReconnected = resp?.payload["indigoConnected"] == "true"
-        let rsdToken = resp?.payload["rsdSessionToken"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !controlChannelPermanentlyRetired,
-              let pause = cleanViewOnlyPause,
-              beforeAttachSnap.session == pause.expectedSession,
-              beforeAttachSnap.connectionEpoch == pause.expectedConnectionEpoch,
-              beforeAttachSnap.authorizationSequence == pause.expectedAuthSequence,
-              let handle = processHandle,
-              handle.isRunning,
-              indigoReconnected,
-              !rsdToken.isEmpty,
-              let profile = lastVerifiedProfile else {
-            let priorPause = cleanViewOnlyPause
-            cleanViewOnlyPause = nil
-            pendingControlResumeLock.withLock { $0 = nil }
-            if let priorPause,
-               (beforeAttachSnap.session != priorPause.expectedSession
-                   || beforeAttachSnap.connectionEpoch != priorPause.expectedConnectionEpoch
-                   || beforeAttachSnap.authorizationSequence != priorPause.expectedAuthSequence) {
-                controlChannelPermanentlyRetired = true
-            }
-            if case .disabled = beforeAttachSnap.controlState {
-                return
-            }
-            if case .fault = beforeAttachSnap.controlState {
-                return
-            }
-            let reason = "退出仅投屏后尚未重新建立已核验 Indigo HID 控制通道"
-            let blockedCaps = lastVerifiedProfile.map {
-                bindingVerifier.buildCapabilities(route: .routeBUnifiedCoreDevice, profile: $0, hasVerifiedBinding: false)
-            }
-            _ = await session.disableControl(
-                reason: reason,
-                capabilities: blockedCaps,
-                controlState: .awaitingBinding(reason: reason)
+            let bindingOutcome = bindingVerifier.verifyRouteBBinding(
+                coreDevice: profile,
+                expectedIdentity: identity,
+                rsdSessionToken: rsdToken,
+                nowNanoseconds: clock.nowNanoseconds()
             )
-            return
-        }
+            guard case .verified(let freshProof) = bindingOutcome else {
+                cleanViewOnlyPause = nil
+                pendingControlResumeLock.withLock { $0 = nil }
+                let reason = "退出仅投屏后同机核对未通过，保持禁控"
+                let blockedCaps = bindingVerifier.buildCapabilities(
+                    route: .routeBUnifiedCoreDevice,
+                    profile: profile,
+                    hasVerifiedBinding: false
+                )
+                _ = await session.disableControl(
+                    reason: reason,
+                    capabilities: blockedCaps,
+                    controlState: .awaitingBinding(reason: reason)
+                )
+                continue
+            }
 
-        let bindingOutcome = bindingVerifier.verifyRouteBBinding(
-            coreDevice: profile,
-            expectedIdentity: identity,
-            rsdSessionToken: rsdToken,
-            nowNanoseconds: clock.nowNanoseconds()
-        )
-        guard case .verified(let freshProof) = bindingOutcome else {
             cleanViewOnlyPause = nil
-            pendingControlResumeLock.withLock { $0 = nil }
-            let reason = "退出仅投屏后同机核对未通过，保持禁控"
-            let blockedCaps = bindingVerifier.buildCapabilities(
+            let caps = bindingVerifier.buildCapabilities(
                 route: .routeBUnifiedCoreDevice,
                 profile: profile,
-                hasVerifiedBinding: false
+                hasVerifiedBinding: true
             )
-            _ = await session.disableControl(
-                reason: reason,
-                capabilities: blockedCaps,
-                controlState: .awaitingBinding(reason: reason)
-            )
-            return
-        }
-
-        cleanViewOnlyPause = nil
-        let caps = bindingVerifier.buildCapabilities(
-            route: .routeBUnifiedCoreDevice,
-            profile: profile,
-            hasVerifiedBinding: true
-        )
-        let freshConn = CoreDeviceControlConnection(handle: handle)
-        guard let newEpoch = session.attachControlConnection(freshConn) else { return }
-        syncedGeoLock.withLock { $0 = nil }
-        let postAttachSnap = session.currentPermitSnapshot
-        // 确认 attachControlConnection 期间未夹杂并发外部撤权。
-        guard postAttachSnap.session == pause.expectedSession,
-              postAttachSnap.connectionEpoch == newEpoch,
-              postAttachSnap.authorizationSequence == pause.expectedAuthSequence &+ 1 else {
-            session.detachControlConnection(allowTrustedCancel: false, reason: "恢复控制期间检测到并发撤权或换代")
-            controlChannelPermanentlyRetired = true
-            return
-        }
-        let proofOK = await session.setBindingProof(
-            freshProof,
-            expectedSession: key,
-            expectedConnectionEpoch: newEpoch
-        )
-        guard proofOK else { return }
-        let preEnableSnap = session.currentPermitSnapshot
-        guard preEnableSnap.session == key,
-              preEnableSnap.connectionEpoch == newEpoch,
-              preEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence else {
-            return
-        }
-        pendingControlResumeLock.withLock {
-            $0 = PendingControlResumeTicket(
-                session: key,
-                connectionEpoch: newEpoch,
-                expectedAuthSequence: postAttachSnap.authorizationSequence,
-                ownerToRestore: pause.ownerToRestore
-            )
-        }
-        let enabled = await session.enableControl(
-            capabilities: caps,
-            expectedSession: key,
-            expectedConnectionEpoch: newEpoch,
-            expectedStateRevision: preEnableSnap.stateRevision
-        )
-        guard enabled else {
-            pendingControlResumeLock.withLock { current in
-                if current?.connectionEpoch == newEpoch { current = nil }
+            let freshConn = CoreDeviceControlConnection(handle: handle)
+            guard let newEpoch = session.attachControlConnection(freshConn) else { continue }
+            syncedGeoLock.withLock { $0 = nil }
+            let postAttachSnap = session.currentPermitSnapshot
+            // 确认 attachControlConnection 期间未夹杂并发外部撤权。
+            guard postAttachSnap.session == pause.expectedSession,
+                  postAttachSnap.connectionEpoch == newEpoch,
+                  postAttachSnap.authorizationSequence == pause.expectedAuthSequence &+ 1 else {
+                session.detachControlConnection(allowTrustedCancel: false, reason: "恢复控制期间检测到并发撤权或换代")
+                controlChannelPermanentlyRetired = true
+                continue
             }
-            return
-        }
-        let afterEnableSnap = session.currentPermitSnapshot
-        if afterEnableSnap.session == key,
-           afterEnableSnap.connectionEpoch == newEpoch,
-           afterEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence {
-            if afterEnableSnap.controlState.isReady {
+            let proofOK = await session.setBindingProof(
+                freshProof,
+                expectedSession: key,
+                expectedConnectionEpoch: newEpoch
+            )
+            guard proofOK else { continue }
+            let preEnableSnap = session.currentPermitSnapshot
+            guard preEnableSnap.session == key,
+                  preEnableSnap.connectionEpoch == newEpoch,
+                  preEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence else {
+                continue
+            }
+            pendingControlResumeLock.withLock {
+                $0 = PendingControlResumeTicket(
+                    session: key,
+                    connectionEpoch: newEpoch,
+                    expectedAuthSequence: postAttachSnap.authorizationSequence,
+                    ownerToRestore: pause.ownerToRestore
+                )
+            }
+            let enabled = await session.enableControl(
+                capabilities: caps,
+                expectedSession: key,
+                expectedConnectionEpoch: newEpoch,
+                expectedStateRevision: preEnableSnap.stateRevision
+            )
+            guard enabled else {
                 pendingControlResumeLock.withLock { current in
                     if current?.connectionEpoch == newEpoch { current = nil }
                 }
-                if !afterEnableSnap.isInputAuthorized && afterEnableSnap.screenLockState.allowsRegularInput {
-                    _ = await session.grantInputAuthorization(
-                        owner: pause.ownerToRestore,
-                        expectedSession: key,
-                        expectedConnectionEpoch: newEpoch,
-                        expectedAuthorizationSequence: postAttachSnap.authorizationSequence
-                    )
-                }
+                continue
             }
-        } else {
-            pendingControlResumeLock.withLock { current in
-                if current?.connectionEpoch == newEpoch { current = nil }
+            let afterEnableSnap = session.currentPermitSnapshot
+            if afterEnableSnap.session == key,
+               afterEnableSnap.connectionEpoch == newEpoch,
+               afterEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence {
+                if afterEnableSnap.controlState.isReady {
+                    pendingControlResumeLock.withLock { current in
+                        if current?.connectionEpoch == newEpoch { current = nil }
+                    }
+                    if !afterEnableSnap.isInputAuthorized && afterEnableSnap.screenLockState.allowsRegularInput {
+                        _ = await session.grantInputAuthorization(
+                            owner: pause.ownerToRestore,
+                            expectedSession: key,
+                            expectedConnectionEpoch: newEpoch,
+                            expectedAuthorizationSequence: postAttachSnap.authorizationSequence
+                        )
+                    }
+                }
+            } else {
+                pendingControlResumeLock.withLock { current in
+                    if current?.connectionEpoch == newEpoch { current = nil }
+                }
             }
         }
     }
@@ -1089,6 +1184,8 @@ public actor CoreDeviceDriver {
     private func handleVideoStreamInterrupted(reason: String) async {
         guard !isStopped else { return }
         cleanViewOnlyPause = nil
+        pendingCleanDetach = nil
+        desiredViewOnly = nil
         controlChannelPermanentlyRetired = true
         pendingControlResumeLock.withLock { $0 = nil }
         frameSlot.setOnFrameAvailable(nil)
@@ -1104,6 +1201,8 @@ public actor CoreDeviceDriver {
     public func stop() async -> CoreDeviceStopReport {
         isStopped = true
         cleanViewOnlyPause = nil
+        pendingCleanDetach = nil
+        desiredViewOnly = nil
         controlChannelPermanentlyRetired = true
         pendingControlResumeLock.withLock { $0 = nil }
         videoStreamStateLock.withLock { $0.interrupted = true }

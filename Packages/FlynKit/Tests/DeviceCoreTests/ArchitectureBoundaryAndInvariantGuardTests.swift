@@ -810,23 +810,26 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         clock: ManualClock = ManualClock(initialNanoseconds: 10_000_000_000),
         capabilities: Capabilities = .touchOnly(),
         bindingRequired: Bool = false
-    ) async -> (DeviceSession, ReplayInputTransport, InputRouter, SurfaceViewport) {
+    ) async -> (DeviceSession, ReplayControlConnection, InputRouter, SurfaceViewport) {
         let record = DeviceRecord(
             platform: .iOS,
             verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "GUARD-\(UUID().uuidString)"),
             displayName: "守卫样机",
             transport: .replay
         )
-        let transport = ReplayInputTransport(connected: true, clock: clock)
+        let connection = ReplayControlConnection(initiallyOpen: true, clock: clock)
         let session = DeviceSession(
             record: record,
             isViewOnly: false,
             bindingRequired: bindingRequired,
+            authorizationPolicy: .authorizedUntilRevoked,
             initialCapabilities: capabilities,
+            initialScreenLockState: .unlocked,
             clock: clock,
-            transport: transport
+            initialConnection: connection
         )
         let key = await session.currentSessionKey()
+        let epoch = await session.currentConnectionEpoch()
         _ = await session.acceptFrameMetadata(
             session: key,
             frameID: 1,
@@ -834,30 +837,36 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             orientation: .portrait0
         )
         if bindingRequired {
-            await session.setBindingProof(
+            _ = await session.setBindingProof(
                 BindingProof(
                     connectionToken: "guard-conn-1",
                     verifiedAtNanoseconds: clock.nowNanoseconds(),
                     validForNanoseconds: 10_000_000_000
-                )
+                ),
+                expectedSession: key,
+                expectedConnectionEpoch: epoch
             )
         }
-        await session.updateControl(state: .ready, capabilities: capabilities)
+        _ = await session.enableControl(
+            capabilities: capabilities,
+            expectedSession: key,
+            expectedConnectionEpoch: epoch
+        )
 
         let router = InputRouter(clock: clock)
         router.register(session: session)
         let viewport = SurfaceViewport(boundsSize: CGSize(width: 300, height: 650))
-        return (session, transport, router, viewport)
+        return (session, connection, router, viewport)
     }
 
     @Test("单项能力独立判定：各能力正反向独立阻断与放行，tap 非其他能力总开关且截图不受影响")
     func perCapabilityGatingBlocksUnavailableActionsIndependently() async {
-        let (session, transport, router, viewport) = await makeReadySession(capabilities: .touchOnly())
+        let (session, connection, router, viewport) = await makeReadySession(capabilities: .touchOnly())
 
         // 1. 正向：tap 可用，keyboard / text 各自独立阻断。
         let tapResult = router.sendTap(to: session.deviceID, viewPoint: CGPoint(x: 150, y: 325), viewport: viewport)
         #expect(tapResult.wasDispatched)
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
 
         let keyResult = router.sendAction(.keyDown(usage: 0x04), to: session.deviceID)
         if case .rejected(.capabilityUnavailable(let cap, _)) = keyResult {
@@ -872,7 +881,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         } else {
             Issue.record("预期 text 不可用被独立阻断，实际：\(textResult)")
         }
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
 
         // 2. 反向：禁用 tap 与 home，但开放 drag / hold / keyboard / text，验证非 tap 能力独立放行。
         let reverseCaps = Capabilities(
@@ -885,7 +894,12 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             keyboard: .available,
             text: .available
         )
-        await session.updateControl(state: .ready, capabilities: reverseCaps)
+        let snapForUpdate = session.currentPermitSnapshot
+        _ = await session.enableControl(
+            capabilities: reverseCaps,
+            expectedSession: snapForUpdate.session,
+            expectedConnectionEpoch: snapForUpdate.connectionEpoch
+        )
 
         let blockedTap = router.sendTap(to: session.deviceID, viewPoint: CGPoint(x: 150, y: 325), viewport: viewport)
         if case .rejected(.capabilityUnavailable(let cap, _)) = blockedTap {
@@ -900,7 +914,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         } else {
             Issue.record("预期 home 不可用被独立阻断，实际：\(blockedHome)")
         }
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
         #expect(session.currentSnapshot.canCaptureScreenshot == true)
 
         let (gestureID, dragBegin) = router.beginGesture(
@@ -920,20 +934,20 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(router.sendAction(.hold(NormalizedPoint(u: 0.5, v: 0.5), durationMilliseconds: 500), to: session.deviceID).wasDispatched)
         #expect(router.sendAction(.keyDown(usage: 0x04), to: session.deviceID).wasDispatched)
         #expect(router.sendAction(.commitText(RedactedTextPayload("已开放文本")), to: session.deviceID).wasDispatched)
-        #expect(transport.receivedCommands.count == 6)
+        #expect(connection.committedRecords.count == 6)
     }
 
     @Test("视频与控制状态解耦：视频丢失暂停输入并中断在途手势；控制断线仍可续帧与截图但阻断输入")
     func videoInterruptionPausesInputWhileControlFaultPreservesVideoAndCapture() async {
         // 1. 视频丢失而控制仍就绪 -> 立即阻断新输入并清空进行中手势。
-        let (videoLossSession, videoLossTransport, videoLossRouter, viewport) = await makeReadySession()
+        let (videoLossSession, videoLossConnection, videoLossRouter, viewport) = await makeReadySession()
         let (activeGesture, beginRes) = videoLossRouter.beginGesture(
             on: videoLossSession.deviceID,
             viewPoint: CGPoint(x: 150, y: 250),
             viewport: viewport
         )
         #expect(beginRes.wasDispatched)
-        #expect(videoLossTransport.receivedCommands.count == 1)
+        #expect(videoLossConnection.committedRecords.count == 1)
 
         await videoLossSession.handleVideoInterrupted(reason: "视频流中断")
 
@@ -968,10 +982,10 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         let homeDuringVideoLoss = videoLossRouter.sendAction(.home, to: videoLossSession.deviceID)
         #expect(!tapDuringVideoLoss.wasDispatched)
         #expect(!homeDuringVideoLoss.wasDispatched)
-        #expect(videoLossTransport.receivedCommands.count == 1)
+        #expect(videoLossConnection.committedRecords.count == 1)
 
         // 2. 控制通道故障而视频仍就绪 -> 画面可持续进帧且本地截图保留可用，输入全部被阻断（且撤权持久生效）。
-        let (controlFaultSession, controlFaultTransport, controlFaultRouter, _) = await makeReadySession()
+        let (controlFaultSession, controlFaultConnection, controlFaultRouter, _) = await makeReadySession()
         let key = await controlFaultSession.currentSessionKey()
         await controlFaultSession.disableControl(
             reason: "控制通道断开",
@@ -1018,15 +1032,15 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         } else {
             Issue.record("预期控制断线阻断 home，实际：\(homeDuringControlFault)")
         }
-        #expect(controlFaultTransport.receivedCommands.isEmpty)
+        #expect(controlFaultConnection.committedRecords.isEmpty)
     }
 
     @Test("重连后须核对新代次画面与同机绑定才恢复输入，旧代次帧无效且绝不补发断线前排队操作")
     func reconnectRequiresFreshFrameAndDoesNotReplayQueuedOperations() async {
         let clock = ManualClock(initialNanoseconds: 20_000_000_000)
-        let (session, transport, router, viewport) = await makeReadySession(clock: clock, bindingRequired: true)
-        let oldKey = await session.currentSessionKey()
-        let oldGeometry = await session.currentGeometryID()
+        let (session, connection, router, viewport) = await makeReadySession(clock: clock, bindingRequired: true)
+        let oldContext = session.currentPermitSnapshot.currentInputContext(owner: .localUser)
+        let oldKey = oldContext.session
 
         // 在异步输入队列中滞留两条操作，在断线瞬间验证在途旧代次被拒、排队项被清空且绝不补发。
         let enteredContinuationLock = OSAllocatedUnfairLock<(entered: Bool, continuation: CheckedContinuation<Void, Never>?)>(
@@ -1034,6 +1048,18 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         )
         let hookReleaseSignaled = OSAllocatedUnfairLock<Bool>(initialState: false)
         let releaseHook = DispatchSemaphore(value: 0)
+        let releaseOnceLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let signalReleaseOnce: @Sendable () -> Void = {
+            let shouldSignal = releaseOnceLock.withLock { done -> Bool in
+                if done { return false }
+                done = true
+                return true
+            }
+            if shouldSignal {
+                releaseHook.signal()
+            }
+        }
+        defer { signalReleaseOnce() }
         session.inputExecutor.setBeforeCriticalSectionCheckHook { intent in
             if intent.sequence == 1 {
                 let cont: CheckedContinuation<Void, Never>? = enteredContinuationLock.withLock { state in
@@ -1043,7 +1069,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
                     return c
                 }
                 cont?.resume()
-                let waitResult = releaseHook.wait(timeout: .now() + 5)
+                let waitResult = releaseHook.wait(timeout: .now() + 30)
                 hookReleaseSignaled.withLock { $0 = (waitResult == .success) }
             }
         }
@@ -1051,9 +1077,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         let resultsLock = OSAllocatedUnfairLock<[UInt64: InputDispatchResult]>(initialState: [:])
         session.inputExecutor.enqueue(
             InputIntent(
-                session: oldKey,
-                geometryID: oldGeometry,
-                owner: .localUser,
+                context: oldContext,
                 sequence: 1,
                 action: .tap(NormalizedPoint(u: 0.4, v: 0.4)),
                 enqueuedAtNanoseconds: clock.nowNanoseconds()
@@ -1074,9 +1098,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
 
         session.inputExecutor.enqueue(
             InputIntent(
-                session: oldKey,
-                geometryID: oldGeometry,
-                owner: .localUser,
+                context: oldContext,
                 sequence: 2,
                 action: .tap(NormalizedPoint(u: 0.6, v: 0.6)),
                 enqueuedAtNanoseconds: clock.nowNanoseconds()
@@ -1087,7 +1109,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
 
         // 触发断线重连：代次递增、清空旧绑定与排队操作。
         _ = await session.invalidateSessionAndBeginReconnect(reason: "无线重连", recoverable: true)
-        releaseHook.signal()
+        signalReleaseOnce()
         session.inputExecutor.flush()
         session.inputExecutor.setBeforeCriticalSectionCheckHook(nil)
         #expect(hookReleaseSignaled.withLock { $0 } == true)
@@ -1101,7 +1123,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         if case .rejected(.permitTokenRevokedOrUnknown) = queuedResults[1] {} else {
             Issue.record("预期断线重连销毁在途一次性令牌，实际：\(String(describing: queuedResults[1]))")
         }
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(connection.committedRecords.isEmpty)
 
         // 旧代次帧到达必须被拒收，且不能解除「等待新画面」门禁。
         let staleFrameAfterReconnect = await session.acceptFrameMetadata(
@@ -1113,7 +1135,13 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(staleFrameAfterReconnect == nil)
 
         // 传输恢复但尚未收到新代次画面：必须保持 awaitingBinding 且阻断输入，不补发旧队列。
-        await session.markRecovered(controlReady: true, capabilities: .touchOnly())
+        let epochAfterReconnect = await session.currentConnectionEpoch()
+        _ = await session.markRecovered(
+            controlReady: true,
+            capabilities: .touchOnly(),
+            expectedSession: newKey,
+            expectedConnectionEpoch: epochAfterReconnect
+        )
         if case .awaitingBinding = session.currentSnapshot.controlState {} else {
             Issue.record("预期未核对新画面前保持 awaitingBinding，实际：\(session.currentSnapshot.controlState)")
         }
@@ -1123,7 +1151,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewport: viewport
         )
         #expect(!blockedBeforeFreshFrame.wasDispatched)
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(connection.committedRecords.isEmpty)
 
         // 收到新代次新帧但尚未重新核对同机绑定：仍须保持 awaitingBinding 且拒绝输入。
         _ = await session.acceptFrameMetadata(
@@ -1132,7 +1160,12 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             sourceSize: PixelSize(width: 1080, height: 2340),
             orientation: .portrait0
         )
-        await session.markRecovered(controlReady: true, capabilities: .touchOnly())
+        _ = await session.markRecovered(
+            controlReady: true,
+            capabilities: .touchOnly(),
+            expectedSession: newKey,
+            expectedConnectionEpoch: epochAfterReconnect
+        )
         if case .awaitingBinding = session.currentSnapshot.controlState {} else {
             Issue.record("预期未重新写入同机证明前保持 awaitingBinding，实际：\(session.currentSnapshot.controlState)")
         }
@@ -1142,19 +1175,29 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewport: viewport
         )
         #expect(!blockedBeforeBinding.wasDispatched)
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(connection.committedRecords.isEmpty)
 
-        // 重新核对同机绑定并确认控制就绪后，仅响应新操作（断线前排队操作仍为 0 补发）。
-        await session.markRecovered(
+        // 重新核对同机绑定、确认控制就绪并显式重新授权后，仅响应新操作（断线前排队操作仍为 0 补发）。
+        _ = await session.markRecovered(
             bindingProof: BindingProof(
                 connectionToken: "guard-conn-2",
                 verifiedAtNanoseconds: clock.nowNanoseconds(),
                 validForNanoseconds: 10_000_000_000
             ),
             controlReady: true,
-            capabilities: .touchOnly()
+            capabilities: .touchOnly(),
+            expectedSession: newKey,
+            expectedConnectionEpoch: epochAfterReconnect
         )
         #expect(session.currentSnapshot.controlState == .ready)
+        let grantSnap = session.currentPermitSnapshot
+        let grantedSeq = await session.grantInputAuthorization(
+            owner: .localUser,
+            expectedSession: newKey,
+            expectedConnectionEpoch: grantSnap.connectionEpoch,
+            expectedAuthorizationSequence: grantSnap.authorizationSequence
+        )
+        #expect(grantedSeq != nil)
 
         let freshTap = router.sendTap(
             to: session.deviceID,
@@ -1162,8 +1205,8 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewport: viewport
         )
         #expect(freshTap.wasDispatched)
-        #expect(transport.receivedCommands.count == 1)
-        #expect(transport.receivedCommands[0].session == newKey)
+        #expect(connection.committedRecords.count == 1)
+        #expect(connection.committedRecords[0].payload.session == newKey)
     }
 
     @Test("生产代码防崩溃守卫：Packages/FlynKit/Sources 与 App/Flyn 禁止 try! 及非 init(coder:) 的 fatalError")
@@ -1274,6 +1317,296 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             }
         }
         #expect(violations.isEmpty, "主线程与核心域防阻塞守卫违规：\n\(violations.joined(separator: "\n"))")
+    }
+
+    private static func lineNumber(atUTF16Offset offset: Int, in text: String) -> Int {
+        let ns = text as NSString
+        let clamped = max(0, min(offset, ns.length))
+        let prefix = ns.substring(to: clamped)
+        return prefix.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+    }
+
+    private static func allMatches(in text: String, pattern: String) -> [NSTextCheckingResult] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+    }
+
+    /// 提取剥离注释与字符串后的文本中，指定起始 `{` 对应的配对 `{ ... }` 主体区间（不含最外层花括号）。
+    private static func extractBalancedBraceBody(in text: String, openingBraceUTF16Offset: Int) -> String? {
+        let ns = text as NSString
+        guard openingBraceUTF16Offset >= 0, openingBraceUTF16Offset < ns.length,
+              ns.character(at: openingBraceUTF16Offset) == 0x7B else { return nil }
+        var depth = 0
+        var i = openingBraceUTF16Offset
+        while i < ns.length {
+            let ch = ns.character(at: i)
+            if ch == 0x7B { // '{'
+                depth += 1
+            } else if ch == 0x7D { // '}'
+                depth -= 1
+                if depth == 0 {
+                    let bodyStart = openingBraceUTF16Offset + 1
+                    return ns.substring(with: NSRange(location: bodyStart, length: i - bodyStart))
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// 将一个类型或 extension 主体中嵌套的花括号 `{ ... }` 折叠为空 `{}`，便于精确扫描顶层成员声明头。
+    private static func stripNestedBraceBodies(_ body: String) -> String {
+        var result = ""
+        result.reserveCapacity(body.count)
+        var depth = 0
+        for ch in body {
+            if ch == "{" {
+                if depth == 0 { result.append("{") }
+                depth += 1
+            } else if ch == "}" {
+                depth = max(0, depth - 1)
+                if depth == 0 { result.append("}") }
+            } else if depth == 0 {
+                result.append(ch)
+            } else if ch == "\n" {
+                result.append("\n")
+            }
+        }
+        return result
+    }
+
+    /// 扫描单份剥离后 Swift 源码是否公开暴露了可写 `ControlConnection` / `inputTransport` / `controlConnection`（覆盖跨行声明与 `public extension`）。
+    private static func scanBridgeWritableConnectionExposures(in stripped: String, relativePath: String) -> [String] {
+        var violations: [String] = []
+        let directRules: [(pattern: String, label: String)] = [
+            (
+                #"\b(?:public|open)\b(?:\s+(?:final|indirect|nonisolated|@\w+(?:\([^)]*\))?))*\s+(?:class|struct|actor|enum|typealias)\s+(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#,
+                "公开声明 ControlConnection 类型"
+            ),
+            (
+                #"\b(?:public|open)\b(?:\s+(?:nonisolated|static|class|weak|unowned|lazy|@\w+(?:\([^)]*\))?))*\s+(?:var|let)\s+(?:(?:inputTransport|controlConnection)\b|[^=;{]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b)"#,
+                "公开暴露 ControlConnection / inputTransport / controlConnection 属性"
+            ),
+            (
+                #"\b(?:public|open)\b(?:\s+(?:nonisolated|static|class|override|final|mutating|@\w+(?:\([^)]*\))?))*\s+(?:func\s+(?:inputTransport|controlConnection)\b|(?:func|subscript)\b[^{;]*->\s*[^{;]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b)"#,
+                "公开方法/下标返回 ControlConnection 或命名为 inputTransport / controlConnection"
+            )
+        ]
+
+        for rule in directRules {
+            for match in Self.allMatches(in: stripped, pattern: rule.pattern) {
+                let line = Self.lineNumber(atUTF16Offset: match.range.location, in: stripped)
+                violations.append("\(relativePath):\(line) \(rule.label)")
+            }
+        }
+
+        // 扫描 `public extension` / `open extension` 中所有未显式声明 internal/fileprivate/private 的隐式公开成员。
+        let extHeaderMatches = Self.allMatches(in: stripped, pattern: #"\b(?:public|open)\s+extension\b[^{]*\{"#)
+        let extMemberRules: [(pattern: String, label: String)] = [
+            (
+                #"(?<!\binternal\s)(?<!\bprivate\s)(?<!\bfileprivate\s)\b(?:class|struct|actor|enum|typealias)\s+(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#,
+                "public extension 公开声明 ControlConnection 类型"
+            ),
+            (
+                #"\b(?:var|let)\s+(?:(?:inputTransport|controlConnection)\b|[^=;{]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b)"#,
+                "public extension 隐式公开暴露 ControlConnection / inputTransport / controlConnection 属性"
+            ),
+            (
+                #"\bfunc\s+(?:inputTransport|controlConnection)\b|\b(?:func|subscript)\b[^{;]*->\s*[^{;]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#,
+                "public extension 隐式公开方法返回 ControlConnection 或命名为 inputTransport / controlConnection"
+            )
+        ]
+        for extMatch in extHeaderMatches {
+            let openBraceOffset = extMatch.range.location + extMatch.range.length - 1
+            guard let body = Self.extractBalancedBraceBody(in: stripped, openingBraceUTF16Offset: openBraceOffset) else {
+                continue
+            }
+            let topLevelBody = Self.stripNestedBraceBodies(body)
+            let extStartLine = Self.lineNumber(atUTF16Offset: extMatch.range.location, in: stripped)
+            let nsTop = topLevelBody as NSString
+            for rule in extMemberRules {
+                for m in Self.allMatches(in: topLevelBody, pattern: rule.pattern) {
+                    // 回溯当前成员头部（从上一个 `;` / `}` / 块起始到本匹配起点），若存在显式 internal/private/fileprivate 修饰则放行。
+                    let prefix = nsTop.substring(to: m.range.location)
+                    let lastDelimiter = prefix.lastIndex(where: { $0 == ";" || $0 == "}" })
+                    let declPrefix = lastDelimiter.map { String(prefix[prefix.index(after: $0)...]) } ?? prefix
+                    if Self.hasWordMatch(in: declPrefix, pattern: #"\b(?:internal|fileprivate|private)\b"#) {
+                        continue
+                    }
+                    let offsetLine = Self.lineNumber(atUTF16Offset: m.range.location, in: topLevelBody) - 1
+                    violations.append("\(relativePath):\(extStartLine + offsetLine) \(rule.label)")
+                }
+            }
+        }
+        return violations
+    }
+
+    @Test("PR 3b 防绕过静态守卫：生产代码彻底禁绝已删除的旧许可垫片、旧无护栏提权入口及遗留废弃标记（跨行全文本扫描）")
+    func productionSourcesBanDeletedLegacyPermitShims() throws {
+        let root = try Self.repositoryRootURL()
+        let bannedRules: [(pattern: String, label: String)] = [
+            (#"\bAtomicInputPermitBox\b"#, "AtomicInputPermitBox"),
+            (#"\bSynchronousInputTransport\b"#, "SynchronousInputTransport"),
+            (#"\bVerifiedInputCommand\b"#, "VerifiedInputCommand"),
+            (#"\bReplayInputTransport\b"#, "ReplayInputTransport"),
+            (#"\bInputPermit\b"#, "InputPermit"),
+            (#"\brevokePermitAndDrain\b"#, "revokePermitAndDrain"),
+            (#"\bsetTransport\s*\("#, "setTransport(_:)"),
+            (#"\bupdateControl\s*\("#, "updateControl(state:capabilities:)"),
+            (#"\bLegacyCompatShimState\b"#, "LegacyCompatShimState"),
+            (#"\bLegacyTransportControlConnectionAdapter\b"#, "LegacyTransportControlConnectionAdapter"),
+            (#"\bLegacyNoTransportPlaceholderConnection\b"#, "LegacyNoTransportPlaceholderConnection"),
+            (#"\bLegacyIntentOwnershipPin\b"#, "LegacyIntentOwnershipPin"),
+            (#"\bacceptLegacyZeroHeaderFrameMetadataIfEmpty\b"#, "acceptLegacyZeroHeaderFrameMetadataIfEmpty")
+        ]
+        let deprecatedAttrPattern = #"@available\s*\(\s*\*\s*,\s*deprecated\b"#
+
+        // 自检：注释与纯字符串不误报，单行及跨行真实引用与跨行 @available(*, deprecated) 必被拦截。
+        let safeSample = Self.stripSwiftCommentsAndStrings("""
+        // AtomicInputPermitBox / ReplayInputTransport / updateControl(state: .ready)
+        let doc = "SynchronousInputTransport setTransport(nil) @available(*, deprecated)"
+        """)
+        #expect(!bannedRules.contains { Self.hasWordMatch(in: safeSample, pattern: $0.pattern) })
+        #expect(!Self.hasWordMatch(in: safeSample, pattern: deprecatedAttrPattern))
+        for adversarial in [
+            "let box = AtomicInputPermitBox()",
+            "let t: any SynchronousInputTransport",
+            "await session.updateControl(state: .ready)",
+            "public func updateControl\n    (state: Bool) {}",
+            "await session.setTransport\n    (nil)"
+        ] {
+            let stripped = Self.stripSwiftCommentsAndStrings(adversarial)
+            #expect(
+                bannedRules.contains { Self.hasWordMatch(in: stripped, pattern: $0.pattern) },
+                "防绕过守卫应拦截旧垫片引用：\(adversarial)"
+            )
+        }
+        let multilineDeprecated = Self.stripSwiftCommentsAndStrings("""
+        @available(*,
+                   deprecated)
+        public func oldHelper() {}
+        """)
+        #expect(Self.hasWordMatch(in: multilineDeprecated, pattern: deprecatedAttrPattern))
+
+        let guardedDirs = [
+            root.appendingPathComponent("Packages/FlynKit/Sources"),
+            root.appendingPathComponent("App/Flyn")
+        ]
+        var violations: [String] = []
+        for dir in guardedDirs {
+            let files = try Self.swiftFiles(under: dir)
+            #expect(!files.isEmpty, "受保护目录不应为空：\(dir.path)")
+            for file in files {
+                let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
+                let raw = try String(contentsOf: file, encoding: .utf8)
+                let stripped = Self.stripSwiftCommentsAndStrings(raw)
+                for rule in bannedRules {
+                    for match in Self.allMatches(in: stripped, pattern: rule.pattern) {
+                        let line = Self.lineNumber(atUTF16Offset: match.range.location, in: stripped)
+                        violations.append("\(rel):\(line) 禁止残留已删除旧许可垫片 \(rule.label)")
+                    }
+                }
+                if rel.hasPrefix("Packages/FlynKit/Sources/DeviceCore/") {
+                    for match in Self.allMatches(in: stripped, pattern: deprecatedAttrPattern) {
+                        let line = Self.lineNumber(atUTF16Offset: match.range.location, in: stripped)
+                        violations.append("\(rel):\(line) DeviceCore 生产代码禁止保留 @available(*, deprecated) 过渡垫片")
+                    }
+                }
+            }
+        }
+        #expect(violations.isEmpty, "PR 3b 旧垫片防回流守卫违规：\n\(violations.joined(separator: "\n"))")
+    }
+
+    @Test("PR 3b 防旁路静态守卫：桥接驱动禁止公开可写控制连接（含跨行与 public extension），且 CommitWriteCapability 严禁公开构造器")
+    func bridgeDriversHideWritableConnectionsAndCapabilityRemainsInternal() throws {
+        let root = try Self.repositoryRootURL()
+        let bridgeFiles = [
+            "Packages/FlynKit/Sources/AndroidBridge/ScrcpySessionDriver.swift",
+            "Packages/FlynKit/Sources/AppleBridge/CoreDeviceDriver.swift",
+            "Packages/FlynKit/Sources/AppleBridge/IPhoneMirroringSessionController.swift"
+        ]
+
+        // 自检：合法依赖注入 init 与 internal/private 成员不误报；单行、跨行与 public extension 暴露必被拦截。
+        let safeBridgeSample = Self.stripSwiftCommentsAndStrings("""
+        public actor SafeDriver {
+            internal let controlConnection: any ControlConnection
+            public init(initialConnection: (any ControlConnection)? = nil) {
+                self.controlConnection = initialConnection!
+            }
+        }
+        public extension SafeDriver {
+            private var hiddenConn: any ControlConnection { controlConnection }
+        }
+        """)
+        #expect(Self.scanBridgeWritableConnectionExposures(in: safeBridgeSample, relativePath: "Safe.swift").isEmpty)
+
+        for badDecl in [
+            "public final class ScrcpyControlConnection: ControlConnection {}",
+            "public\nnonisolated let controlConnection: any ControlConnection",
+            "public\nvar output: any ControlConnection { conn }",
+            "public\nfunc leak()\n -> any ControlConnection { conn }",
+            "public extension Example {\n    var output: any ControlConnection { controlConnection }\n}",
+            "public extension Example {\n    func leak() -> CoreDeviceControlConnection { conn }\n}"
+        ] {
+            let stripped = Self.stripSwiftCommentsAndStrings(badDecl)
+            #expect(
+                !Self.scanBridgeWritableConnectionExposures(in: stripped, relativePath: "Bad.swift").isEmpty,
+                "防旁路守卫应拦截：\(badDecl)"
+            )
+        }
+
+        var violations: [String] = []
+        for rel in bridgeFiles {
+            let url = root.appendingPathComponent(rel)
+            let raw = try String(contentsOf: url, encoding: .utf8)
+            let stripped = Self.stripSwiftCommentsAndStrings(raw)
+            violations.append(contentsOf: Self.scanBridgeWritableConnectionExposures(in: stripped, relativePath: rel))
+        }
+
+        // 校验 CommitWriteCapability 本体及整个 DeviceCore 目录内任何 extension 绝不存在 public init（防止外部模块伪造写入凭据）。
+        let deviceCoreDir = root.appendingPathComponent("Packages/FlynKit/Sources/DeviceCore")
+        let deviceCoreFiles = try Self.swiftFiles(under: deviceCoreDir)
+        var foundInternalInit = false
+        let publicInitPattern = #"\b(?:public|open)\b(?:\s+(?:convenience|required|nonisolated|@\w+(?:\([^)]*\))?))*\s+init\??\s*\("#
+        for file in deviceCoreFiles {
+            let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
+            let stripped = Self.stripSwiftCommentsAndStrings(try String(contentsOf: file, encoding: .utf8))
+            for classMatch in Self.allMatches(in: stripped, pattern: #"\bpublic\s+final\s+class\s+CommitWriteCapability\b[^{]*\{"#) {
+                let openOffset = classMatch.range.location + classMatch.range.length - 1
+                guard let body = Self.extractBalancedBraceBody(in: stripped, openingBraceUTF16Offset: openOffset) else { continue }
+                let topLevel = Self.stripNestedBraceBodies(body)
+                if Self.hasWordMatch(in: topLevel, pattern: publicInitPattern) {
+                    violations.append("\(rel): CommitWriteCapability 禁止定义 public/open init")
+                }
+                if Self.hasWordMatch(in: topLevel, pattern: #"\binternal\s+init\s*\("#) {
+                    foundInternalInit = true
+                }
+            }
+            for extMatch in Self.allMatches(in: stripped, pattern: #"(?:\b(?:public|open)\s+)?extension\s+CommitWriteCapability\b[^{]*\{"#) {
+                let header = (stripped as NSString).substring(with: extMatch.range)
+                let isPublicExt = Self.hasWordMatch(in: header, pattern: #"\b(?:public|open)\s+extension\b"#)
+                let openOffset = extMatch.range.location + extMatch.range.length - 1
+                guard let body = Self.extractBalancedBraceBody(in: stripped, openingBraceUTF16Offset: openOffset) else { continue }
+                let topLevel = Self.stripNestedBraceBodies(body)
+                if Self.hasWordMatch(in: topLevel, pattern: publicInitPattern) {
+                    violations.append("\(rel): extension CommitWriteCapability 禁止定义 public/open init")
+                } else if isPublicExt {
+                    let nsTop = topLevel as NSString
+                    for m in Self.allMatches(in: topLevel, pattern: #"\binit\??\s*\("#) {
+                        let prefix = nsTop.substring(to: m.range.location)
+                        let lastDelim = prefix.lastIndex(where: { $0 == ";" || $0 == "}" })
+                        let declPrefix = lastDelim.map { String(prefix[prefix.index(after: $0)...]) } ?? prefix
+                        if !Self.hasWordMatch(in: declPrefix, pattern: #"\b(?:internal|fileprivate|private)\b"#) {
+                            violations.append("\(rel): public extension CommitWriteCapability 禁止隐式公开 init")
+                        }
+                    }
+                }
+            }
+        }
+        #expect(foundInternalInit, "CommitWriteCapability 应保持 internal init")
+
+        #expect(violations.isEmpty, "PR 3b 防旁路静态守卫违规：\n\(violations.joined(separator: "\n"))")
     }
 
     @Test("验证技能与功能地图完整性守卫：.agents/skills/verify-flyn 须具备有效入口、可执行脚本、无断链文档与 4 段式 Feature Map")

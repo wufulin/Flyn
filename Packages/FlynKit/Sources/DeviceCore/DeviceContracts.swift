@@ -778,30 +778,6 @@ public enum InputAction: Sendable, Equatable, Hashable {
     }
 }
 
-/// PR 2 过渡期废弃旧版 `InputIntent(session:...)` 一次性不可重置归属盒（PR 3b 随旧构造器一并移除）：
-/// 归属状态直接挂在原始旧 `InputIntent` 共享的不可重置引用盒上，所有值拷贝共享同一首次归属，
-/// 既零全局淘汰边界（即使提交百万条其他意图永不淘汰，彻底阻断 R4 P0-1），又随 `InputIntent` 销毁自动释放零泄漏。
-@available(*, deprecated, message: "PR 3b 随旧版 InputIntent(session:...) 一并移除")
-internal final class LegacyIntentOwnershipPin: @unchecked Sendable {
-    struct Binding: Sendable, Equatable {
-        let stateMachineInstanceID: UUID
-        let connectionEpoch: UInt64
-        let authorizationSequence: UInt64
-    }
-
-    private let lock = OSAllocatedUnfairLock<Binding?>(initialState: nil)
-
-    func pinOnce(_ candidate: Binding) -> Binding {
-        lock.withLock { existing in
-            if let existing {
-                return existing
-            }
-            existing = candidate
-            return candidate
-        }
-    }
-}
-
 /// 输入意图：由界面层或路由器在操作产生瞬间构造，钉死不可变 `InputContext` 并携带唯一 `intentID`。
 public struct InputIntent: Sendable, Equatable {
     public let intentID: UUID
@@ -811,33 +787,12 @@ public struct InputIntent: Sendable, Equatable {
     public let action: InputAction
     public let enqueuedAtNanoseconds: UInt64
 
-    /// PR 2 过渡期标记：仅当通过旧兼容构造器未显式钉死连接纪元或授权序号时记录（PR 3b 随旧构造器删除）。
-    internal let hasExplicitConnectionEpoch: Bool
-    internal let hasExplicitAuthorizationSequence: Bool
-    @available(*, deprecated, message: "PR 3b 随旧版 InputIntent(session:...) 一并移除")
-    internal let legacyOwnershipPin: LegacyIntentOwnershipPin?
-
-    public static func == (lhs: InputIntent, rhs: InputIntent) -> Bool {
-        lhs.intentID == rhs.intentID
-            && lhs.context == rhs.context
-            && lhs.gestureID == rhs.gestureID
-            && lhs.sequence == rhs.sequence
-            && lhs.action == rhs.action
-            && lhs.enqueuedAtNanoseconds == rhs.enqueuedAtNanoseconds
-            && lhs.hasExplicitConnectionEpoch == rhs.hasExplicitConnectionEpoch
-            && lhs.hasExplicitAuthorizationSequence == rhs.hasExplicitAuthorizationSequence
-    }
-
     public var session: SessionKey { context.session }
     public var geometryID: UInt64 { context.geometryID }
     public var owner: InputOwner { context.owner }
     public var expectedBinding: SurfaceBindingKey? { context.binding }
-    public var authorizationSequence: UInt64? {
-        hasExplicitAuthorizationSequence ? context.authorizationSequence : nil
-    }
-    public var connectionEpoch: UInt64? {
-        hasExplicitConnectionEpoch ? context.connectionEpoch : nil
-    }
+    public var authorizationSequence: UInt64 { context.authorizationSequence }
+    public var connectionEpoch: UInt64 { context.connectionEpoch }
 
     /// 规范构造器：在操作产生瞬间钉死完整不可变 `InputContext`（含会话代次、连接纪元与授权序号）。
     public init(
@@ -854,68 +809,6 @@ public struct InputIntent: Sendable, Equatable {
         self.sequence = sequence
         self.action = action
         self.enqueuedAtNanoseconds = enqueuedAtNanoseconds
-        self.hasExplicitConnectionEpoch = true
-        self.hasExplicitAuthorizationSequence = true
-        self.legacyOwnershipPin = nil
-    }
-
-    @available(*, deprecated, message: "PR 3b 将移除；请使用携带完整不可变 InputContext 的 init(intentID:context:gestureID:sequence:action:enqueuedAtNanoseconds:)")
-    public init(
-        session: SessionKey,
-        geometryID: UInt64,
-        owner: InputOwner,
-        gestureID: UUID? = nil,
-        sequence: UInt64,
-        action: InputAction,
-        enqueuedAtNanoseconds: UInt64,
-        expectedBinding: SurfaceBindingKey? = nil,
-        authorizationSequence: UInt64? = nil
-    ) {
-        self.intentID = UUID()
-        self.context = InputContext(
-            deviceID: session.deviceID,
-            session: session,
-            connectionEpoch: 0,
-            authorizationSequence: authorizationSequence ?? 0,
-            geometryID: geometryID,
-            owner: owner,
-            binding: expectedBinding
-        )
-        self.gestureID = gestureID
-        self.sequence = sequence
-        self.action = action
-        self.enqueuedAtNanoseconds = enqueuedAtNanoseconds
-        self.hasExplicitConnectionEpoch = false
-        self.hasExplicitAuthorizationSequence = (authorizationSequence != nil)
-        self.legacyOwnershipPin = LegacyIntentOwnershipPin()
-    }
-
-    @available(*, deprecated, message: "PR 3b 将移除；仅用于旧版无 InputContext 的兼容意图入口")
-    internal func withResolvedLegacyContext(
-        stateMachineInstanceID resolvedInstanceID: UUID,
-        connectionEpoch resolvedEpoch: UInt64,
-        authorizationSequence resolvedAuth: UInt64
-    ) -> InputIntent {
-        guard !hasExplicitConnectionEpoch || !hasExplicitAuthorizationSequence else {
-            return self
-        }
-        return InputIntent(
-            intentID: intentID,
-            context: InputContext(
-                deviceID: context.deviceID,
-                stateMachineInstanceID: resolvedInstanceID,
-                session: context.session,
-                connectionEpoch: hasExplicitConnectionEpoch ? context.connectionEpoch : resolvedEpoch,
-                authorizationSequence: hasExplicitAuthorizationSequence ? context.authorizationSequence : resolvedAuth,
-                geometryID: context.geometryID,
-                owner: context.owner,
-                binding: context.binding
-            ),
-            gestureID: gestureID,
-            sequence: sequence,
-            action: action,
-            enqueuedAtNanoseconds: enqueuedAtNanoseconds
-        )
     }
 }
 
@@ -1007,72 +900,6 @@ public enum InputDispatchResult: Sendable, Equatable {
     public var isDeliveryUnknown: Bool {
         if case .deliveryUnknown = self { return true }
         return false
-    }
-}
-
-/// 旧版输入许可快照类型（PR 2 保留作极薄兼容投影，PR 3b 彻底移除）。
-@available(*, deprecated, message: "PR 3b 将移除；请改用 DevicePermitStateMachine 与 PermitStateSnapshot")
-public struct InputPermit: Sendable, Equatable {
-    public let session: SessionKey
-    public let platform: DevicePlatform
-    public let isViewOnly: Bool
-    public let videoReady: Bool
-    public let controlState: ControlState
-    public let geometryID: UInt64
-    public let sourceSize: PixelSize
-    public let orientation: VideoOrientation
-    public let activeCrop: NormalizedRect
-    public let capabilities: Capabilities
-    public let bindingRequired: Bool
-    public let bindingProof: BindingProof?
-    public let activeOwner: InputOwner?
-    public let requiresExplicitAuthorization: Bool
-    public let isInputAuthorized: Bool
-    public let authorizationSequence: UInt64
-    public let requiresPresentationEvidence: Bool
-    public let expectedSurfaceBinding: SurfaceBindingKey?
-    public let activePresentation: PresentationReceipt?
-
-    public init(
-        session: SessionKey,
-        platform: DevicePlatform,
-        isViewOnly: Bool,
-        videoReady: Bool,
-        controlState: ControlState,
-        geometryID: UInt64,
-        sourceSize: PixelSize,
-        orientation: VideoOrientation,
-        activeCrop: NormalizedRect,
-        capabilities: Capabilities,
-        bindingRequired: Bool,
-        bindingProof: BindingProof?,
-        activeOwner: InputOwner?,
-        requiresExplicitAuthorization: Bool = false,
-        isInputAuthorized: Bool = true,
-        authorizationSequence: UInt64 = 1,
-        requiresPresentationEvidence: Bool = false,
-        expectedSurfaceBinding: SurfaceBindingKey? = nil,
-        activePresentation: PresentationReceipt? = nil
-    ) {
-        self.session = session
-        self.platform = platform
-        self.isViewOnly = isViewOnly
-        self.videoReady = videoReady
-        self.controlState = controlState
-        self.geometryID = geometryID
-        self.sourceSize = sourceSize
-        self.orientation = orientation
-        self.activeCrop = activeCrop
-        self.capabilities = capabilities
-        self.bindingRequired = bindingRequired
-        self.bindingProof = bindingProof
-        self.activeOwner = activeOwner
-        self.requiresExplicitAuthorization = requiresExplicitAuthorization
-        self.isInputAuthorized = isInputAuthorized
-        self.authorizationSequence = authorizationSequence
-        self.requiresPresentationEvidence = requiresPresentationEvidence
-        self.expectedSurfaceBinding = expectedSurfaceBinding
-        self.activePresentation = activePresentation
     }
 }
 

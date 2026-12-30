@@ -690,6 +690,7 @@ public final class AndroidUsbCastingCoordinator {
                     record: record,
                     isViewOnly: true,
                     bindingRequired: false,
+                    authorizationPolicy: .explicitGrantRequired,
                     initialCapabilities: .viewOnly(reason: "Android USB 视频投屏会话"),
                     initialTier: .control,
                     clock: clock

@@ -110,7 +110,7 @@ struct FLYN006Round7PolishTests {
         coordinator.dispatchWindowMoveOrResize(deviceID: devA.id, isResize: false, manualFrame: draggedFrameA)
         await coordinator.drainPendingEvents()
         #expect(controller.manualDeviceFrames[devA.id] == draggedFrameA)
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(controller.deviceA.committedRecords.count == 0)
 
         // 2. 开关 Option、开关显名、切换活动窗口：绝不能改变 DesktopWindowLayoutSignature，A 保持手动位置
         coordinator.dispatchWindowActivated(.console)
@@ -136,7 +136,7 @@ struct FLYN006Round7PolishTests {
         let retiledLayout = controller.computeDesktopLayout(screenVisibleRect: screenRect)
         let retiledFrameA = try #require(retiledLayout.deviceWindows.first(where: { $0.deviceID == devA.id })).windowFrame
         #expect(retiledFrameA == defaultFrameA, "重按「平铺」后 A 必须规整回默认平铺位置")
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(controller.deviceA.committedRecords.count == 0)
     }
 
     @Test("② 底部短签指针/锁 SF Symbol 存在性、控制台状态文案去歧义与三路合成帧有效尺寸验证")

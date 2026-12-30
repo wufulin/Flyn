@@ -81,12 +81,12 @@ struct FLYN007ReworkCounterexampleTests {
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center, clickCount: 2)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center, clickCount: 3)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(ctrl.deviceA.committedRecords.count == 0)
 
         // 2. 下一次独立点击（clickCount=1）+ 后续正常快速连击（clickCount=2）：均应生效，累计 2 次。
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center, clickCount: 1)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center, clickCount: 2)
-        #expect(devA.transport.receivedCommands.count == 2)
+        #expect(ctrl.deviceA.committedRecords.count == 2)
 
         // 3. 切换到未选 B，执行真实双击含第 2 击拖动抬起：B 收包必须为 0。
         await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center, clickCount: 1)
@@ -94,11 +94,11 @@ struct FLYN007ReworkCounterexampleTests {
         _ = ctrl.pointerDragged(in: .main, surfaceID: rig.surfaceB, deviceID: devB.id, viewPoint: CGPoint(x: 230, y: 360), viewport: rig.viewport)
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceB, deviceID: devB.id, viewPoint: CGPoint(x: 230, y: 360), viewport: rig.viewport)
         #expect(ctrl.globalInputTargetID == devB.id)
-        #expect(devB.transport.receivedCommands.count == 0)
+        #expect(ctrl.deviceB.committedRecords.count == 0)
 
         // 4. 独立下一击 B：B 收包恰为 1。
         await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center, clickCount: 1)
-        #expect(devB.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceB.committedRecords.count == 1)
     }
 
     @Test("反例 [P0-2 / Muse ③] 按住期间缩放变更必须取消旧手势且收包为 0")
@@ -112,7 +112,7 @@ struct FLYN007ReworkCounterexampleTests {
 
         // 首击选中 A。
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center, clickCount: 1)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 按下进入 armed。
         let down = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport, clickCount: 1)
@@ -124,7 +124,7 @@ struct FLYN007ReworkCounterexampleTests {
         // 随后以新视口抬起：必须取消旧手势且收包为 0。
         let zoomedViewport = SurfaceViewport(boundsSize: rig.viewport.boundsSize, zoomScale: 1.25)
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: zoomedViewport)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
     }
 
     @Test("反例 [Muse ②] 单机 A 后方向键/列表切 B、右键放大另一台先撤权并清旧凭据、总览进单机 Esc 还原总览")
@@ -273,13 +273,13 @@ struct FLYN007ReworkCounterexampleTests {
 
         #expect(outcomes == ["down:selected", "up:selected"])
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 下一次独立点击 A（down + up 连续派发）必须严格按序完成且不漏发：恰 +1！
         coordinator.dispatchPointerDown(payloadA)
         coordinator.dispatchPointerUp(payloadA)
         await coordinator.drainPendingEvents()
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
 
         // 场景 B（3 种抢占撤权源）：未选 B 按下在授权点挂起，分别在挂起期间触发：
         // (1) 应用失焦 (2) 切副窗 (3) 打开弹层 -> 放行后均严禁复活授权，收包严格 0！
@@ -341,7 +341,7 @@ struct FLYN007ReworkCounterexampleTests {
 
             #expect(ctrl.globalInputTargetID == nil, "\(label) 放行后严禁复活 B 授权")
             #expect(devB.session.currentSnapshot.isInputAuthorized == false, "\(label) B 会话授权必须保持撤销")
-            #expect(devB.transport.receivedCommands.isEmpty, "\(label) B 实际收包必须为 0")
+            #expect(ctrl.deviceB.committedRecords.isEmpty, "\(label) B 实际收包必须为 0")
 
             restore()
             await coordinator.drainPendingEvents()
@@ -416,7 +416,7 @@ struct FLYN007ReworkCounterexampleTests {
         #expect(await rig.present(devA.id, binding: newKey) == true)
         coordinator.dispatchPointerUp(payloadNew)
         await coordinator.drainPendingEvents()
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
     }
 
     // MARK: - 8. P1-2：授权与撤权并发防复活 + 双向 10 轮真正并发屏障与逐笔序号断言
@@ -471,7 +471,7 @@ struct FLYN007ReworkCounterexampleTests {
             #expect(seenAuthSequences.insert(authSeq).inserted)
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
-            let beforeCount = devA.transport.receivedCommands.count
+            let beforeCount = ctrl.deviceA.committedRecords.count
 
             let entered = DispatchSemaphore(value: 0)
             let release = DispatchSemaphore(value: 0)
@@ -536,7 +536,7 @@ struct FLYN007ReworkCounterexampleTests {
             )
             #expect(devA.session.inputExecutor.dispatchSynchronously(moveIntent).wasDispatched == false)
             #expect(devA.session.inputExecutor.dispatchSynchronously(upIntent).wasDispatched == false)
-            #expect(devA.transport.receivedCommands.count == beforeCount)
+            #expect(ctrl.deviceA.committedRecords.count == beforeCount)
         }
 
         // 方向二（10 轮）：首笔 touchDown 先收包 -> 并发线程落地撤权 -> 释放屏障后发同手势 move/up ->
@@ -757,7 +757,7 @@ struct FLYN007ReworkCounterexampleTests {
             Issue.record("弹层打开期间点击画布必须被阻断，得到 \(downDuringModal)")
         }
         _ = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
         #expect(await ctrl.handleShortcut(.toggleSolo, focus: .canvas) == .ignoredForFocusedControl)
         #expect(await ctrl.handleShortcut(.layoutOverview, focus: .canvas) == .ignoredForFocusedControl)
 

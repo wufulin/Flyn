@@ -185,7 +185,7 @@ struct FLYN006Round6RegressionTests {
             newScale: Double(size80.width / baseW)
         )
         await coordinator.drainPendingEvents()
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(controller.deviceA.committedRecords.count == 0)
         #expect(controller.windowState(for: winA).zoomScale == 1.0)
         try assertExactFillAndCornerAccuracy(videoSize: video80, zoomScale: controller.windowState(for: winA).zoomScale, label: "80%-shrink")
 
@@ -205,7 +205,7 @@ struct FLYN006Round6RegressionTests {
             newScale: Double(size105.width / baseW)
         )
         await coordinator.drainPendingEvents()
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(controller.deviceA.committedRecords.count == 0)
         #expect(controller.windowState(for: winA).zoomScale == 1.0)
         try assertExactFillAndCornerAccuracy(videoSize: video105, zoomScale: controller.windowState(for: winA).zoomScale, label: "105%-enlarge")
 
@@ -228,7 +228,7 @@ struct FLYN006Round6RegressionTests {
         await coordinator.drainPendingEvents()
         #expect(controller.windowState(for: winA).zoomScale == 1.0)
         try assertExactFillAndCornerAccuracy(videoSize: video80, zoomScale: controller.windowState(for: winA).zoomScale, label: "80%-after-zoomReset")
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(controller.deviceA.committedRecords.count == 0)
     }
 
     @Test("③ 手动拖离并缩放设备窗后，反复开关 Option/显名绝不回位，外部 HUD 严格避让所有实窗实时 frame，显式切模式才重排")

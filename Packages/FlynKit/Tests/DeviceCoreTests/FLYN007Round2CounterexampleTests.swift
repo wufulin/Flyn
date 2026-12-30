@@ -160,7 +160,7 @@ struct FLYN007Round2CounterexampleTests {
         if case .armedForInput(devA.id, _) = down1 {} else { Issue.record("A 应处于 armed，实际 \(down1)") }
         await ctrl.simulateDisconnect(deviceID: devB.id)
         let up1 = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
-        #expect(devA.transport.receivedCommands.count == 1, "B 断线期间 A 原位抬起必须恰收 1，实际 up=\(up1), count=\(devA.transport.receivedCommands.count)")
+        #expect(ctrl.deviceA.committedRecords.count == 1, "B 断线期间 A 原位抬起必须恰收 1，实际 up=\(up1), count=\(ctrl.deviceA.committedRecords.count)")
         #expect(ctrl.globalInputTargetID == devA.id)
         #expect(devA.session.currentSnapshot.session == aSessionBefore)
         #expect(devA.session.currentSnapshot.latestFrame?.geometryID == aGeoBefore)
@@ -169,18 +169,18 @@ struct FLYN007Round2CounterexampleTests {
         _ = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
         _ = await ctrl.simulateRecover(deviceID: devB.id)
         let up2 = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
-        #expect(devA.transport.receivedCommands.count == 2, "B 恢复期间 A 原位抬起必须累计 2，实际 up=\(up2), count=\(devA.transport.receivedCommands.count)")
+        #expect(ctrl.deviceA.committedRecords.count == 2, "B 恢复期间 A 原位抬起必须累计 2，实际 up=\(up2), count=\(ctrl.deviceA.committedRecords.count)")
         #expect(ctrl.globalInputTargetID == devA.id)
 
         // 3) A 按下武装期间，仅 B 旋转 90° -> A 原位抬起必累计 3！
         _ = await ctrl.pointerDown(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
         _ = await ctrl.rotateDevice(devB.id)
         let up3 = ctrl.pointerUp(in: .main, surfaceID: rig.surfaceA, deviceID: devA.id, viewPoint: center, viewport: rig.viewport)
-        #expect(devA.transport.receivedCommands.count == 3, "B 旋转期间 A 原位抬起必须累计 3，实际 up=\(up3), count=\(devA.transport.receivedCommands.count)")
+        #expect(ctrl.deviceA.committedRecords.count == 3, "B 旋转期间 A 原位抬起必须累计 3，实际 up=\(up3), count=\(ctrl.deviceA.committedRecords.count)")
         #expect(ctrl.globalInputTargetID == devA.id)
         #expect(devA.session.currentSnapshot.session == aSessionBefore)
         #expect(devA.session.currentSnapshot.latestFrame?.geometryID == aGeoBefore)
-        #expect(devB.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceB.committedRecords.isEmpty)
     }
 
     // MARK: - 3. 反例 ②B：快速 A→B→A SwiftUI 合并刷新同槽重绑
@@ -225,9 +225,9 @@ struct FLYN007Round2CounterexampleTests {
 
         await rig.click(window: .main, surface: soloSurfaceID, deviceID: devA.id, at: center)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
         await rig.click(window: .main, surface: soloSurfaceID, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
     }
 
     // MARK: - 4. 反例 ③：Option 坐标框全 13 档零交集 + 显隐 Option 0 pt 位移
@@ -382,7 +382,7 @@ struct FLYN007Round2CounterexampleTests {
                 coordinator.dispatchZoomAdjusted(delta: 0.25, in: .main)
                 await coordinator.drainPendingEvents()
 
-                #expect(devA.transport.receivedCommands.isEmpty, "[\(scenario.rawValue)] 缩放变更前入队的旧视口点击必须 0 发送")
+                #expect(ctrl.deviceA.committedRecords.isEmpty, "[\(scenario.rawValue)] 缩放变更前入队的旧视口点击必须 0 发送")
                 continue
             }
 
@@ -418,7 +418,7 @@ struct FLYN007Round2CounterexampleTests {
 
             await coordinator.drainPendingEvents()
             #expect(ctrl.globalInputTargetID == nil, "[\(scenario.rawValue)] 抢占后队列内旧点击不得复活授权")
-            #expect(devB.transport.receivedCommands.isEmpty, "[\(scenario.rawValue)] 抢占后队列内旧点击必须 0 补发，实际=\(devB.transport.receivedCommands.count)")
+            #expect(ctrl.deviceB.committedRecords.isEmpty, "[\(scenario.rawValue)] 抢占后队列内旧点击必须 0 补发，实际=\(ctrl.deviceB.committedRecords.count)")
         }
 
         // 补充验证：主→副→主 & 失焦→重聚焦 快速来回后，旧滞留点击仍 0 补发；而之后新入队的合法选择+点击必须正常 +1！
@@ -444,7 +444,7 @@ struct FLYN007Round2CounterexampleTests {
         coordinator.dispatchWindowActivated(.main)
         await coordinator.drainPendingEvents()
         #expect(ctrl.globalInputTargetID == nil, "主→副→主快速来回后，旧滞留点击不得复活授权")
-        #expect(devB.transport.receivedCommands.isEmpty, "主→副→主快速来回后，旧滞留点击必须 0 补发")
+        #expect(ctrl.deviceB.committedRecords.isEmpty, "主→副→主快速来回后，旧滞留点击必须 0 补发")
 
         // 撤权与恢复就绪后的合法新操作不得被吞：先首击选 B（0 发），再独立点击 B（恰 +1）。
         coordinator.dispatchPointerDown(pB)
@@ -459,7 +459,7 @@ struct FLYN007Round2CounterexampleTests {
         coordinator.dispatchApplicationActiveChanged(true)
         await coordinator.drainPendingEvents()
         #expect(ctrl.globalInputTargetID == nil)
-        #expect(devB.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceB.committedRecords.count == 1)
 
         // 合法选择 A 后，A 队列中排入点击同时仅 B 模拟断线 -> 精准作用域失效绝不误清 A 的有效点击！
         let pA = OfflineWorkspaceEventCoordinator.PointerPayload(
@@ -479,7 +479,7 @@ struct FLYN007Round2CounterexampleTests {
         coordinator.dispatchPointerUp(pA)
         coordinator.dispatchSimulateDisconnect(deviceID: devB.id)
         await coordinator.drainPendingEvents()
-        #expect(ctrl.deviceA.transport.receivedCommands.count == 1, "仅 B 断线绝不得误清 A 队列中的合法点击")
+        #expect(ctrl.deviceA.committedRecords.count == 1, "仅 B 断线绝不得误清 A 队列中的合法点击")
     }
 
     // MARK: - 7. Trace Probe 2 [P1-R2-2]：双向 C 跨窗迁移挂起期间新窗口绑定不得被抹除
@@ -500,7 +500,7 @@ struct FLYN007Round2CounterexampleTests {
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
         let aGenBefore = devA.session.currentSnapshot.session.generation
         let bGenBefore = devB.session.currentSnapshot.session.generation
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
 
         // 方向 1：关副窗（.secondary -> .main），在 closeSecondaryWindow 的 await 挂起窗口内，主窗立即建立新绑定！
         let closeTask = Task { @MainActor in
@@ -533,7 +533,7 @@ struct FLYN007Round2CounterexampleTests {
         // A/B 代次与计数零中断，C 全程永久只读。
         #expect(devA.session.currentSnapshot.session.generation == aGenBefore)
         #expect(devB.session.currentSnapshot.session.generation == bGenBefore)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
         #expect(devC.isPermanentlyViewOnly == true)
         #expect(devC.session.currentSnapshot.isViewOnly == true)
     }
@@ -601,10 +601,10 @@ struct FLYN007Round2CounterexampleTests {
         let center = CGPoint(x: 200, y: 320)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
-        #expect(devA.transport.receivedCommands.last?.geometryID == producerTargetGeo)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
+        #expect(ctrl.deviceA.committedRecords.last?.payload.geometryID == producerTargetGeo)
     }
 
     // MARK: - 9. Trace [P2-R2-4]：UI 快照单调性（旧授权快照绝不覆盖更新的同步撤权快照）
@@ -616,7 +616,7 @@ struct FLYN007Round2CounterexampleTests {
         await rig.bindAndPresentAll()
         let devA = rig.controller.deviceA
 
-        // 确定性注入：在 grantInputAuthorization 释放 permitBox 锁之后、写 snapshotLock 之前，
+        // 确定性注入：在 grantInputAuthorization 释放 permitStateMachine 锁之后、写 snapshotLock 之前，
         // 同步执行 revokeAuthorizationSynchronously（推进 authorizationSequence 且置 isInputAuthorized = false）。
         let hookState = OSAllocatedUnfairLock(initialState: (didInject: false, revokedSeq: UInt64(0)))
         devA.session.setBeforePublishSnapshotHook {

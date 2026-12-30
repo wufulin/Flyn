@@ -23,6 +23,8 @@ final class LocalReplayProducer: @unchecked Sendable {
         var isViewOnly: Bool
         var isFrozenDisconnected: Bool
         var session: SessionKey
+        var controlConnection: ReplayControlConnection
+        var archivedTapCount: Int = 0
         var frameID: UInt64 = 0
         var geometryID: UInt64 = 1
         var formatGeneration: UInt64 = 1
@@ -30,7 +32,6 @@ final class LocalReplayProducer: @unchecked Sendable {
 
     let deviceID: UUID
     let frameSlot: LatestFrameSlot
-    let controlConnection: ReplayControlConnection
 
     private let queue: DispatchQueue
     private let clock: any MonotonicClock
@@ -54,7 +55,6 @@ final class LocalReplayProducer: @unchecked Sendable {
     ) {
         self.deviceID = deviceID
         self.frameSlot = frameSlot
-        self.controlConnection = controlConnection
         self.clock = clock
         self.onFrameProduced = onFrameProduced
         self.queue = DispatchQueue(label: "com.flyn.replay.producer.\(deviceID.uuidString)", qos: .userInitiated)
@@ -67,7 +67,8 @@ final class LocalReplayProducer: @unchecked Sendable {
                 orientation: orientation,
                 isViewOnly: isViewOnly,
                 isFrozenDisconnected: false,
-                session: initialSession
+                session: initialSession,
+                controlConnection: controlConnection
             )
         )
     }
@@ -100,6 +101,7 @@ final class LocalReplayProducer: @unchecked Sendable {
         isViewOnly: Bool? = nil,
         isFrozenDisconnected: Bool? = nil,
         geometryID: UInt64? = nil,
+        controlConnection: ReplayControlConnection? = nil,
         renderImmediately: Bool = true
     ) {
         configLock.withLock { cfg in
@@ -119,11 +121,31 @@ final class LocalReplayProducer: @unchecked Sendable {
             if let geometryID {
                 cfg.geometryID = geometryID
             }
+            if let controlConnection, controlConnection.connectionID != cfg.controlConnection.connectionID {
+                let priorTaps = cfg.controlConnection.committedRecords.filter {
+                    if case .tap = $0.payload.action { return true }
+                    return false
+                }.count
+                cfg.archivedTapCount &+= priorTaps
+                cfg.controlConnection = controlConnection
+            }
         }
         if renderImmediately {
             queue.async { [weak self] in
                 self?.produceOneFrame(forceEvenWhenFrozen: false)
             }
+        }
+    }
+
+    func updateControlConnection(_ newConnection: ReplayControlConnection) {
+        configLock.withLock { cfg in
+            guard newConnection.connectionID != cfg.controlConnection.connectionID else { return }
+            let priorTaps = cfg.controlConnection.committedRecords.filter {
+                if case .tap = $0.payload.action { return true }
+                return false
+            }.count
+            cfg.archivedTapCount &+= priorTaps
+            cfg.controlConnection = newConnection
         }
     }
 
@@ -147,7 +169,8 @@ final class LocalReplayProducer: @unchecked Sendable {
         }
         guard let current else { return }
 
-        let tapCount = controlConnection.committedRecords.filter {
+        let activeConnection = current.controlConnection
+        let tapCount = current.archivedTapCount + activeConnection.committedRecords.filter {
             if case .tap = $0.payload.action { return true }
             return false
         }.count
@@ -158,10 +181,10 @@ final class LocalReplayProducer: @unchecked Sendable {
             sourceSize: current.sourceSize,
             frameIndex: current.frameID,
             accentIndex: current.watermarkID == "WM-B"
-                ? (controlConnection.activeColorIndex + 2) % 6
-                : (current.watermarkID == "WM-C" ? 3 : controlConnection.activeColorIndex),
+                ? (activeConnection.activeColorIndex + 2) % 6
+                : (current.watermarkID == "WM-C" ? 3 : activeConnection.activeColorIndex),
             isViewOnly: current.isViewOnly,
-            echoes: current.isViewOnly ? [] : controlConnection.recentEchoes,
+            echoes: current.isViewOnly ? [] : activeConnection.recentEchoes,
             watermarkID: current.watermarkID,
             tapCount: current.isViewOnly ? 0 : tapCount,
             sessionGeneration: current.session.generation,
@@ -216,7 +239,7 @@ struct ManagedDeviceEntry: Identifiable {
     let frameSlot: LatestFrameSlot
     let producer: LocalReplayProducer?
     let mirroringController: IPhoneMirroringSessionController?
-    let controlConnection: ReplayControlConnection
+    var controlConnection: ReplayControlConnection
     let nativeSize: PixelSize
     let isPermanentlyViewOnly: Bool
     var snapshot: SessionSnapshot
@@ -582,10 +605,11 @@ final class WorkspaceViewModel {
                     } else if let liveOrientation = snapshot.latestFrame?.orientation, liveOrientation.isKnown {
                         self.devices[idx].orientation = liveOrientation
                     }
-                    self.devices[idx].receivedTapCount = self.devices[idx].controlConnection.committedRecords.filter {
-                        if case .tap = $0.payload.action { return true }
-                        return false
-                    }.count
+                    self.devices[idx].receivedTapCount = self.controller.devices.first(where: { $0.id == id })?.receivedTapCount
+                        ?? self.devices[idx].controlConnection.committedRecords.filter {
+                            if case .tap = $0.payload.action { return true }
+                            return false
+                        }.count
                     let currentDisplaySize = snapshot.latestFrame?.displayContentPixelSize
                     let currentOrientation = self.devices[idx].orientation
                     if self.devices[idx].mirroringController != nil,
@@ -798,10 +822,11 @@ final class WorkspaceViewModel {
 
     private func refreshEntryCounterAndFrame(deviceID: UUID) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return }
-        devices[idx].receivedTapCount = devices[idx].controlConnection.committedRecords.filter {
-            if case .tap = $0.payload.action { return true }
-            return false
-        }.count
+        devices[idx].receivedTapCount = controller.devices.first(where: { $0.id == deviceID })?.receivedTapCount
+            ?? devices[idx].controlConnection.committedRecords.filter {
+                if case .tap = $0.payload.action { return true }
+                return false
+            }.count
         devices[idx].producer?.triggerImmediateRefresh()
     }
 
@@ -1036,11 +1061,13 @@ final class WorkspaceViewModel {
         case .disconnectedFrozen:
             coordinator.dispatchSimulateRecover(deviceID: deviceID) { [weak self] frame in
                 guard let self, let frame else { return }
+                let latestConn = self.controller.device(withID: deviceID)?.controlConnection
                 entry.frameSlot.setFrozenForDisconnect(false)
                 entry.producer?.update(
                     session: frame.session,
                     isFrozenDisconnected: false,
                     geometryID: frame.geometryID,
+                    controlConnection: latestConn,
                     renderImmediately: true
                 )
                 self.syncPublishedStateFromController()
@@ -1170,6 +1197,8 @@ final class WorkspaceViewModel {
                 existing.orientation = dev.orientation
                 existing.recoveryPhase = dev.recoveryPhase
                 existing.surfaceRebindEpoch = controller.surfaceRebindEpoch(for: dev.id)
+                existing.controlConnection = dev.controlConnection
+                existing.producer?.updateControlConnection(dev.controlConnection)
                 existing.snapshot = dev.session.currentSnapshot
                 existing.receivedTapCount = dev.receivedTapCount
                 existing.isWindowOpen = controller.isDeviceWindowOpen(dev.id)

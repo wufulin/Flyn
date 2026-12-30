@@ -1725,6 +1725,204 @@ struct IPhoneMirroringClientIntegrationTests {
             #expect(surfaceProbe.observeVisibleOutputWithoutRedraw().detectedSession == .sessionB)
         }
     }
+
+    @Test("PR #36 P2-2 离屏回归：LocalReplayProducer 恢复换连后从新 ReplayControlConnection 读取点击、色相与回显")
+    @MainActor
+    func localReplayProducerSwapsControlConnectionOnRecoveryAndRendersNewTapEchoes() async throws {
+        let clock = ManualClock(initialNanoseconds: 50_000_000_000)
+        let controller = OfflineWorkspaceController(
+            runtimeMode: .offlineDemo,
+            sideEffectGateway: OfflineZeroSideEffectGateway(),
+            clock: clock
+        )
+        await controller.bootstrapSessions(produceInitialMetadata: true)
+        let devB = controller.deviceB
+        let oldConn = devB.controlConnection
+        let surfaceB = UUID()
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 400, height: 640))
+        let bindingB = await controller.bindSurface(
+            windowID: .main,
+            surfaceID: surfaceB,
+            bindingGeneration: 1,
+            deviceID: devB.id
+        )
+
+        let slot = LatestFrameSlot(deviceID: devB.id)
+        let producer = LocalReplayProducer(
+            deviceID: devB.id,
+            title: devB.displayName,
+            subtitle: devB.subtitle,
+            watermarkID: devB.watermarkID,
+            sourceSize: PixelSize(width: 320, height: 640),
+            orientation: .portrait0,
+            isViewOnly: false,
+            initialSession: devB.session.currentSnapshot.session,
+            frameSlot: slot,
+            controlConnection: oldConn,
+            clock: clock
+        )
+        defer { producer.stop() }
+
+        // 负对照：故意保留旧连接的 LocalReplayProducer（用于排除时钟/帧序号动画带来的全帧差异假阳性）。
+        let staleSlot = LatestFrameSlot(deviceID: devB.id)
+        let staleProducer = LocalReplayProducer(
+            deviceID: devB.id,
+            title: devB.displayName,
+            subtitle: devB.subtitle,
+            watermarkID: devB.watermarkID,
+            sourceSize: PixelSize(width: 320, height: 640),
+            orientation: .portrait0,
+            isViewOnly: false,
+            initialSession: devB.session.currentSnapshot.session,
+            frameSlot: staleSlot,
+            controlConnection: oldConn,
+            clock: clock
+        )
+        defer { staleProducer.stop() }
+
+        func readPixelDigest(_ pb: CVPixelBuffer) -> Data {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let height = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return Data() }
+            return Data(bytes: base, count: height * bpr)
+        }
+
+        func countDifferingPixels(
+            _ lhs: CVPixelBuffer,
+            _ rhs: CVPixelBuffer,
+            xRange: Range<Int>,
+            yRange: Range<Int>
+        ) -> Int {
+            CVPixelBufferLockBaseAddress(lhs, .readOnly)
+            CVPixelBufferLockBaseAddress(rhs, .readOnly)
+            defer {
+                CVPixelBufferUnlockBaseAddress(rhs, .readOnly)
+                CVPixelBufferUnlockBaseAddress(lhs, .readOnly)
+            }
+            guard let p1 = CVPixelBufferGetBaseAddress(lhs)?.assumingMemoryBound(to: UInt8.self),
+                  let p2 = CVPixelBufferGetBaseAddress(rhs)?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            let bpr1 = CVPixelBufferGetBytesPerRow(lhs)
+            let bpr2 = CVPixelBufferGetBytesPerRow(rhs)
+            var diff = 0
+            for y in yRange {
+                let row1 = p1.advanced(by: y * bpr1)
+                let row2 = p2.advanced(by: y * bpr2)
+                for x in xRange {
+                    let off = x * 4
+                    if row1[off] != row2[off]
+                        || row1[off + 1] != row2[off + 1]
+                        || row1[off + 2] != row2[off + 2]
+                        || row1[off + 3] != row2[off + 3] {
+                        diff += 1
+                    }
+                }
+            }
+            return diff
+        }
+
+        // 1. 呈现首帧、选中 B 并拖动中途掉线（关闭受污染旧连接）。
+        let initialFrame = try #require(devB.session.currentSnapshot.latestFrame)
+        clock.advance(seconds: 0.005)
+        #expect(await controller.receivePresentationReceipt(PresentationReceipt(
+            binding: bindingB,
+            session: initialFrame.session,
+            frameID: initialFrame.frameID,
+            geometryID: initialFrame.geometryID,
+            generatedAtNanoseconds: initialFrame.receivedAtNanoseconds,
+            presentedAtNanoseconds: clock.nowNanoseconds()
+        )))
+        let center = CGPoint(x: 200, y: 320)
+        await controller.activateWindow(.main)
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerUp(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerDragged(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: CGPoint(x: 215, y: 340), viewport: viewport)
+        await controller.simulateDisconnect(deviceID: devB.id)
+        #expect(oldConn.isOpen == false)
+
+        // 2. 恢复并更换新控制连接，仅更新生产 producer（负对照 staleProducer 保持旧连接），同帧号生产点击前基线帧。
+        let recoveredFrame = try #require(await controller.simulateRecover(deviceID: devB.id, produceMetadataFrame: true))
+        let newConn = controller.deviceB.controlConnection
+        #expect(newConn.connectionID != oldConn.connectionID)
+        clock.advance(seconds: 0.005)
+        #expect(await controller.receivePresentationReceipt(PresentationReceipt(
+            binding: bindingB,
+            session: recoveredFrame.session,
+            frameID: recoveredFrame.frameID,
+            geometryID: recoveredFrame.geometryID,
+            generatedAtNanoseconds: recoveredFrame.receivedAtNanoseconds,
+            presentedAtNanoseconds: clock.nowNanoseconds()
+        )))
+        producer.update(
+            session: recoveredFrame.session,
+            isFrozenDisconnected: false,
+            geometryID: recoveredFrame.geometryID,
+            controlConnection: newConn,
+            renderImmediately: true
+        )
+        staleProducer.update(
+            session: recoveredFrame.session,
+            isFrozenDisconnected: false,
+            geometryID: recoveredFrame.geometryID,
+            renderImmediately: true
+        )
+        for _ in 0..<40 {
+            if slot.readLatest()?.snapshot.session == recoveredFrame.session
+                && staleSlot.readLatest()?.snapshot.session == recoveredFrame.session { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let beforeTapFrame = try #require(slot.readLatest())
+        let beforeStaleFrame = try #require(staleSlot.readLatest())
+        #expect(beforeTapFrame.snapshot.frameID == beforeStaleFrame.snapshot.frameID)
+
+        // 3. 在新连接上执行点按（旧连接 0 新增，新连接写入回显并推进 activeColorIndex），
+        //    同帧号对比：仅更新后的 producer 在点击中心区与回显标签区发生显著像素变化，负对照旧连接在点击中心区严格为 0 像素变化。
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerUp(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerUp(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        #expect(newConn.committedRecords.count == 1)
+        #expect(newConn.recentEchoes.count == 1)
+        #expect(newConn.activeColorIndex == 1)
+
+        let targetFrameID = beforeTapFrame.snapshot.frameID + 1
+        producer.triggerImmediateRefresh()
+        staleProducer.triggerImmediateRefresh()
+        for _ in 0..<40 {
+            if (slot.readLatest()?.snapshot.frameID ?? 0) >= targetFrameID
+                && (staleSlot.readLatest()?.snapshot.frameID ?? 0) >= targetFrameID { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let afterTapFrame = try #require(slot.readLatest())
+        let afterStaleFrame = try #require(staleSlot.readLatest())
+        #expect(afterTapFrame.snapshot.frameID == afterStaleFrame.snapshot.frameID)
+
+        // 点击中心区域（320×640 中央 120×120 框）：负对照旧连接严格 0 像素变化，换连后 producer 必须有显著回显绘制变化。
+        let tapCenterDiffUpdated = countDifferingPixels(
+            beforeTapFrame.pixelBuffer,
+            afterTapFrame.pixelBuffer,
+            xRange: 100..<220,
+            yRange: 260..<380
+        )
+        let tapCenterDiffStale = countDifferingPixels(
+            beforeStaleFrame.pixelBuffer,
+            afterStaleFrame.pixelBuffer,
+            xRange: 100..<220,
+            yRange: 260..<380
+        )
+        let sameFrameUpdatedVsStaleFullDiff = countDifferingPixels(
+            afterTapFrame.pixelBuffer,
+            afterStaleFrame.pixelBuffer,
+            xRange: 0..<320,
+            yRange: 0..<640
+        )
+        #expect(tapCenterDiffStale == 0, "负对照旧连接在点击中心区应为 0 像素变化，实际 \(tapCenterDiffStale)")
+        #expect(tapCenterDiffUpdated >= 200, "换连后点击中心区应绘制触控回显，实际仅变化 \(tapCenterDiffUpdated) 像素")
+        #expect(sameFrameUpdatedVsStaleFullDiff >= 1000, "同帧号下新连接与旧连接整帧差异应包含回显与色相变化，实际 \(sameFrameUpdatedVsStaleFullDiff) 像素")
+        #expect(readPixelDigest(afterTapFrame.pixelBuffer) != readPixelDigest(afterStaleFrame.pixelBuffer))
+    }
 }
 
 /// 可控在途上屏探针：绑定离屏 `MTKView`（零桌面弹窗、零焦点抢占）并走生产 `MetalVideoRenderer.submitDisplayDraw` 路径，
