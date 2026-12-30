@@ -660,22 +660,44 @@ struct AndroidControlledInputOfflineTests {
             Issue.record("预期仅包含 1 条 DOWN")
         }
 
-        // 恢复可控态挂载全新的不可重绑定控制连接：在新连接核对到真实新帧前必须拒绝输入，收到新帧后自动恢复授权并测滑动中途撤权（第 3 步前切仅投屏）。
+        // 活跃长按期间不可信切仅投屏后，底层 controlFD 存在未闭合 DOWN 已被污染，严禁在同一驱动上借 setViewOnly(false) 复用写出 DOWN->DOWN->UP。
         await driver.setViewOnly(false)
-        #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+        #expect(driver.isControlConnected == false)
         #expect(mockServer.pushVideoChunk(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 33_333, isConfig: false, isKeyframe: true, payload: key)))
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(driver.isControlConnected == false)
+        #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+        #expect(mockServer.snapshotControlBytes().count == 32)
+        _ = await driver.stop()
+
+        // 另建全新控制会话验证滑动中途撤权（第 3 步前切仅投屏），同样不泄漏后续 MOVE 或 UP 且退役污染通道。
+        let ledgerURL2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-android-mid-revoke-swipe-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL2.deletingLastPathComponent()) }
+        let mockServer2 = MockControlledScrcpyServer()
+        let supervisor2 = ProcessSupervisor(ledgerURL: ledgerURL2, backend: mockServer2.makeBackend(initialStream: stream))
+        let identity2 = DeviceIdentityToken(verifiedIdentifier: "MOCK-PMW110-REVOKE-SWIPE")
+        let record2 = DeviceRecord(platform: .android, verifiedIdentity: identity2, displayName: "PMW110-Swipe", transport: .usb)
+        let driver2 = ScrcpySessionDriver(
+            record: record2,
+            identity: identity2,
+            isViewOnly: false,
+            configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
+            supervisor: supervisor2,
+            adbExecutor: ControlledMockAdbExecutor(),
+            initialScreenLockState: .unlocked
+        )
+        _ = try await driver2.start()
         for _ in 0..<40 {
-            let permit = driver.session.currentPermitSnapshot
-            if permit.controlState.isReady && permit.isInputAuthorized { break }
+            if driver2.frameSlot.readLatest() != nil { break }
             try? await Task.sleep(for: .milliseconds(25))
         }
-        #expect(driver.session.currentPermitSnapshot.controlState.isReady)
-        #expect(driver.session.currentPermitSnapshot.isInputAuthorized)
-        mockServer.resetControlBytes()
+        router.register(session: driver2.session)
         let stepCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
         let swipeRes = try await AndroidControlSequencer.performSwipe(
             router: router,
-            deviceID: record.id,
+            deviceID: record2.id,
             from: CGPoint(x: 248, y: 800),
             to: CGPoint(x: 248, y: 200),
             viewport: viewport,
@@ -687,7 +709,7 @@ struct AndroidControlledInputOfflineTests {
                 return c
             }
             if current == 3 {
-                await driver.setViewOnly(true)
+                await driver2.setViewOnly(true)
             }
         }
         #expect(swipeRes.downResult.wasDispatched == true)
@@ -698,11 +720,11 @@ struct AndroidControlledInputOfflineTests {
         #expect(!swipeRes.moveResults[2].wasDispatched)
 
         try? await Task.sleep(for: .milliseconds(30))
-        let swipeMsgs = try ScrcpyControlDecoder.decodeAll(mockServer.snapshotControlBytes())
+        let swipeMsgs = try ScrcpyControlDecoder.decodeAll(mockServer2.snapshotControlBytes())
         // 仅含 1 DOWN + 2 MOVE = 3 条，无后续 MOVE 或 UP。
         #expect(swipeMsgs.count == 3)
 
-        _ = await driver.stop()
+        _ = await driver2.stop()
     }
 
     @Test("流中旋转（竖屏 496×1080 ↔ 横屏 1080×496）：自动取消在途手势、递增几何代次并切换坐标系")
@@ -1615,6 +1637,80 @@ struct AndroidControlledInputOfflineTests {
             #expect(mockServer.snapshotControlBytes().isEmpty)
             _ = await driver.stop()
         }
+
+        // 场景 E（Round 2 P0-A）：进入仅投屏期间执行外部 revokeInputAuthorization 或 disableControl，退出仅投屏 + 新帧严禁恢复授权
+        for disableInsteadOfRevoke in [false, true] {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-r2-p0a-\(disableInsteadOfRevoke)-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+            let mockServer = MockControlledScrcpyServer()
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: mockServer.makeBackend(initialStream: stream))
+            let id = DeviceIdentityToken(verifiedIdentifier: "MOCK-R2-P0A-\(disableInsteadOfRevoke)")
+            let rec = DeviceRecord(platform: .android, verifiedIdentity: id, displayName: "P0A", transport: .usb)
+            let driver = ScrcpySessionDriver(
+                record: rec, identity: id, isViewOnly: false,
+                configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
+                supervisor: supervisor, adbExecutor: ControlledMockAdbExecutor(), initialScreenLockState: .unlocked
+            )
+            _ = try await driver.start()
+            for _ in 0..<40 { if driver.frameSlot.readLatest() != nil { break }; try? await Task.sleep(for: .milliseconds(25)) }
+
+            await driver.setViewOnly(true)
+            if disableInsteadOfRevoke {
+                _ = await driver.session.disableControl(reason: "仅投屏期间人工禁控")
+            } else {
+                _ = await driver.session.revokeInputAuthorization()
+            }
+            await driver.setViewOnly(false)
+            mockServer.resetControlBytes()
+            #expect(mockServer.pushVideoChunk(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 33_333, isConfig: false, isKeyframe: true, payload: key)))
+            try? await Task.sleep(for: .milliseconds(100))
+
+            let router = InputRouter()
+            router.register(session: driver.session)
+            #expect(driver.isControlConnected == false)
+            #expect(driver.session.currentPermitSnapshot.isInputAuthorized == false)
+            #expect(!router.sendTap(to: rec.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+            #expect(mockServer.snapshotControlBytes().isEmpty)
+            _ = await driver.stop()
+        }
+
+        // 场景 F（Round 2 P1-B）：DOWN -> setViewOnly(true) -> 锁屏 -> 解锁 -> setViewOnly(false) + 新帧，绝不复用未闭合 FD
+        do {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-r2-p1b-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+            let mockServer = MockControlledScrcpyServer()
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: mockServer.makeBackend(initialStream: stream))
+            let id = DeviceIdentityToken(verifiedIdentifier: "MOCK-R2-P1B")
+            let rec = DeviceRecord(platform: .android, verifiedIdentity: id, displayName: "P1B", transport: .usb)
+            let driver = ScrcpySessionDriver(
+                record: rec, identity: id, isViewOnly: false,
+                configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
+                supervisor: supervisor, adbExecutor: ControlledMockAdbExecutor(), initialScreenLockState: .unlocked
+            )
+            _ = try await driver.start()
+            for _ in 0..<40 { if driver.frameSlot.readLatest() != nil { break }; try? await Task.sleep(for: .milliseconds(25)) }
+
+            let router = InputRouter()
+            router.register(session: driver.session)
+            let (_, downRes) = router.beginGesture(on: rec.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+            #expect(downRes.wasDispatched)
+            _ = await mockServer.waitForControlBytes(atLeast: 32)
+            await driver.setViewOnly(true)
+            driver.session.setScreenLockState(.locked(reason: "仅投屏期间锁屏"))
+            driver.session.setScreenLockState(.unlocked)
+            await driver.setViewOnly(false)
+            #expect(mockServer.pushVideoChunk(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 33_333, isConfig: false, isKeyframe: true, payload: key)))
+            try? await Task.sleep(for: .milliseconds(100))
+
+            #expect(driver.isControlConnected == false)
+            #expect(!router.sendTap(to: rec.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+            #expect(mockServer.snapshotControlBytes().count == 32)
+            _ = await driver.stop()
+        }
     }
 
     @Test("PR #35 Round 1 回归（P0-2）：同数据块中紧跟竖屏关键帧的横屏旋转通知绝不被排队旧方向帧解冻")
@@ -1669,10 +1765,13 @@ struct AndroidControlledInputOfflineTests {
         #expect(mockServer.pushVideoChunk(landscapeChunk))
         for _ in 0..<60 {
             let snap = driver.session.currentPermitSnapshot
-            if !snap.videoInputFrozen && snap.latestFrame?.sourceSize == landscapeSize { break }
+            if !snap.videoInputFrozen
+                && snap.controlState.isReady
+                && snap.latestFrame?.sourceSize == landscapeSize { break }
             try? await Task.sleep(for: .milliseconds(25))
         }
         #expect(driver.session.currentPermitSnapshot.videoInputFrozen == false)
+        #expect(driver.session.currentPermitSnapshot.controlState.isReady == true)
         #expect(driver.session.currentPermitSnapshot.latestFrame?.sourceSize == landscapeSize)
         #expect(router.sendTap(
             to: rec.id,

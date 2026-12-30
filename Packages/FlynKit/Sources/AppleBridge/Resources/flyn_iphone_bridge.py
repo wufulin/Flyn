@@ -113,6 +113,7 @@ class FlynCoreDeviceBridge:
         self.video_rtcp_task: Optional[asyncio.Task[None]] = None
         self.video_stream_token: Optional[int] = None
         self.video_session_id: Optional[uuid.UUID] = None
+        self.video_stream_id: int = 0
         self.video_active: bool = False
 
         self.local_ssrc: int = 0
@@ -418,9 +419,11 @@ class FlynCoreDeviceBridge:
             self.cached_vps = None
             self.cached_sps = None
             self.cached_pps = None
+            self.video_stream_id += 1
+            stream_id = self.video_stream_id
             self.video_active = True
 
-            self.video_recv_task = asyncio.create_task(self._video_recv_loop(udp_transport, session_gen))
+            self.video_recv_task = asyncio.create_task(self._video_recv_loop(udp_transport, stream_id))
             if self.sender_port and self.local_ssrc and self.remote_ssrc:
                 self.video_rtcp_task = asyncio.create_task(self._rtcp_loop(udp_transport))
 
@@ -450,7 +453,7 @@ class FlynCoreDeviceBridge:
             },
         )
 
-    async def _video_recv_loop(self, transport: Any, session_gen: int) -> None:
+    async def _video_recv_loop(self, transport: Any, stream_id: int) -> None:
         loop = asyncio.get_running_loop()
         fu_buffer = bytearray()
         nals: list[bytes] = []
@@ -462,7 +465,7 @@ class FlynCoreDeviceBridge:
         raw_udp_sock = getattr(transport, "_sock", None)
 
         try:
-            while self.video_active and session_gen == self.session_generation:
+            while self.video_active and stream_id == self.video_stream_id:
                 if raw_udp_sock is not None:
                     data, addr = await loop.sock_recvfrom(raw_udp_sock, 65535)
                 else:
@@ -536,7 +539,7 @@ class FlynCoreDeviceBridge:
                             header = struct.pack(
                                 ">IQQIiI",
                                 FLNV_MAGIC,
-                                session_gen,
+                                self.session_generation,
                                 pts_ns,
                                 flags,
                                 self.orientation_degrees,
@@ -584,6 +587,7 @@ class FlynCoreDeviceBridge:
     async def _stop_video_internal(self) -> int:
         was_active = self.video_active
         self.video_active = False
+        self.video_stream_id += 1
 
         for task in (self.video_rtcp_task, self.video_recv_task):
             if task is not None:

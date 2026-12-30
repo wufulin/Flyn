@@ -713,9 +713,11 @@ struct CoreDeviceDriverTests {
             let videoClientLock = OSAllocatedUnfairLock<OfflineVideoFixtureHelper.PersistentUnixVideoClient?>(initialState: nil)
             defer { videoClientLock.withLock { $0?.close(); $0 = nil } }
 
+            let bridgeGenLock = OSAllocatedUnfairLock<UInt64>(initialState: 1)
             let backend = MockCoreDeviceProcessBackend { req, reply in
                 switch req.method {
                 case "connect":
+                    bridgeGenLock.withLock { $0 = req.sessionGeneration }
                     reply(BridgeResponseMessage(
                         requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
                         payload: [
@@ -727,7 +729,7 @@ struct CoreDeviceDriverTests {
                 case "start_video":
                     let sockPath = req.parameters["videoSocketPath"] ?? ""
                     let raw = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
-                        sessionGeneration: req.sessionGeneration, orientation: .portrait0,
+                        sessionGeneration: bridgeGenLock.withLock { $0 }, orientation: .portrait0,
                         unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 1_000_000, isConfig: false, isKeyframe: true)
                     ))
                     DispatchQueue.global().async {
@@ -738,7 +740,8 @@ struct CoreDeviceDriverTests {
                     }
                     reply(BridgeResponseMessage(requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true, payload: ["streamStarted": "true"]))
                 case "set_view_only":
-                    // 模拟未重建 HID 的桥接应答
+                    // 对齐真实 flyn_iphone_bridge.py：更新桥接侧 session_generation 但模拟未重建 HID
+                    bridgeGenLock.withLock { if req.sessionGeneration > $0 { $0 = req.sessionGeneration } }
                     reply(BridgeResponseMessage(
                         requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
                         payload: ["viewOnly": req.parameters["viewOnly"] ?? "true", "indigoConnected": "false"]
@@ -763,10 +766,11 @@ struct CoreDeviceDriverTests {
 
             await driver.setViewOnly(true)
             let gen2 = await driver.session.currentSessionKey().generation
+            #expect(bridgeGenLock.withLock { $0 } == gen2)
             let decodedBefore = driver.decoder.metrics.decodedFrames
-            // 即使视频包仍带初始代次 1，仅投屏只读视频仍必须持续解码进入第 2 代
+            // 桥接按最新代次 gen2 发送视频包，仅投屏只读视频持续解码不冻屏
             let pktDuringVO = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
-                sessionGeneration: 1, orientation: .portrait0,
+                sessionGeneration: gen2, orientation: .portrait0,
                 unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 34_000_000, isConfig: false, isKeyframe: true)
             ))
             #expect(videoClientLock.withLock { $0?.send(pktDuringVO) ?? false })
@@ -854,7 +858,15 @@ struct CoreDeviceDriverTests {
             await driver.setViewOnly(false)
             #expect(driver.isControlConnected == true)
             #expect(driver.session.currentPermitSnapshot.bindingProof?.connectionToken == "rsd-vo-rebound-2")
-            // 尚未收到新连接纪元的新帧前，点击必须被拒绝
+            // 尚未收到新连接纪元的当前代次新帧前，点击必须被拒绝；且重放旧代次 gen=1 视频包严禁满足新帧门禁（Round 2 P0-B）
+            #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport).wasDispatched)
+            let staleGen1Pkt = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
+                sessionGeneration: 1, orientation: .portrait0,
+                unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 1_000_000, isConfig: false, isKeyframe: true)
+            ))
+            #expect(videoClientLock.withLock { $0?.send(staleGen1Pkt) ?? false })
+            try? await Task.sleep(for: .milliseconds(100))
+            #expect(driver.session.currentPermitSnapshot.isInputAuthorized == false)
             #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport).wasDispatched)
 
             // 推入第 2 代真实新帧后，控制与授权自动恢复且点击成功发送
@@ -872,6 +884,115 @@ struct CoreDeviceDriverTests {
             #expect(router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport).wasDispatched)
             let handle = try #require(backend.lastHandle)
             #expect(handle.receivedRequests.filter { $0.method == "tap" }.count == 1)
+            _ = await driver.stop()
+        }
+
+        // 子场景 C（Round 2 P0-A）：仅投屏期间或退出仅投屏 RPC 在途期间发生外部撤权，返回成功 + 新帧严禁恢复授权
+        for revokeDuringInFlightRPC in [false, true] {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-driver-r2-p0a-\(revokeDuringInFlightRPC)-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+            let videoClientLock = OSAllocatedUnfairLock<OfflineVideoFixtureHelper.PersistentUnixVideoClient?>(initialState: nil)
+            defer { videoClientLock.withLock { $0?.close(); $0 = nil } }
+            let rpcEntered = DispatchSemaphore(value: 0)
+            let releaseRPC = DispatchSemaphore(value: 0)
+            defer { rpcEntered.signal(); releaseRPC.signal() }
+
+            let backend = MockCoreDeviceProcessBackend { req, reply in
+                switch req.method {
+                case "connect":
+                    reply(BridgeResponseMessage(
+                        requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                        payload: [
+                            "productType": "iPhone15,4", "displayServiceAvailable": "true",
+                            "indigoHIDAvailable": "true", "indigoConnected": "true",
+                            "width": "320", "height": "640", "rsdSessionToken": "rsd-p0a-init"
+                        ]
+                    ))
+                case "start_video":
+                    let sockPath = req.parameters["videoSocketPath"] ?? ""
+                    let raw = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
+                        sessionGeneration: req.sessionGeneration, orientation: .portrait0,
+                        unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 1_000_000, isConfig: false, isKeyframe: true)
+                    ))
+                    DispatchQueue.global().async {
+                        if let client = OfflineVideoFixtureHelper.PersistentUnixVideoClient(path: sockPath) {
+                            videoClientLock.withLock { $0 = client }
+                            _ = client.send(raw)
+                        }
+                    }
+                    reply(BridgeResponseMessage(requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true, payload: ["streamStarted": "true"]))
+                case "set_view_only":
+                    let vo = req.parameters["viewOnly"] == "true"
+                    if !vo && revokeDuringInFlightRPC {
+                        DispatchQueue.global().async {
+                            rpcEntered.signal()
+                            _ = releaseRPC.wait(timeout: .now() + 5)
+                            reply(BridgeResponseMessage(
+                                requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                                payload: ["viewOnly": "false", "indigoConnected": "true", "rsdSessionToken": "rsd-p0a-late"]
+                            ))
+                        }
+                    } else {
+                        reply(BridgeResponseMessage(
+                            requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                            payload: vo
+                                ? ["viewOnly": "true", "indigoConnected": "false"]
+                                : ["viewOnly": "false", "indigoConnected": "true", "rsdSessionToken": "rsd-p0a-rebound"]
+                        ))
+                    }
+                default:
+                    reply(BridgeResponseMessage(requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true))
+                }
+            }
+
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+            let identity = DeviceIdentityToken(verifiedIdentifier: "00008120-00P0AREVOKE\(revokeDuringInFlightRPC ? "1" : "0")")
+            let record = DeviceRecord(platform: .iOS, verifiedIdentity: identity, displayName: "P0A-iOS", transport: .usb)
+            let driver = CoreDeviceDriver(
+                record: record, identity: identity, isViewOnly: false, supervisor: supervisor,
+                launchOptions: CoreDeviceBridgeLaunchOptions(executablePath: "/usr/bin/mock-bridge", arguments: ["--stdio"]),
+                initialScreenLockState: .unlocked
+            )
+            _ = try await driver.start(startVideo: true)
+            for _ in 0..<40 {
+                if driver.session.currentSnapshot.latestFrame != nil && driver.session.currentSnapshot.controlState.isReady { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            await driver.setViewOnly(true)
+            let gen2 = await driver.session.currentSessionKey().generation
+            if revokeDuringInFlightRPC {
+                let exitTask = Task { await driver.setViewOnly(false) }
+                await withCheckedContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        _ = rpcEntered.wait(timeout: .now() + 5)
+                        cont.resume()
+                    }
+                }
+                _ = await driver.session.revokeInputAuthorization()
+                releaseRPC.signal()
+                await exitTask.value
+            } else {
+                _ = await driver.session.revokeInputAuthorization()
+                await driver.setViewOnly(false)
+            }
+
+            let freshGen2Pkt = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
+                sessionGeneration: gen2, orientation: .portrait0,
+                unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 80_000_000, isConfig: false, isKeyframe: true)
+            ))
+            #expect(videoClientLock.withLock { $0?.send(freshGen2Pkt) ?? false })
+            try? await Task.sleep(for: .milliseconds(100))
+
+            let router = InputRouter()
+            router.register(session: driver.session)
+            #expect(driver.isControlConnected == false)
+            #expect(driver.session.currentPermitSnapshot.isInputAuthorized == false)
+            #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport).wasDispatched)
+            let handle = try #require(backend.lastHandle)
+            #expect(handle.receivedRequests.filter { $0.method == "tap" }.isEmpty)
             _ = await driver.stop()
         }
     }
