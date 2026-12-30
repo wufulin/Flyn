@@ -30,6 +30,7 @@ make check
 make check-prototype          # 校验离线原型单文件一致性（支持 FLYN_HEADLESS_SHELL）
 make check-docs               # 校验根目录与 docs/ 下全部本地 Markdown 链接
 make test-flynkit             # 运行 FlynKit 全部 Swift 6 离线单测（支持 FILTER=<测试名>）
+make test-flynkit-tsan        # 在 ThreadSanitizer 下运行 FlynKit 离线并发单测（默认 DeviceCoreTests，支持 FILTER=<测试名>）
 make build-native             # 无签名构建 macOS 原生 App（Debug / arm64）
 make check-native             # 运行原生 CI 全部步骤（test-flynkit + build-native）
 ```

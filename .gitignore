@@ -5,6 +5,7 @@
 # Xcode and Swift Package Manager
 DerivedData/
 .build/
+.build-tsan/
 .swiftpm/
 xcuserdata/
 *.xcuserstate
