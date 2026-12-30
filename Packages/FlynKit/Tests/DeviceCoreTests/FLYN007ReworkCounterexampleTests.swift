@@ -364,7 +364,7 @@ struct FLYN007ReworkCounterexampleTests {
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center, clickCount: 1)
         #expect(ctrl.globalInputTargetID == devA.id)
         let oldBinding = ctrl.currentSurfaceBinding(for: devA.id)!
-        let oldPermit = devA.session.permitBox.read()
+        let oldPermit = devA.session.currentPermitSnapshot
 
         var observedSteps: [String] = []
         let newSurfaceID = UUID()
@@ -375,12 +375,12 @@ struct FLYN007ReworkCounterexampleTests {
             deviceID: devA.id
         ) { boundKey in
             // 该闭包即 DeviceMetalSurfaceView 调用 MetalVideoRenderer.rebind(...) 的精确位置。
-            // 在渲染器重绑执行之前，所有旧授权与旧呈现凭据必须已经同步失效，且新绑定已写入 permitBox！
+            // 在渲染器重绑执行之前，所有旧授权与旧呈现凭据必须已经同步失效，且新绑定已写入单一权威状态机！
             #expect(ctrl.globalInputTargetID == nil)
             #expect(devA.session.currentSnapshot.isInputAuthorized == false)
             #expect(devA.session.currentSnapshot.activePresentation == nil)
             #expect(devA.session.currentSnapshot.expectedSurfaceBinding == boundKey)
-            let currentPermit = devA.session.permitBox.read()
+            let currentPermit = devA.session.currentPermitSnapshot
             #expect(currentPermit.expectedSurfaceBinding == boundKey)
             #expect(currentPermit.activePresentation == nil)
             #expect(currentPermit.authorizationSequence > oldPermit.authorizationSequence)
@@ -528,13 +528,15 @@ struct FLYN007ReworkCounterexampleTests {
 
         // 方向二（10 轮）：首笔 touchDown 先收包 -> 并发线程落地撤权 -> 释放屏障后发同手势 move/up ->
         // 实际收包增量恰为 1（仅授权内 touchDown），撤权后 move/up 均为 0，并逐笔核对 command.sequence 与 timeline 顺序！
+        // 同时验证 INV-5：未可信放弃活跃手势立即关闭受污染连接，须绑定全新不可重绑定 ReplayControlConnection 与新画面后再开启下一轮。
         var acceptedSequences: [UInt64] = []
+        var activeConn: ReplayControlConnection = devA.controlConnection
         for round in 1...10 {
             let authSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
             #expect(seenAuthSequences.insert(authSeq).inserted)
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
-            let beforeCount = devA.transport.receivedCommands.count
+            let beforeCount = activeConn.committedRecords.count
 
             let gestureID = UUID()
             let downSeq = expectedCommandSeq; expectedCommandSeq += 1
@@ -589,11 +591,29 @@ struct FLYN007ReworkCounterexampleTests {
             #expect(r2.wasDispatched == false, "方向二第 \(round) 轮撤权后 touchMove 应拒绝")
             #expect(r3.wasDispatched == false, "方向二第 \(round) 轮撤权后 touchUp 应拒绝")
 
-            let commands = devA.transport.receivedCommands
-            #expect(commands.count == beforeCount + 1, "方向二第 \(round) 轮实际收包增量应恰为 1")
-            let lastCmd = try #require(commands.last)
-            #expect(lastCmd.sequence == downSeq, "收包指令序号必须精确匹配被授权的 touchDown")
-            acceptedSequences.append(lastCmd.sequence)
+            let records = activeConn.committedRecords
+            #expect(records.count == beforeCount + 1, "方向二第 \(round) 轮实际收包增量应恰为 1")
+            let lastRec = try #require(records.last)
+            #expect(lastRec.payload.sequence == downSeq, "收包指令序号必须精确匹配被授权的 touchDown")
+            acceptedSequences.append(lastRec.payload.sequence)
+
+            // INV-5 / P1-8：未可信结束活跃 touchDown 后，权威状态机已关闭受污染连接并要求重建新连接与核对新画面才能继续下一轮。
+            #expect(activeConn.isOpen == false)
+            #expect(devA.session.currentPermitSnapshot.activeConnectionID == nil)
+            #expect(await devA.session.grantInputAuthorization(owner: .localUser) == nil)
+            if round < 10 {
+                let freshConn = ReplayControlConnection(initiallyOpen: true, clock: rig.clock)
+                let newEpoch = try #require(devA.session.attachControlConnection(freshConn))
+                activeConn = freshConn
+                _ = try #require(await ctrl.ingestGeneratedFrame(for: devA.id))
+                #expect(await rig.present(devA.id, binding: bindingA) == true)
+                let snapAfterReattach = devA.session.currentPermitSnapshot
+                #expect(await devA.session.enableControl(
+                    capabilities: .fullReplay,
+                    expectedSession: snapAfterReattach.session,
+                    expectedConnectionEpoch: newEpoch
+                ) == true)
+            }
 
             ctrl.timeline.record(
                 deviceID: devA.id,

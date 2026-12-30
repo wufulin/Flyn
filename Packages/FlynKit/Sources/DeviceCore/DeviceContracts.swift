@@ -42,7 +42,7 @@ public struct DeviceIdentityToken: Sendable, Hashable, CustomStringConvertible, 
 }
 
 /// 受保护的文本输入负载，日志永远只暴露字节长度，不泄露输入或剪贴板原文。
-public struct RedactedTextPayload: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+public struct RedactedTextPayload: Sendable, Equatable, Hashable, CustomStringConvertible, CustomDebugStringConvertible {
     private let rawText: String
 
     public init(_ text: String) {
@@ -716,7 +716,7 @@ public struct InputOwner: Sendable, Equatable, Hashable {
 }
 
 /// 规范化的输入动作。
-public enum InputAction: Sendable, Equatable {
+public enum InputAction: Sendable, Equatable, Hashable {
     case touchDown(NormalizedPoint)
     case touchMove(NormalizedPoint)
     case touchUp(NormalizedPoint)
@@ -772,20 +772,50 @@ public enum InputAction: Sendable, Equatable {
     }
 }
 
-/// 输入意图：由界面层或路由器构造，交给设备输入执行器在同步临界区内校验后发送。
+/// 输入意图：由界面层或路由器在操作产生瞬间构造，钉死不可变 `InputContext` 并携带唯一 `intentID`。
 public struct InputIntent: Sendable, Equatable {
-    public let session: SessionKey
-    public let geometryID: UInt64
-    public let owner: InputOwner
+    public let intentID: UUID
+    public let context: InputContext
     public let gestureID: UUID?
     public let sequence: UInt64
     public let action: InputAction
     public let enqueuedAtNanoseconds: UInt64
-    /// 可选：要求当前实际呈现凭据严格匹配本窗本画布本次绑定。
-    public let expectedBinding: SurfaceBindingKey?
-    /// 可选：单调递增的输入授权序号，撤权后永不复用。
-    public let authorizationSequence: UInt64?
 
+    /// PR 2 过渡期标记：仅当通过旧兼容构造器未显式钉死连接纪元或授权序号时记录（PR 3b 随旧构造器删除）。
+    internal let hasExplicitConnectionEpoch: Bool
+    internal let hasExplicitAuthorizationSequence: Bool
+
+    public var session: SessionKey { context.session }
+    public var geometryID: UInt64 { context.geometryID }
+    public var owner: InputOwner { context.owner }
+    public var expectedBinding: SurfaceBindingKey? { context.binding }
+    public var authorizationSequence: UInt64? {
+        hasExplicitAuthorizationSequence ? context.authorizationSequence : nil
+    }
+    public var connectionEpoch: UInt64? {
+        hasExplicitConnectionEpoch ? context.connectionEpoch : nil
+    }
+
+    /// 规范构造器：在操作产生瞬间钉死完整不可变 `InputContext`（含会话代次、连接纪元与授权序号）。
+    public init(
+        intentID: UUID = UUID(),
+        context: InputContext,
+        gestureID: UUID? = nil,
+        sequence: UInt64,
+        action: InputAction,
+        enqueuedAtNanoseconds: UInt64
+    ) {
+        self.intentID = intentID
+        self.context = context
+        self.gestureID = gestureID
+        self.sequence = sequence
+        self.action = action
+        self.enqueuedAtNanoseconds = enqueuedAtNanoseconds
+        self.hasExplicitConnectionEpoch = true
+        self.hasExplicitAuthorizationSequence = true
+    }
+
+    @available(*, deprecated, message: "PR 3b 将移除；请使用携带完整不可变 InputContext 的 init(intentID:context:gestureID:sequence:action:enqueuedAtNanoseconds:)")
     public init(
         session: SessionKey,
         geometryID: UInt64,
@@ -797,22 +827,57 @@ public struct InputIntent: Sendable, Equatable {
         expectedBinding: SurfaceBindingKey? = nil,
         authorizationSequence: UInt64? = nil
     ) {
-        self.session = session
-        self.geometryID = geometryID
-        self.owner = owner
+        self.intentID = UUID()
+        self.context = InputContext(
+            deviceID: session.deviceID,
+            session: session,
+            connectionEpoch: 0,
+            authorizationSequence: authorizationSequence ?? 0,
+            geometryID: geometryID,
+            owner: owner,
+            binding: expectedBinding
+        )
         self.gestureID = gestureID
         self.sequence = sequence
         self.action = action
         self.enqueuedAtNanoseconds = enqueuedAtNanoseconds
-        self.expectedBinding = expectedBinding
-        self.authorizationSequence = authorizationSequence
+        self.hasExplicitConnectionEpoch = false
+        self.hasExplicitAuthorizationSequence = (authorizationSequence != nil)
+    }
+
+    internal func withResolvedLegacyContext(
+        connectionEpoch resolvedEpoch: UInt64,
+        authorizationSequence resolvedAuth: UInt64
+    ) -> InputIntent {
+        guard !hasExplicitConnectionEpoch || !hasExplicitAuthorizationSequence else {
+            return self
+        }
+        return InputIntent(
+            intentID: intentID,
+            context: InputContext(
+                deviceID: context.deviceID,
+                session: context.session,
+                connectionEpoch: hasExplicitConnectionEpoch ? context.connectionEpoch : resolvedEpoch,
+                authorizationSequence: hasExplicitAuthorizationSequence ? context.authorizationSequence : resolvedAuth,
+                geometryID: context.geometryID,
+                owner: context.owner,
+                binding: context.binding
+            ),
+            gestureID: gestureID,
+            sequence: sequence,
+            action: action,
+            enqueuedAtNanoseconds: enqueuedAtNanoseconds
+        )
     }
 }
 
 /// 输入被拒绝的原因。
 public enum InputRejectionReason: Error, Sendable, Equatable {
+    case deviceMismatch(expected: UUID, actual: UUID)
     case staleSession(expected: UInt64, actual: UInt64)
+    case staleConnectionEpoch(expected: UInt64, actual: UInt64)
     case viewOnlyBlocked(reason: String)
+    case screenLocked(state: ScreenLockState)
     case unauthorizedOrRevoked(expected: UInt64, actual: UInt64?)
     case presentationPendingOrMismatch
     case videoNotReady
@@ -826,13 +891,23 @@ public enum InputRejectionReason: Error, Sendable, Equatable {
     case gestureMismatch
     case transportDisconnected
     case queueDrained
+    case duplicateIntent(intentID: UUID)
+    case permitCapacityExceeded
+    case permitTokenAlreadyConsumed(tokenID: UInt64)
+    case permitTokenRevokedOrUnknown(tokenID: UInt64)
 
     public var userMessage: String {
         switch self {
+        case .deviceMismatch:
+            return "操作目标设备不匹配，已拦截"
         case .staleSession:
             return "会话已更新，已丢弃过期操作"
+        case .staleConnectionEpoch:
+            return "控制连接已重建，已丢弃旧连接操作"
         case .viewOnlyBlocked(let reason):
             return reason
+        case .screenLocked(let state):
+            return state.userMessage
         case .unauthorizedOrRevoked:
             return "当前设备输入授权已撤销，请重新选中后再操作"
         case .presentationPendingOrMismatch:
@@ -857,6 +932,14 @@ public enum InputRejectionReason: Error, Sendable, Equatable {
             return "控制连接已断开，操作未发送"
         case .queueDrained:
             return "控制权变更，排队操作已清空"
+        case .duplicateIntent:
+            return "重复输入意图已被拦截"
+        case .permitCapacityExceeded:
+            return "当前许可纪元配额已满，请重新核对授权后再操作"
+        case .permitTokenAlreadyConsumed:
+            return "一次性许可令牌已消耗，禁止重复发送"
+        case .permitTokenRevokedOrUnknown:
+            return "许可令牌已随撤权或会话变更作废"
         }
     }
 }
@@ -866,15 +949,21 @@ public enum InputDispatchResult: Sendable, Equatable {
     case dispatched(sequence: UInt64)
     case coalesced(sequence: UInt64)
     case rejected(InputRejectionReason)
+    case deliveryUnknown(sequence: UInt64, connectionID: UUID, reason: String)
 
     public var wasDispatched: Bool {
         if case .dispatched = self { return true }
         return false
     }
+
+    public var isDeliveryUnknown: Bool {
+        if case .deliveryUnknown = self { return true }
+        return false
+    }
 }
 
-/// 由 DeviceSession 原子更新的输入许可快照（ADR 0006）。
-/// 输入执行器在同步临界区内直接读取此快照，避免 actor 重入带来的校验漂移。
+/// 旧版输入许可快照类型（PR 2 保留作极薄兼容投影，PR 3b 彻底移除）。
+@available(*, deprecated, message: "PR 3b 将移除；请改用 DevicePermitStateMachine 与 PermitStateSnapshot")
 public struct InputPermit: Sendable, Equatable {
     public let session: SessionKey
     public let platform: DevicePlatform
@@ -946,13 +1035,18 @@ public enum ReconnectStatus: Sendable, Equatable {
     case manualRecoveryRequired(reason: String)
 }
 
-/// 面向 MainActor 界面的不可变会话快照。
+/// 面向 MainActor 界面的不可变会话快照（由 `DevicePermitStateMachine` 与 `SessionOrchestrationStore` 实时组合投影）。
 public struct SessionSnapshot: Sendable, Equatable {
     public let record: DeviceRecord
     public let session: SessionKey
+    public let connectionEpoch: UInt64
+    public let activeConnectionID: UUID?
     public let isViewOnly: Bool
     public let isPermanentlyViewOnly: Bool
+    public let screenLockState: ScreenLockState
     public let videoState: VideoState
+    public let videoInputFrozen: Bool
+    public let requiresFreshFrameForControl: Bool
     public let controlState: ControlState
     public let capabilities: Capabilities
     public let latestFrame: FrameSnapshot?
@@ -962,19 +1056,27 @@ public struct SessionSnapshot: Sendable, Equatable {
     public let activeOwner: InputOwner?
     public let reconnectStatus: ReconnectStatus
     public let isOnline: Bool
+    public let authorizationPolicy: InputAuthorizationPolicy
+    public let authorizationState: InputAuthorizationState
     public let isInputAuthorized: Bool
     public let authorizationSequence: UInt64
     public let requiresPresentationEvidence: Bool
     public let expectedSurfaceBinding: SurfaceBindingKey?
     public let activePresentation: PresentationReceipt?
     public let timingMetrics: FrameTimingMetrics
+    public let permitStateRevision: UInt64
 
     public init(
         record: DeviceRecord,
         session: SessionKey,
+        connectionEpoch: UInt64 = 0,
+        activeConnectionID: UUID? = nil,
         isViewOnly: Bool,
         isPermanentlyViewOnly: Bool = false,
+        screenLockState: ScreenLockState = .defaultUnknown,
         videoState: VideoState,
+        videoInputFrozen: Bool = false,
+        requiresFreshFrameForControl: Bool = false,
         controlState: ControlState,
         capabilities: Capabilities,
         latestFrame: FrameSnapshot?,
@@ -984,18 +1086,26 @@ public struct SessionSnapshot: Sendable, Equatable {
         activeOwner: InputOwner?,
         reconnectStatus: ReconnectStatus,
         isOnline: Bool,
+        authorizationPolicy: InputAuthorizationPolicy = .explicitGrantRequired,
+        authorizationState: InputAuthorizationState? = nil,
         isInputAuthorized: Bool = true,
         authorizationSequence: UInt64 = 1,
         requiresPresentationEvidence: Bool = false,
         expectedSurfaceBinding: SurfaceBindingKey? = nil,
         activePresentation: PresentationReceipt? = nil,
-        timingMetrics: FrameTimingMetrics = FrameTimingMetrics()
+        timingMetrics: FrameTimingMetrics = FrameTimingMetrics(),
+        permitStateRevision: UInt64 = 1
     ) {
         self.record = record
         self.session = session
+        self.connectionEpoch = connectionEpoch
+        self.activeConnectionID = activeConnectionID
         self.isViewOnly = isViewOnly
         self.isPermanentlyViewOnly = isPermanentlyViewOnly
+        self.screenLockState = screenLockState
         self.videoState = videoState
+        self.videoInputFrozen = videoInputFrozen
+        self.requiresFreshFrameForControl = requiresFreshFrameForControl
         self.controlState = controlState
         self.capabilities = capabilities
         self.latestFrame = latestFrame
@@ -1005,12 +1115,25 @@ public struct SessionSnapshot: Sendable, Equatable {
         self.activeOwner = activeOwner
         self.reconnectStatus = reconnectStatus
         self.isOnline = isOnline
-        self.isInputAuthorized = isInputAuthorized
-        self.authorizationSequence = authorizationSequence
+        self.authorizationPolicy = authorizationPolicy
+        if let authorizationState {
+            self.authorizationState = authorizationState
+            self.isInputAuthorized = authorizationState.isAuthorized
+            self.authorizationSequence = authorizationState.sequence
+        } else {
+            if isInputAuthorized, let activeOwner {
+                self.authorizationState = .authorized(sequence: authorizationSequence, owner: activeOwner)
+            } else {
+                self.authorizationState = .revoked(sequence: authorizationSequence, reason: "未授权")
+            }
+            self.isInputAuthorized = isInputAuthorized
+            self.authorizationSequence = authorizationSequence
+        }
         self.requiresPresentationEvidence = requiresPresentationEvidence
         self.expectedSurfaceBinding = expectedSurfaceBinding
         self.activePresentation = activePresentation
         self.timingMetrics = timingMetrics
+        self.permitStateRevision = permitStateRevision
     }
 
     public var hasValidPresentationForCurrentSession: Bool {
@@ -1022,7 +1145,8 @@ public struct SessionSnapshot: Sendable, Equatable {
         return receipt.binding == expected &&
             receipt.session == session &&
             receipt.geometryID == frame.geometryID &&
-            frame.geometryID != 0
+            frame.geometryID != 0 &&
+            receipt.hasValidDisplayPresentationTimestamp
     }
 
     /// 是否处于有效仅投屏（只读）状态：包括显式仅投屏、控制通道未就绪，或要求同机绑定但尚未核实有效证明。
@@ -1031,7 +1155,14 @@ public struct SessionSnapshot: Sendable, Equatable {
     }
 
     public var canAcceptTouchControl: Bool {
-        guard !isViewOnly && videoState.isReady && controlState.isReady && capabilities.tap.isAvailable else {
+        guard !isViewOnly,
+              screenLockState.allowsRegularInput,
+              videoState.isReady,
+              !videoInputFrozen,
+              !requiresFreshFrameForControl,
+              controlState.isReady,
+              activeConnectionID != nil,
+              capabilities.tap.isAvailable else {
             return false
         }
         if requiresPresentationEvidence {

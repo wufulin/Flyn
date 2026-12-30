@@ -139,37 +139,28 @@ struct DeviceSessionAndIsolationTests {
         let oldKey = await session.currentSessionKey()
         let oldGeometry = await session.currentGeometryID()
 
-        // 模拟在输入进入临界区检查前的一瞬间，会话代次已被原子递增。
+        // 模拟在一次性令牌签发后、进入原子消费临界区前的一瞬间，会话代次已被原子递增（并主动销毁待消费令牌）。
         session.inputExecutor.setBeforeCriticalSectionCheckHook { _ in
-            session.permitBox.update { permit in
-                permit = InputPermit(
-                    session: permit.session.nextGeneration(),
-                    platform: permit.platform,
-                    isViewOnly: permit.isViewOnly,
-                    videoReady: permit.videoReady,
-                    controlState: permit.controlState,
-                    geometryID: permit.geometryID,
-                    sourceSize: permit.sourceSize,
-                    orientation: permit.orientation,
-                    activeCrop: permit.activeCrop,
-                    capabilities: permit.capabilities,
-                    bindingRequired: permit.bindingRequired,
-                    bindingProof: permit.bindingProof,
-                    activeOwner: permit.activeOwner
-                )
-            }
+            _ = session.permitStateMachine.invalidateSessionAndBeginReconnect(
+                reason: "交错代次推进",
+                recoverable: true
+            )
         }
 
         let intent = InputIntent(
-            session: oldKey,
-            geometryID: oldGeometry,
-            owner: .localUser,
+            intentID: UUID(),
+            context: session.currentPermitSnapshot.currentInputContext(owner: .localUser),
+            gestureID: nil,
             sequence: 7,
             action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
             enqueuedAtNanoseconds: clock.nowNanoseconds()
         )
         let result = session.inputExecutor.dispatchSynchronously(intent)
-        #expect(result == .rejected(.staleSession(expected: oldKey.generation + 1, actual: oldKey.generation)))
+        if case .rejected(.permitTokenRevokedOrUnknown) = result {} else {
+            Issue.record("预期会话代次变化主动销毁一次性令牌，实际得到 \(result)")
+        }
+        #expect(session.currentPermitSnapshot.session.generation == oldKey.generation + 1)
+        #expect(session.currentPermitSnapshot.outstandingTokenCount == 0)
         #expect(transport.receivedCommands.isEmpty)
     }
 

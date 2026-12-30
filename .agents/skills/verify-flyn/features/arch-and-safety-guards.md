@@ -9,12 +9,12 @@ Flyn enforces its module DAG, hot-path concurrency boundaries, fail-closed input
 - `guard-crash-ban` rejects `try!` and unexpected `fatalError(` outside `init(coder:)` across both `Packages/FlynKit/Sources/` and `App/Flyn/`.
 - `guard-no-main-or-core-blocking` rejects `Thread.sleep`, POSIX `sleep`/`usleep`/`nanosleep`, `DispatchQueue.main.sync`, `DispatchSemaphore`, `waitUntilExit()`, and `RunLoop.run()` inside `App/Flyn/`, and rejects synchronous sleep calls and `DispatchQueue.main` coupling inside `Packages/FlynKit/Sources/DeviceCore/`.
 - `guard-docs-and-skill-map` validates all local Markdown relative links and verifies `.agents/skills/verify-flyn/` frontmatter, executable helper, and 4-section Feature Map contract.
-- `guard-permit-model-ruler` verifies the standalone pure-value `ReferencePermitModel`, 7 standalone invariants, symbolic Delta-Debugging shrinker, Wing-Gong short-history linearizability checker, 10 mandatory safety mutations, and local ThreadSanitizer (`make test-flynkit-tsan`) concurrency baseline.
+- `guard-permit-model-ruler` verifies the standalone pure-value `ReferencePermitModel`, 7 standalone invariants, symbolic Delta-Debugging shrinker, Wing-Gong short-history linearizability checker, 10 mandatory safety mutations, real `DevicePermitStateMachine` differential fuzzing (`DevicePermitStateMachineVerification`), and local ThreadSanitizer (`make test-flynkit-tsan`) concurrency baseline.
 
 ## How to get to it (user POV)
 
 - Run `make check` locally or open any PR on GitHub (`verify` and `build-and-test` CI checks).
-- Run `make test-flynkit FILTER=ReferencePermitModel` and `make test-flynkit-tsan FILTER=DeviceCoreTests` locally to verify permit-model invariants and TSan concurrency hygiene.
+- Run `make test-flynkit FILTER=ReferencePermitModel`, `make test-flynkit FILTER=DevicePermitStateMachineVerification`, and `make test-flynkit-tsan FILTER=DeviceCoreTests` locally to verify permit-model invariants, real kernel differential compliance, and TSan concurrency hygiene.
 
 ## Driving it with verify-flyn
 

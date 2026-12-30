@@ -316,8 +316,8 @@ struct OfflineDualWindowRegressionTests {
             let result = await sendTask.value
             devA.session.inputExecutor.setBeforeCriticalSectionCheckHook(nil)
 
-            if case .rejected(.unauthorizedOrRevoked) = result {} else {
-                Issue.record("第 \(round) 轮撤权先于临界区生效，应被拒绝，实际得到 \(result)")
+            if case .rejected(.permitTokenRevokedOrUnknown) = result {} else {
+                Issue.record("第 \(round) 轮撤权先于消费临界区生效，已签发一次性令牌必须被主动销毁拒绝，实际得到 \(result)")
             }
             // 以真实回放收包端为唯一断言依据！
             #expect(devA.transport.receivedCommands.count == beforeCount)

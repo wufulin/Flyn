@@ -101,16 +101,11 @@ public enum InputInteractionPolicy {
     }
 }
 
-/// 多设备输入路由器：绑定目标设备、手势生命周期与坐标变换，严格防止跨机串控。
+/// 多设备输入路由器：在操作产生瞬间钉死不可变 `InputContext`（含会话代次与连接纪元）、手势生命周期与坐标变换，严格防止跨机串控。
 public final class InputRouter: @unchecked Sendable {
     private struct PinnedGesture {
         let gestureID: UUID
-        let deviceID: UUID
-        let session: SessionKey
-        let geometryID: UInt64
-        let owner: InputOwner
-        let binding: SurfaceBindingKey?
-        let authorizationSequence: UInt64?
+        let context: InputContext
     }
 
     private struct RouterState {
@@ -139,7 +134,7 @@ public final class InputRouter: @unchecked Sendable {
             if state.selectedDeviceID == deviceID {
                 state.selectedDeviceID = nil
             }
-            if state.pinnedGesture?.deviceID == deviceID {
+            if state.pinnedGesture?.context.deviceID == deviceID {
                 state.pinnedGesture = nil
             }
             return state.sessions.removeValue(forKey: deviceID)
@@ -158,8 +153,8 @@ public final class InputRouter: @unchecked Sendable {
             state.selectedDeviceID = deviceID
             guard oldSelected != deviceID,
                   let pinned = state.pinnedGesture,
-                  pinned.deviceID != deviceID,
-                  let oldSession = state.sessions[pinned.deviceID] else {
+                  pinned.context.deviceID != deviceID,
+                  let oldSession = state.sessions[pinned.context.deviceID] else {
                 return nil
             }
             state.pinnedGesture = nil
@@ -177,9 +172,9 @@ public final class InputRouter: @unchecked Sendable {
     public func cancelActiveGesture(forDevice deviceID: UUID? = nil, channelTrusted: Bool = true) {
         let target: (DeviceSession, UInt64)? = stateLock.withLock { state in
             guard let pinned = state.pinnedGesture else { return nil }
-            if let deviceID, pinned.deviceID != deviceID { return nil }
+            if let deviceID, pinned.context.deviceID != deviceID { return nil }
             state.pinnedGesture = nil
-            guard let session = state.sessions[pinned.deviceID] else { return nil }
+            guard let session = state.sessions[pinned.context.deviceID] else { return nil }
             let seq = state.nextSequence
             state.nextSequence &+= 1
             return (session, seq)
@@ -189,7 +184,7 @@ public final class InputRouter: @unchecked Sendable {
         }
     }
 
-    /// 发送一次点按（将视口坐标通过 CoordinateMapper 校验并送入目标设备的同步输入临界区）。
+    /// 发送一次点按（将视口坐标通过 `CoordinateMapper` 校验并钉死不可变 `InputContext` 后送入目标设备一次性令牌提交流程）。
     @discardableResult
     public func sendTap(
         to deviceID: UUID,
@@ -199,13 +194,14 @@ public final class InputRouter: @unchecked Sendable {
         expectedBinding: SurfaceBindingKey? = nil,
         authorizationSequence: UInt64? = nil,
         pinnedSession: SessionKey? = nil,
-        pinnedGeometryID: UInt64? = nil
+        pinnedGeometryID: UInt64? = nil,
+        pinnedConnectionEpoch: UInt64? = nil
     ) -> InputDispatchResult {
         guard let session = sessionFor(deviceID) else {
             return .rejected(.transportDisconnected)
         }
-        let snapshot = session.currentSnapshot
-        guard let frame = snapshot.latestFrame else {
+        let permitSnap = session.currentPermitSnapshot
+        guard let frame = permitSnap.latestFrame else {
             return session.inputExecutor.rejectUnmappedPointer()
         }
 
@@ -213,22 +209,28 @@ public final class InputRouter: @unchecked Sendable {
         case .failure(let reason):
             return .rejected(reason)
         case .success(let mapped):
-            let intent = InputIntent(
-                session: pinnedSession ?? snapshot.session,
+            let context = InputContext(
+                deviceID: deviceID,
+                session: pinnedSession ?? permitSnap.session,
+                connectionEpoch: pinnedConnectionEpoch ?? permitSnap.connectionEpoch,
+                authorizationSequence: authorizationSequence ?? permitSnap.authorizationSequence,
                 geometryID: pinnedGeometryID ?? frame.geometryID,
                 owner: owner,
+                binding: expectedBinding ?? permitSnap.activePresentation?.binding
+            )
+            let intent = InputIntent(
+                intentID: UUID(),
+                context: context,
                 gestureID: nil,
                 sequence: allocateSequence(),
                 action: .tap(mapped.displayNormalized),
-                enqueuedAtNanoseconds: clock.nowNanoseconds(),
-                expectedBinding: expectedBinding ?? snapshot.activePresentation?.binding,
-                authorizationSequence: authorizationSequence ?? snapshot.authorizationSequence
+                enqueuedAtNanoseconds: clock.nowNanoseconds()
             )
             return session.inputExecutor.dispatchSynchronously(intent)
         }
     }
 
-    /// 开始一次拖动手势，在按下时固定目标设备、绑定、代次、几何版本、操作者及授权序号。
+    /// 开始一次拖动手势，在按下时钉死不可变 `InputContext`（设备、会话代次、连接纪元、授权序号、几何、操作者与绑定）。
     @discardableResult
     public func beginGesture(
         on deviceID: UUID,
@@ -238,7 +240,8 @@ public final class InputRouter: @unchecked Sendable {
         expectedBinding: SurfaceBindingKey? = nil,
         authorizationSequence: UInt64? = nil,
         pinnedSession: SessionKey? = nil,
-        pinnedGeometryID: UInt64? = nil
+        pinnedGeometryID: UInt64? = nil,
+        pinnedConnectionEpoch: UInt64? = nil
     ) -> (gestureID: UUID?, result: InputDispatchResult) {
         // 先结束可能残留的上一条手势。
         cancelActiveGesture(channelTrusted: true)
@@ -246,15 +249,20 @@ public final class InputRouter: @unchecked Sendable {
         guard let session = sessionFor(deviceID) else {
             return (nil, .rejected(.transportDisconnected))
         }
-        let snapshot = session.currentSnapshot
-        guard let frame = snapshot.latestFrame else {
+        let permitSnap = session.currentPermitSnapshot
+        guard let frame = permitSnap.latestFrame else {
             return (nil, session.inputExecutor.rejectUnmappedPointer())
         }
 
-        let effectiveSession = pinnedSession ?? snapshot.session
-        let effectiveGeometry = pinnedGeometryID ?? frame.geometryID
-        let effectiveBinding = expectedBinding ?? snapshot.activePresentation?.binding
-        let effectiveAuth = authorizationSequence ?? snapshot.authorizationSequence
+        let pinnedContext = InputContext(
+            deviceID: deviceID,
+            session: pinnedSession ?? permitSnap.session,
+            connectionEpoch: pinnedConnectionEpoch ?? permitSnap.connectionEpoch,
+            authorizationSequence: authorizationSequence ?? permitSnap.authorizationSequence,
+            geometryID: pinnedGeometryID ?? frame.geometryID,
+            owner: owner,
+            binding: expectedBinding ?? permitSnap.activePresentation?.binding
+        )
 
         switch CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
         case .failure(let reason):
@@ -262,27 +270,19 @@ public final class InputRouter: @unchecked Sendable {
         case .success(let mapped):
             let gestureID = UUID()
             let intent = InputIntent(
-                session: effectiveSession,
-                geometryID: effectiveGeometry,
-                owner: owner,
+                intentID: UUID(),
+                context: pinnedContext,
                 gestureID: gestureID,
                 sequence: allocateSequence(),
                 action: .touchDown(mapped.displayNormalized),
-                enqueuedAtNanoseconds: clock.nowNanoseconds(),
-                expectedBinding: effectiveBinding,
-                authorizationSequence: effectiveAuth
+                enqueuedAtNanoseconds: clock.nowNanoseconds()
             )
             let result = session.inputExecutor.dispatchSynchronously(intent)
             if result.wasDispatched {
                 stateLock.withLock { state in
                     state.pinnedGesture = PinnedGesture(
                         gestureID: gestureID,
-                        deviceID: deviceID,
-                        session: effectiveSession,
-                        geometryID: effectiveGeometry,
-                        owner: owner,
-                        binding: effectiveBinding,
-                        authorizationSequence: effectiveAuth
+                        context: pinnedContext
                     )
                 }
                 return (gestureID, result)
@@ -291,8 +291,7 @@ public final class InputRouter: @unchecked Sendable {
         }
     }
 
-    /// 拖动移动：严格路由至手势开始时锁定的设备、绑定、会话代次、几何与授权序号，绝不发给后来选中的设备。
-    /// 正常同几何进帧不取消手势。
+    /// 拖动移动：严格复用手势按下瞬间钉死的不可变 `InputContext`，绝不迁移至新会话、新连接或新选中设备。
     @discardableResult
     public func updateGesture(
         gestureID: UUID,
@@ -300,15 +299,18 @@ public final class InputRouter: @unchecked Sendable {
         viewport: SurfaceViewport
     ) -> InputDispatchResult {
         guard let pinned = pinnedGestureMatching(gestureID),
-              let session = sessionFor(pinned.deviceID) else {
+              let session = sessionFor(pinned.context.deviceID) else {
             return .rejected(.gestureMismatch)
         }
-        let snapshot = session.currentSnapshot
-        guard snapshot.session == pinned.session,
-              let frame = snapshot.latestFrame,
-              frame.geometryID == pinned.geometryID else {
-            cancelActiveGesture(forDevice: pinned.deviceID, channelTrusted: false)
-            return .rejected(.geometryMismatch(expected: snapshot.latestFrame?.geometryID ?? 0, actual: pinned.geometryID))
+        let permitSnap = session.currentPermitSnapshot
+        if permitSnap.session != pinned.context.session {
+            cancelActiveGesture(forDevice: pinned.context.deviceID, channelTrusted: false)
+            return .rejected(.staleSession(expected: permitSnap.session.generation, actual: pinned.context.session.generation))
+        }
+        guard let frame = permitSnap.latestFrame,
+              frame.geometryID == pinned.context.geometryID else {
+            cancelActiveGesture(forDevice: pinned.context.deviceID, channelTrusted: false)
+            return .rejected(.geometryMismatch(expected: permitSnap.latestFrame?.geometryID ?? 0, actual: pinned.context.geometryID))
         }
 
         switch CoordinateMapper.map(viewPoint: viewPoint, viewport: viewport, frame: frame) {
@@ -316,17 +318,23 @@ public final class InputRouter: @unchecked Sendable {
             return .rejected(reason)
         case .success(let mapped):
             let intent = InputIntent(
-                session: pinned.session,
-                geometryID: pinned.geometryID,
-                owner: pinned.owner,
+                intentID: UUID(),
+                context: pinned.context,
                 gestureID: pinned.gestureID,
                 sequence: allocateSequence(),
                 action: .touchMove(mapped.displayNormalized),
-                enqueuedAtNanoseconds: clock.nowNanoseconds(),
-                expectedBinding: pinned.binding,
-                authorizationSequence: pinned.authorizationSequence
+                enqueuedAtNanoseconds: clock.nowNanoseconds()
             )
-            return session.inputExecutor.dispatchSynchronously(intent)
+            let result = session.inputExecutor.dispatchSynchronously(intent)
+            if case .rejected(let reason) = result {
+                switch reason {
+                case .staleSession, .staleConnectionEpoch, .gestureMismatch, .transportDisconnected:
+                    _ = popPinnedGesture(matching: gestureID)
+                default:
+                    break
+                }
+            }
+            return result
         }
     }
 
@@ -338,15 +346,18 @@ public final class InputRouter: @unchecked Sendable {
         viewport: SurfaceViewport
     ) -> InputDispatchResult {
         guard let pinned = popPinnedGesture(matching: gestureID),
-              let session = sessionFor(pinned.deviceID) else {
+              let session = sessionFor(pinned.context.deviceID) else {
             return .rejected(.gestureMismatch)
         }
-        let snapshot = session.currentSnapshot
-        guard snapshot.session == pinned.session,
-              let frame = snapshot.latestFrame,
-              frame.geometryID == pinned.geometryID else {
+        let permitSnap = session.currentPermitSnapshot
+        if permitSnap.session != pinned.context.session {
             session.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: false)
-            return .rejected(.staleSession(expected: snapshot.session.generation, actual: pinned.session.generation))
+            return .rejected(.staleSession(expected: permitSnap.session.generation, actual: pinned.context.session.generation))
+        }
+        guard let frame = permitSnap.latestFrame,
+              frame.geometryID == pinned.context.geometryID else {
+            session.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: false)
+            return .rejected(.geometryMismatch(expected: permitSnap.latestFrame?.geometryID ?? 0, actual: pinned.context.geometryID))
         }
 
         let action: InputAction
@@ -357,15 +368,12 @@ public final class InputRouter: @unchecked Sendable {
         }
 
         let intent = InputIntent(
-            session: pinned.session,
-            geometryID: pinned.geometryID,
-            owner: pinned.owner,
+            intentID: UUID(),
+            context: pinned.context,
             gestureID: pinned.gestureID,
             sequence: allocateSequence(),
             action: action,
-            enqueuedAtNanoseconds: clock.nowNanoseconds(),
-            expectedBinding: pinned.binding,
-            authorizationSequence: pinned.authorizationSequence
+            enqueuedAtNanoseconds: clock.nowNanoseconds()
         )
         return session.inputExecutor.dispatchSynchronously(intent)
     }
@@ -377,22 +385,29 @@ public final class InputRouter: @unchecked Sendable {
         to deviceID: UUID,
         owner: InputOwner = .localUser,
         expectedBinding: SurfaceBindingKey? = nil,
-        authorizationSequence: UInt64? = nil
+        authorizationSequence: UInt64? = nil,
+        pinnedConnectionEpoch: UInt64? = nil
     ) -> InputDispatchResult {
         guard let session = sessionFor(deviceID) else {
             return .rejected(.transportDisconnected)
         }
-        let snapshot = session.currentSnapshot
-        let intent = InputIntent(
-            session: snapshot.session,
-            geometryID: snapshot.latestFrame?.geometryID ?? 0,
+        let permitSnap = session.currentPermitSnapshot
+        let context = InputContext(
+            deviceID: deviceID,
+            session: permitSnap.session,
+            connectionEpoch: pinnedConnectionEpoch ?? permitSnap.connectionEpoch,
+            authorizationSequence: authorizationSequence ?? permitSnap.authorizationSequence,
+            geometryID: permitSnap.latestFrame?.geometryID ?? 0,
             owner: owner,
+            binding: expectedBinding ?? permitSnap.activePresentation?.binding
+        )
+        let intent = InputIntent(
+            intentID: UUID(),
+            context: context,
             gestureID: nil,
             sequence: allocateSequence(),
             action: action,
-            enqueuedAtNanoseconds: clock.nowNanoseconds(),
-            expectedBinding: expectedBinding ?? snapshot.activePresentation?.binding,
-            authorizationSequence: authorizationSequence ?? snapshot.authorizationSequence
+            enqueuedAtNanoseconds: clock.nowNanoseconds()
         )
         return session.inputExecutor.dispatchSynchronously(intent)
     }
