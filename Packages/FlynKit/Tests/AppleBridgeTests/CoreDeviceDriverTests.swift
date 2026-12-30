@@ -1516,7 +1516,11 @@ async def main():
             w_seq += 1
             w_ts += 10
             src_w.sendto(make_rtp(w_seq, w_ts, True, hevc_nal(19, b"\\x55\\x66")), udp_w.getsockname())
+        batch_deadline = asyncio.get_running_loop().time() + 5.0
         while bridge_w.rtp_packets_received < w_seq:
+            assert asyncio.get_running_loop().time() < batch_deadline, (
+                f"timed out waiting for batch {batch}: received={bridge_w.rtp_packets_received}, expected={w_seq}"
+            )
             await asyncio.sleep(0.001)
             while True:
                 try:
