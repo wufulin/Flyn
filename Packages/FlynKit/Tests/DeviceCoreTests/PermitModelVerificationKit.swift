@@ -796,6 +796,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
                 geometryID = 0
+                latestOrientation = .unknown
+                latestSourceSize = PixelSize(width: 0, height: 0)
                 acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
                 highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
                 controlReady = false
@@ -1036,6 +1038,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
+            latestOrientation = .unknown
+            latestSourceSize = PixelSize(width: 0, height: 0)
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             controlReady = false
@@ -1135,6 +1139,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
                 geometryID = 0
+                latestOrientation = .unknown
+                latestSourceSize = PixelSize(width: 0, height: 0)
             }
             revokeAuthorizationLocked(reason: "会话重建")
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -1180,6 +1186,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
+            latestOrientation = .unknown
+            latestSourceSize = PixelSize(width: 0, height: 0)
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
@@ -1203,6 +1211,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
+            videoInputFrozen = false
             controlReady = false
             requiresFreshFrameForControl = true
             revokeAuthorizationLocked(reason: "已断开")
@@ -2004,6 +2013,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
                 geometryID = 0
+                latestOrientation = .unknown
+                latestSourceSize = PixelSize(width: 0, height: 0)
                 acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
                 highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
                 controlReady = false
@@ -2258,6 +2269,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
+            latestOrientation = .unknown
+            latestSourceSize = PixelSize(width: 0, height: 0)
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             controlReady = false
@@ -2365,6 +2378,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
                 geometryID = 0
+                latestOrientation = .unknown
+                latestSourceSize = PixelSize(width: 0, height: 0)
             }
             revokeAuth(reason: "会话重建")
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2413,6 +2428,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
+            latestOrientation = .unknown
+            latestSourceSize = PixelSize(width: 0, height: 0)
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
@@ -2438,6 +2455,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
+            videoInputFrozen = false
             controlReady = false
             requiresFreshFrameForControl = true
             revokeAuth(reason: "已断开")
@@ -2628,7 +2646,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         switch action {
         case .touchDown:
             guard let gid = gestureID else { return .gestureMismatch }
-            if mutation != .allowSecondTouchDownOverwrite && (activeGesture != nil || committedTouchDownGestureIDsInEpoch.contains(gid)) {
+            if committedTouchDownGestureIDsInEpoch.contains(gid) ||
+                (mutation != .allowSecondTouchDownOverwrite && activeGesture != nil) {
                 return .gestureMismatch
             }
         case .tap, .hold:

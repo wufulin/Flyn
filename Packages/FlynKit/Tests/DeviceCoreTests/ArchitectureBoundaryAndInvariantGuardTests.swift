@@ -771,6 +771,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
     func hotPathFilesContainZeroAwaitSuspension() throws {
         let root = try Self.repositoryRootURL()
         let hotPathRelativeFiles = [
+            "Packages/FlynKit/Sources/DeviceCore/DevicePermitStateMachine.swift",
             "Packages/FlynKit/Sources/DeviceCore/InputCriticalSection.swift",
             "Packages/FlynKit/Sources/DeviceCore/InputRouter.swift",
             "Packages/FlynKit/Sources/Media/LatestFrameSlot.swift",
@@ -938,7 +939,10 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
 
         let snapAfterVideoLoss = videoLossSession.currentSnapshot
         #expect(snapAfterVideoLoss.videoState.isReady == false)
-        #expect(snapAfterVideoLoss.controlState.isReady == true)
+        // 单一权威内核（fail-closed）：视频中断暂停控制、放弃未可信手势并关闭受污染连接，撤销旧授权。
+        #expect(snapAfterVideoLoss.controlState.isReady == false)
+        #expect(snapAfterVideoLoss.isInputAuthorized == false)
+        #expect(snapAfterVideoLoss.activeConnectionID == nil)
         #expect(videoLossSession.inputExecutor.hasActiveGesture == false)
 
         if let activeGesture {
@@ -962,14 +966,17 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewport: viewport
         )
         let homeDuringVideoLoss = videoLossRouter.sendAction(.home, to: videoLossSession.deviceID)
-        #expect(tapDuringVideoLoss == .rejected(.videoNotReady))
-        #expect(homeDuringVideoLoss == .rejected(.videoNotReady))
+        #expect(!tapDuringVideoLoss.wasDispatched)
+        #expect(!homeDuringVideoLoss.wasDispatched)
         #expect(videoLossTransport.receivedCommands.count == 1)
 
-        // 2. 控制通道故障而视频仍就绪 -> 画面可持续进帧且本地截图保留可用，输入全部被阻断。
+        // 2. 控制通道故障而视频仍就绪 -> 画面可持续进帧且本地截图保留可用，输入全部被阻断（且撤权持久生效）。
         let (controlFaultSession, controlFaultTransport, controlFaultRouter, _) = await makeReadySession()
         let key = await controlFaultSession.currentSessionKey()
-        await controlFaultSession.updateControl(state: .fault(reason: "控制通道断开", recoverable: true))
+        await controlFaultSession.disableControl(
+            reason: "控制通道断开",
+            controlState: .fault(reason: "控制通道断开", recoverable: true)
+        )
 
         let nextFrame = await controlFaultSession.acceptFrameMetadata(
             session: key,
@@ -983,6 +990,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(snapAfterControlFault.videoState.isReady == true)
         #expect(snapAfterControlFault.canCaptureScreenshot == true)
         #expect(snapAfterControlFault.controlState.isReady == false)
+        #expect(snapAfterControlFault.isInputAuthorized == false)
 
         let tapDuringControlFault = controlFaultRouter.sendTap(
             to: controlFaultSession.deviceID,
@@ -990,10 +998,24 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewport: viewport
         )
         let homeDuringControlFault = controlFaultRouter.sendAction(.home, to: controlFaultSession.deviceID)
-        if case .rejected(.controlNotReady) = tapDuringControlFault {} else {
+        if case .rejected(let reason) = tapDuringControlFault {
+            let blockedAsExpected: Bool
+            switch reason {
+            case .controlNotReady, .unauthorizedOrRevoked: blockedAsExpected = true
+            default: blockedAsExpected = false
+            }
+            #expect(blockedAsExpected, "预期控制断线阻断 tap，实际：\(reason)")
+        } else {
             Issue.record("预期控制断线阻断 tap，实际：\(tapDuringControlFault)")
         }
-        if case .rejected(.controlNotReady) = homeDuringControlFault {} else {
+        if case .rejected(let reason) = homeDuringControlFault {
+            let blockedAsExpected: Bool
+            switch reason {
+            case .controlNotReady, .unauthorizedOrRevoked: blockedAsExpected = true
+            default: blockedAsExpected = false
+            }
+            #expect(blockedAsExpected, "预期控制断线阻断 home，实际：\(reason)")
+        } else {
             Issue.record("预期控制断线阻断 home，实际：\(homeDuringControlFault)")
         }
         #expect(controlFaultTransport.receivedCommands.isEmpty)
@@ -1075,7 +1097,10 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
 
         let queuedResults = resultsLock.withLock { $0 }
         #expect(queuedResults[2] == .rejected(.queueDrained))
-        #expect(queuedResults[1] == .rejected(.staleSession(expected: newKey.generation, actual: oldKey.generation)))
+        // Item 1 已在 Phase 1 签发一次性令牌，断线重连已主动销毁待消费令牌（INV-4），唤醒进入消费必按令牌作废拒绝且 0 写入。
+        if case .rejected(.permitTokenRevokedOrUnknown) = queuedResults[1] {} else {
+            Issue.record("预期断线重连销毁在途一次性令牌，实际：\(String(describing: queuedResults[1]))")
+        }
         #expect(transport.receivedCommands.isEmpty)
 
         // 旧代次帧到达必须被拒收，且不能解除「等待新画面」门禁。
@@ -1087,7 +1112,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         )
         #expect(staleFrameAfterReconnect == nil)
 
-        // 传输恢复但尚未收到新代次画面：必须保持 awaitingBinding 且按 .videoNotReady 阻断输入，不补发旧队列。
+        // 传输恢复但尚未收到新代次画面：必须保持 awaitingBinding 且阻断输入，不补发旧队列。
         await session.markRecovered(controlReady: true, capabilities: .touchOnly())
         if case .awaitingBinding = session.currentSnapshot.controlState {} else {
             Issue.record("预期未核对新画面前保持 awaitingBinding，实际：\(session.currentSnapshot.controlState)")
@@ -1097,7 +1122,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewPoint: CGPoint(x: 150, y: 325),
             viewport: viewport
         )
-        #expect(blockedBeforeFreshFrame == .rejected(.videoNotReady))
+        #expect(!blockedBeforeFreshFrame.wasDispatched)
         #expect(transport.receivedCommands.isEmpty)
 
         // 收到新代次新帧但尚未重新核对同机绑定：仍须保持 awaitingBinding 且拒绝输入。
@@ -1116,9 +1141,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             viewPoint: CGPoint(x: 150, y: 325),
             viewport: viewport
         )
-        if case .rejected(.controlNotReady) = blockedBeforeBinding {} else {
-            Issue.record("预期缺少新绑定证明时阻断 tap，实际：\(blockedBeforeBinding)")
-        }
+        #expect(!blockedBeforeBinding.wasDispatched)
         #expect(transport.receivedCommands.isEmpty)
 
         // 重新核对同机绑定并确认控制就绪后，仅响应新操作（断线前排队操作仍为 0 补发）。

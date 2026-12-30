@@ -735,6 +735,10 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
     public let nativeSize: PixelSize
     public let isPermanentlyViewOnly: Bool
     public let session: DeviceSession
+    /// 当前绑定的不可重绑定本地回放控制连接（只读观察连接状态与当次连接提交记录）。
+    public var controlConnection: ReplayControlConnection
+    /// PR 2 过渡期只读观察镜像（由 `controlConnection` 的 `onCommittedRecord` 回调单向镜像，供未修改的 `App/Flyn` 与既有测试读取累计回显，绝不作为发送路径；PR 3b 清理）。
+    @available(*, deprecated, message: "PR 3b 将移除；请读取 controlConnection.committedRecords")
     public let transport: ReplayInputTransport
     public var orientation: VideoOrientation
     public var displayGroupID: String
@@ -758,6 +762,7 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
         nativeSize: PixelSize,
         isPermanentlyViewOnly: Bool,
         session: DeviceSession,
+        controlConnection: ReplayControlConnection,
         transport: ReplayInputTransport,
         orientation: VideoOrientation = .portrait0,
         displayGroupID: String,
@@ -774,6 +779,7 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
         self.nativeSize = nativeSize
         self.isPermanentlyViewOnly = isPermanentlyViewOnly
         self.session = session
+        self.controlConnection = controlConnection
         self.transport = transport
         self.orientation = orientation
         self.displayGroupID = displayGroupID
@@ -826,6 +832,7 @@ public final class OfflineWorkspaceController {
         let windowID: WorkspaceWindowID
         let binding: SurfaceBindingKey
         let session: SessionKey
+        let connectionEpoch: UInt64
         let geometryID: UInt64
         let owner: InputOwner
         let authorizationSequence: UInt64
@@ -1158,19 +1165,27 @@ public final class OfflineWorkspaceController {
                 transport: spec.viewOnly ? .airPlay : .replay,
                 displayGroupID: spec.display
             )
-            let transport = ReplayInputTransport(connected: true, clock: clock)
+            let transportMirror = ReplayInputTransport(connected: true, clock: clock)
+            let replayConnection = ReplayControlConnection(
+                initiallyOpen: true,
+                clock: clock,
+                onCommittedRecord: { record in
+                    transportMirror.mirrorCommittedRecord(record)
+                }
+            )
             let session = DeviceSession(
                 record: record,
                 isViewOnly: spec.viewOnly,
                 isPermanentlyViewOnly: spec.viewOnly,
                 bindingRequired: false,
+                authorizationPolicy: .explicitGrantRequired,
+                requiresPresentationEvidence: true,
                 initialCapabilities: spec.viewOnly ? .viewOnly() : .fullReplay,
                 initialTier: .preview,
                 activeOwner: .localUser,
-                requiresExplicitAuthorization: true,
-                requiresPresentationEvidence: true,
+                initialScreenLockState: .unlocked,
                 clock: clock,
-                transport: transport
+                initialConnection: replayConnection
             )
             inputRouter.register(session: session)
             created.append(
@@ -1185,7 +1200,8 @@ public final class OfflineWorkspaceController {
                     nativeSize: spec.size,
                     isPermanentlyViewOnly: spec.viewOnly,
                     session: session,
-                    transport: transport,
+                    controlConnection: replayConnection,
+                    transport: transportMirror,
                     orientation: .portrait0,
                     displayGroupID: spec.display
                 )
@@ -1229,7 +1245,12 @@ public final class OfflineWorkspaceController {
                 )
             }
             if !dev.isPermanentlyViewOnly {
-                await dev.session.updateControl(state: .ready, capabilities: .fullReplay)
+                let permitSnap = dev.session.currentPermitSnapshot
+                _ = await dev.session.enableControl(
+                    capabilities: .fullReplay,
+                    expectedSession: permitSnap.session,
+                    expectedConnectionEpoch: permitSnap.connectionEpoch
+                )
             }
         }
         timeline.record(
@@ -1546,7 +1567,7 @@ public final class OfflineWorkspaceController {
         let targetOrientation = orientation ?? dev.orientation
         let targetSize = sourceSize ?? dev.nativeSize
         devices[idx].orientation = targetOrientation
-        return await dev.session.acceptFrameMetadata(
+        let accepted = await dev.session.acceptFrameMetadata(
             session: key,
             frameID: fid,
             sourceSize: targetSize,
@@ -1555,6 +1576,19 @@ public final class OfflineWorkspaceController {
             frameTag: frameTag,
             receivedAtNanoseconds: generatedAtNanoseconds ?? clock.nowNanoseconds()
         )
+        if accepted != nil,
+           !dev.isPermanentlyViewOnly,
+           devices[idx].recoveryPhase == .live {
+            let permitSnap = dev.session.currentPermitSnapshot
+            if !permitSnap.controlReady {
+                _ = await dev.session.enableControl(
+                    capabilities: .fullReplay,
+                    expectedSession: permitSnap.session,
+                    expectedConnectionEpoch: permitSnap.connectionEpoch
+                )
+            }
+        }
+        return accepted
     }
 
     // MARK: - 撤权、弹层归属、焦点与窗口生命周期（FLYN-004 / FLYN-005 / P0-R2-1 / P1-R2-2）
@@ -2586,6 +2620,7 @@ public final class OfflineWorkspaceController {
             return
         }
 
+        let permitBeforeGrant = dev.session.currentPermitSnapshot
         if let hook = onBeforeAuthorizationAwait {
             await hook()
         }
@@ -2599,7 +2634,12 @@ public final class OfflineWorkspaceController {
             return
         }
 
-        if let authSeq = await dev.session.grantInputAuthorization(owner: .localUser) {
+        if let authSeq = await dev.session.grantInputAuthorization(
+            owner: .localUser,
+            expectedSession: permitBeforeGrant.session,
+            expectedConnectionEpoch: permitBeforeGrant.connectionEpoch,
+            expectedAuthorizationSequence: permitBeforeGrant.authorizationSequence
+        ) {
             guard isScopeTokenValid(scopeBeforeGrant),
                   isApplicationActive,
                   !isApplicationModalPresented,
@@ -2849,6 +2889,7 @@ public final class OfflineWorkspaceController {
         if globalInputTargetID != deviceID || !snapshot.isInputAuthorized {
             revokeGlobalInputTargetSynchronously(reason: "首击切换目标至 \(dev.watermarkID)", endActiveGestureIfTrusted: true, bumpGlobalEpoch: false)
             let scopeBeforeGrant = captureScopeToken(windowID: windowID, deviceID: deviceID)
+            let permitBeforeGrant = dev.session.currentPermitSnapshot
 
             if let hook = onBeforeAuthorizationAwait {
                 await hook()
@@ -2864,7 +2905,12 @@ public final class OfflineWorkspaceController {
                 return .blockedNotReady(deviceID, reason: "首击授权挂起期间状态已撤权或变化")
             }
 
-            guard let authSeq = await dev.session.grantInputAuthorization(owner: owner) else {
+            guard let authSeq = await dev.session.grantInputAuthorization(
+                owner: owner,
+                expectedSession: permitBeforeGrant.session,
+                expectedConnectionEpoch: permitBeforeGrant.connectionEpoch,
+                expectedAuthorizationSequence: permitBeforeGrant.authorizationSequence
+            ) else {
                 activePress = .blockedNotReady(deviceID: deviceID, reason: "无法授予输入权")
                 return .blockedNotReady(deviceID, reason: "无法授予输入权")
             }
@@ -2919,12 +2965,13 @@ public final class OfflineWorkspaceController {
             }
         }
 
-        // 6. 已选中且授权有效：在按下时固定目标、绑定、代次、几何、操作者、授权序号与三层作用域令牌。
+        // 6. 已选中且授权有效：在按下时固定目标、绑定、代次、连接纪元、几何、操作者、授权序号与三层作用域令牌。
         let armed = ArmedPress(
             deviceID: deviceID,
             windowID: windowID,
             binding: presentation.binding,
             session: snapshot.session,
+            connectionEpoch: snapshot.connectionEpoch,
             geometryID: geometryFrame.geometryID,
             owner: owner,
             authorizationSequence: snapshot.authorizationSequence,
@@ -2990,7 +3037,8 @@ public final class OfflineWorkspaceController {
                     expectedBinding: armed.binding,
                     authorizationSequence: armed.authorizationSequence,
                     pinnedSession: armed.session,
-                    pinnedGeometryID: armed.geometryID
+                    pinnedGeometryID: armed.geometryID,
+                    pinnedConnectionEpoch: armed.connectionEpoch
                 )
                 guard let gestureID, beginResult.wasDispatched else {
                     activePress = nil
@@ -3082,7 +3130,8 @@ public final class OfflineWorkspaceController {
                     expectedBinding: armed.binding,
                     authorizationSequence: armed.authorizationSequence,
                     pinnedSession: armed.session,
-                    pinnedGeometryID: armed.geometryID
+                    pinnedGeometryID: armed.geometryID,
+                    pinnedConnectionEpoch: armed.connectionEpoch
                 )
                 if case .rejected(let reason) = tapResult {
                     lastStatusMessage = reason.userMessage
@@ -3140,6 +3189,23 @@ public final class OfflineWorkspaceController {
         let dev = devices[idx]
         let newKey = await dev.session.currentSessionKey()
         devices[idx].recoveryPhase = .recoveringAwaitingPresentation(targetGeneration: newKey.generation)
+        // 若掉线放弃手势时关闭了受污染连接，恢复期重新建立一条全新的不可重绑定回放控制连接。
+        if !dev.isPermanentlyViewOnly && dev.session.currentPermitSnapshot.activeConnectionID == nil {
+            let mirror = dev.transport
+            let freshConn = ReplayControlConnection(
+                initiallyOpen: true,
+                clock: clock,
+                onCommittedRecord: { record in
+                    mirror.mirrorCommittedRecord(record)
+                }
+            )
+            _ = dev.session.attachControlConnection(freshConn)
+            devices[idx].controlConnection = freshConn
+        }
+        // 换代已按架构边界清空旧画布绑定；恢复流时为仍在打开的宿主窗口重新建立本代次画布绑定。
+        if let activeSurfaceBinding = surfaceBindingsByDevice[deviceID] {
+            dev.session.bindSurfaceSynchronously(activeSurfaceBinding)
+        }
         var frame: FrameSnapshot? = nil
         if produceMetadataFrame {
             let minNextFrameID = (dev.session.currentSnapshot.latestFrame?.frameID ?? 0) &+ 1
@@ -3153,9 +3219,12 @@ public final class OfflineWorkspaceController {
                 receivedAtNanoseconds: clock.nowNanoseconds()
             )
         }
-        await dev.session.markRecovered(
+        let recoverSnap = dev.session.currentPermitSnapshot
+        _ = await dev.session.markRecovered(
             controlReady: !dev.isPermanentlyViewOnly,
-            capabilities: dev.isPermanentlyViewOnly ? .viewOnly() : .fullReplay
+            capabilities: dev.isPermanentlyViewOnly ? .viewOnly() : .fullReplay,
+            expectedSession: recoverSnap.session,
+            expectedConnectionEpoch: recoverSnap.connectionEpoch
         )
         timeline.record(
             deviceID: deviceID,
