@@ -645,7 +645,7 @@ struct AndroidControlledInputOfflineTests {
             viewport: viewport,
             durationMilliseconds: 750
         ) { _ in
-            _ = await mockServer.waitForControlBytes(atLeast: 32)
+            _ = await mockServer.waitForControlBytes(atLeast: 32, timeoutMs: 3000)
             await driver.setViewOnly(true)
         }
         #expect(holdRes.downResult.wasDispatched == true)
@@ -719,6 +719,7 @@ struct AndroidControlledInputOfflineTests {
         #expect(swipeRes.moveResults[0].wasDispatched && swipeRes.moveResults[1].wasDispatched)
         #expect(!swipeRes.moveResults[2].wasDispatched)
 
+        _ = await mockServer2.waitForControlBytes(atLeast: 96, timeoutMs: 3000)
         try? await Task.sleep(for: .milliseconds(30))
         let swipeMsgs = try ScrcpyControlDecoder.decodeAll(mockServer2.snapshotControlBytes())
         // 仅含 1 DOWN + 2 MOVE = 3 条，无后续 MOVE 或 UP。
@@ -1698,7 +1699,7 @@ struct AndroidControlledInputOfflineTests {
             router.register(session: driver.session)
             let (_, downRes) = router.beginGesture(on: rec.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
             #expect(downRes.wasDispatched)
-            _ = await mockServer.waitForControlBytes(atLeast: 32)
+            _ = await mockServer.waitForControlBytes(atLeast: 32, timeoutMs: 3000)
             await driver.setViewOnly(true)
             driver.session.setScreenLockState(.locked(reason: "仅投屏期间锁屏"))
             driver.session.setScreenLockState(.unlocked)

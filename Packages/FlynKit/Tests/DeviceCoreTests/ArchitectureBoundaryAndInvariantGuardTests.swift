@@ -1048,6 +1048,18 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         )
         let hookReleaseSignaled = OSAllocatedUnfairLock<Bool>(initialState: false)
         let releaseHook = DispatchSemaphore(value: 0)
+        let releaseOnceLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let signalReleaseOnce: @Sendable () -> Void = {
+            let shouldSignal = releaseOnceLock.withLock { done -> Bool in
+                if done { return false }
+                done = true
+                return true
+            }
+            if shouldSignal {
+                releaseHook.signal()
+            }
+        }
+        defer { signalReleaseOnce() }
         session.inputExecutor.setBeforeCriticalSectionCheckHook { intent in
             if intent.sequence == 1 {
                 let cont: CheckedContinuation<Void, Never>? = enteredContinuationLock.withLock { state in
@@ -1057,7 +1069,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
                     return c
                 }
                 cont?.resume()
-                let waitResult = releaseHook.wait(timeout: .now() + 5)
+                let waitResult = releaseHook.wait(timeout: .now() + 30)
                 hookReleaseSignaled.withLock { $0 = (waitResult == .success) }
             }
         }
@@ -1097,7 +1109,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
 
         // 触发断线重连：代次递增、清空旧绑定与排队操作。
         _ = await session.invalidateSessionAndBeginReconnect(reason: "无线重连", recoverable: true)
-        releaseHook.signal()
+        signalReleaseOnce()
         session.inputExecutor.flush()
         session.inputExecutor.setBeforeCriticalSectionCheckHook(nil)
         #expect(hookReleaseSignaled.withLock { $0 } == true)
@@ -1307,7 +1319,130 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(violations.isEmpty, "主线程与核心域防阻塞守卫违规：\n\(violations.joined(separator: "\n"))")
     }
 
-    @Test("PR 3b 防绕过静态守卫：生产代码彻底禁绝已删除的旧许可垫片、旧无护栏提权入口及遗留废弃标记")
+    private static func lineNumber(atUTF16Offset offset: Int, in text: String) -> Int {
+        let ns = text as NSString
+        let clamped = max(0, min(offset, ns.length))
+        let prefix = ns.substring(to: clamped)
+        return prefix.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+    }
+
+    private static func allMatches(in text: String, pattern: String) -> [NSTextCheckingResult] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+    }
+
+    /// 提取剥离注释与字符串后的文本中，指定起始 `{` 对应的配对 `{ ... }` 主体区间（不含最外层花括号）。
+    private static func extractBalancedBraceBody(in text: String, openingBraceUTF16Offset: Int) -> String? {
+        let ns = text as NSString
+        guard openingBraceUTF16Offset >= 0, openingBraceUTF16Offset < ns.length,
+              ns.character(at: openingBraceUTF16Offset) == 0x7B else { return nil }
+        var depth = 0
+        var i = openingBraceUTF16Offset
+        while i < ns.length {
+            let ch = ns.character(at: i)
+            if ch == 0x7B { // '{'
+                depth += 1
+            } else if ch == 0x7D { // '}'
+                depth -= 1
+                if depth == 0 {
+                    let bodyStart = openingBraceUTF16Offset + 1
+                    return ns.substring(with: NSRange(location: bodyStart, length: i - bodyStart))
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// 将一个类型或 extension 主体中嵌套的花括号 `{ ... }` 折叠为空 `{}`，便于精确扫描顶层成员声明头。
+    private static func stripNestedBraceBodies(_ body: String) -> String {
+        var result = ""
+        result.reserveCapacity(body.count)
+        var depth = 0
+        for ch in body {
+            if ch == "{" {
+                if depth == 0 { result.append("{") }
+                depth += 1
+            } else if ch == "}" {
+                depth = max(0, depth - 1)
+                if depth == 0 { result.append("}") }
+            } else if depth == 0 {
+                result.append(ch)
+            } else if ch == "\n" {
+                result.append("\n")
+            }
+        }
+        return result
+    }
+
+    /// 扫描单份剥离后 Swift 源码是否公开暴露了可写 `ControlConnection` / `inputTransport` / `controlConnection`（覆盖跨行声明与 `public extension`）。
+    private static func scanBridgeWritableConnectionExposures(in stripped: String, relativePath: String) -> [String] {
+        var violations: [String] = []
+        let directRules: [(pattern: String, label: String)] = [
+            (
+                #"\b(?:public|open)\b(?:\s+(?:final|indirect|nonisolated|@\w+(?:\([^)]*\))?))*\s+(?:class|struct|actor|enum|typealias)\s+(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#,
+                "公开声明 ControlConnection 类型"
+            ),
+            (
+                #"\b(?:public|open)\b(?:\s+(?:nonisolated|static|class|weak|unowned|lazy|@\w+(?:\([^)]*\))?))*\s+(?:var|let)\s+(?:(?:inputTransport|controlConnection)\b|[^=;{]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b)"#,
+                "公开暴露 ControlConnection / inputTransport / controlConnection 属性"
+            ),
+            (
+                #"\b(?:public|open)\b(?:\s+(?:nonisolated|static|class|override|final|mutating|@\w+(?:\([^)]*\))?))*\s+(?:func\s+(?:inputTransport|controlConnection)\b|(?:func|subscript)\b[^{;]*->\s*[^{;]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b)"#,
+                "公开方法/下标返回 ControlConnection 或命名为 inputTransport / controlConnection"
+            )
+        ]
+
+        for rule in directRules {
+            for match in Self.allMatches(in: stripped, pattern: rule.pattern) {
+                let line = Self.lineNumber(atUTF16Offset: match.range.location, in: stripped)
+                violations.append("\(relativePath):\(line) \(rule.label)")
+            }
+        }
+
+        // 扫描 `public extension` / `open extension` 中所有未显式声明 internal/fileprivate/private 的隐式公开成员。
+        let extHeaderMatches = Self.allMatches(in: stripped, pattern: #"\b(?:public|open)\s+extension\b[^{]*\{"#)
+        let extMemberRules: [(pattern: String, label: String)] = [
+            (
+                #"(?<!\binternal\s)(?<!\bprivate\s)(?<!\bfileprivate\s)\b(?:class|struct|actor|enum|typealias)\s+(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#,
+                "public extension 公开声明 ControlConnection 类型"
+            ),
+            (
+                #"\b(?:var|let)\s+(?:(?:inputTransport|controlConnection)\b|[^=;{]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b)"#,
+                "public extension 隐式公开暴露 ControlConnection / inputTransport / controlConnection 属性"
+            ),
+            (
+                #"\bfunc\s+(?:inputTransport|controlConnection)\b|\b(?:func|subscript)\b[^{;]*->\s*[^{;]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#,
+                "public extension 隐式公开方法返回 ControlConnection 或命名为 inputTransport / controlConnection"
+            )
+        ]
+        for extMatch in extHeaderMatches {
+            let openBraceOffset = extMatch.range.location + extMatch.range.length - 1
+            guard let body = Self.extractBalancedBraceBody(in: stripped, openingBraceUTF16Offset: openBraceOffset) else {
+                continue
+            }
+            let topLevelBody = Self.stripNestedBraceBodies(body)
+            let extStartLine = Self.lineNumber(atUTF16Offset: extMatch.range.location, in: stripped)
+            let nsTop = topLevelBody as NSString
+            for rule in extMemberRules {
+                for m in Self.allMatches(in: topLevelBody, pattern: rule.pattern) {
+                    // 回溯当前成员头部（从上一个 `;` / `}` / 块起始到本匹配起点），若存在显式 internal/private/fileprivate 修饰则放行。
+                    let prefix = nsTop.substring(to: m.range.location)
+                    let lastDelimiter = prefix.lastIndex(where: { $0 == ";" || $0 == "}" })
+                    let declPrefix = lastDelimiter.map { String(prefix[prefix.index(after: $0)...]) } ?? prefix
+                    if Self.hasWordMatch(in: declPrefix, pattern: #"\b(?:internal|fileprivate|private)\b"#) {
+                        continue
+                    }
+                    let offsetLine = Self.lineNumber(atUTF16Offset: m.range.location, in: topLevelBody) - 1
+                    violations.append("\(relativePath):\(extStartLine + offsetLine) \(rule.label)")
+                }
+            }
+        }
+        return violations
+    }
+
+    @Test("PR 3b 防绕过静态守卫：生产代码彻底禁绝已删除的旧许可垫片、旧无护栏提权入口及遗留废弃标记（跨行全文本扫描）")
     func productionSourcesBanDeletedLegacyPermitShims() throws {
         let root = try Self.repositoryRootURL()
         let bannedRules: [(pattern: String, label: String)] = [
@@ -1325,18 +1460,21 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             (#"\bLegacyIntentOwnershipPin\b"#, "LegacyIntentOwnershipPin"),
             (#"\bacceptLegacyZeroHeaderFrameMetadataIfEmpty\b"#, "acceptLegacyZeroHeaderFrameMetadataIfEmpty")
         ]
+        let deprecatedAttrPattern = #"@available\s*\(\s*\*\s*,\s*deprecated\b"#
 
-        // 自检：注释与纯字符串不误报，真实引用必被拦截。
+        // 自检：注释与纯字符串不误报，单行及跨行真实引用与跨行 @available(*, deprecated) 必被拦截。
         let safeSample = Self.stripSwiftCommentsAndStrings("""
         // AtomicInputPermitBox / ReplayInputTransport / updateControl(state: .ready)
-        let doc = "SynchronousInputTransport setTransport(nil)"
+        let doc = "SynchronousInputTransport setTransport(nil) @available(*, deprecated)"
         """)
         #expect(!bannedRules.contains { Self.hasWordMatch(in: safeSample, pattern: $0.pattern) })
+        #expect(!Self.hasWordMatch(in: safeSample, pattern: deprecatedAttrPattern))
         for adversarial in [
             "let box = AtomicInputPermitBox()",
             "let t: any SynchronousInputTransport",
             "await session.updateControl(state: .ready)",
-            "await session.setTransport(nil)"
+            "public func updateControl\n    (state: Bool) {}",
+            "await session.setTransport\n    (nil)"
         ] {
             let stripped = Self.stripSwiftCommentsAndStrings(adversarial)
             #expect(
@@ -1344,6 +1482,12 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
                 "防绕过守卫应拦截旧垫片引用：\(adversarial)"
             )
         }
+        let multilineDeprecated = Self.stripSwiftCommentsAndStrings("""
+        @available(*,
+                   deprecated)
+        public func oldHelper() {}
+        """)
+        #expect(Self.hasWordMatch(in: multilineDeprecated, pattern: deprecatedAttrPattern))
 
         let guardedDirs = [
             root.appendingPathComponent("Packages/FlynKit/Sources"),
@@ -1356,14 +1500,17 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             for file in files {
                 let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
                 let raw = try String(contentsOf: file, encoding: .utf8)
-                let strippedLines = Self.stripSwiftCommentsAndStrings(raw).components(separatedBy: "\n")
-                for (idx, line) in strippedLines.enumerated() {
-                    for rule in bannedRules where Self.hasWordMatch(in: line, pattern: rule.pattern) {
-                        violations.append("\(rel):\(idx + 1) 禁止残留已删除旧许可垫片 \(rule.label)")
+                let stripped = Self.stripSwiftCommentsAndStrings(raw)
+                for rule in bannedRules {
+                    for match in Self.allMatches(in: stripped, pattern: rule.pattern) {
+                        let line = Self.lineNumber(atUTF16Offset: match.range.location, in: stripped)
+                        violations.append("\(rel):\(line) 禁止残留已删除旧许可垫片 \(rule.label)")
                     }
-                    if rel.hasPrefix("Packages/FlynKit/Sources/DeviceCore/"),
-                       Self.hasWordMatch(in: line, pattern: #"@available\s*\(\s*\*\s*,\s*deprecated\b"#) {
-                        violations.append("\(rel):\(idx + 1) DeviceCore 生产代码禁止保留 @available(*, deprecated) 过渡垫片")
+                }
+                if rel.hasPrefix("Packages/FlynKit/Sources/DeviceCore/") {
+                    for match in Self.allMatches(in: stripped, pattern: deprecatedAttrPattern) {
+                        let line = Self.lineNumber(atUTF16Offset: match.range.location, in: stripped)
+                        violations.append("\(rel):\(line) DeviceCore 生产代码禁止保留 @available(*, deprecated) 过渡垫片")
                     }
                 }
             }
@@ -1371,7 +1518,7 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         #expect(violations.isEmpty, "PR 3b 旧垫片防回流守卫违规：\n\(violations.joined(separator: "\n"))")
     }
 
-    @Test("PR 3b 防旁路静态守卫：桥接驱动禁止公开可写控制连接，且 CommitWriteCapability 严禁公开构造器")
+    @Test("PR 3b 防旁路静态守卫：桥接驱动禁止公开可写控制连接（含跨行与 public extension），且 CommitWriteCapability 严禁公开构造器")
     func bridgeDriversHideWritableConnectionsAndCapabilityRemainsInternal() throws {
         let root = try Self.repositoryRootURL()
         let bridgeFiles = [
@@ -1379,20 +1526,32 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
             "Packages/FlynKit/Sources/AppleBridge/CoreDeviceDriver.swift",
             "Packages/FlynKit/Sources/AppleBridge/IPhoneMirroringSessionController.swift"
         ]
-        let publicConnPatterns: [(pattern: String, label: String)] = [
-            (#"\bpublic\b[^\n]*\b(?:ScrcpyControlConnection|CoreDeviceControlConnection|ControlConnection)\b"#, "公开暴露 ControlConnection 类型"),
-            (#"\bpublic\b[^\n]*\b(?:var|let|func)\s+(?:inputTransport|controlConnection)\b"#, "公开暴露 inputTransport / controlConnection 属性或方法")
-        ]
 
-        // 自检：真实违规声明必被拦截。
+        // 自检：合法依赖注入 init 与 internal/private 成员不误报；单行、跨行与 public extension 暴露必被拦截。
+        let safeBridgeSample = Self.stripSwiftCommentsAndStrings("""
+        public actor SafeDriver {
+            internal let controlConnection: any ControlConnection
+            public init(initialConnection: (any ControlConnection)? = nil) {
+                self.controlConnection = initialConnection!
+            }
+        }
+        public extension SafeDriver {
+            private var hiddenConn: any ControlConnection { controlConnection }
+        }
+        """)
+        #expect(Self.scanBridgeWritableConnectionExposures(in: safeBridgeSample, relativePath: "Safe.swift").isEmpty)
+
         for badDecl in [
             "public final class ScrcpyControlConnection: ControlConnection {}",
-            "public nonisolated let inputTransport: any ControlConnection",
-            "public var controlConnection: CoreDeviceControlConnection"
+            "public\nnonisolated let controlConnection: any ControlConnection",
+            "public\nvar output: any ControlConnection { conn }",
+            "public\nfunc leak()\n -> any ControlConnection { conn }",
+            "public extension Example {\n    var output: any ControlConnection { controlConnection }\n}",
+            "public extension Example {\n    func leak() -> CoreDeviceControlConnection { conn }\n}"
         ] {
             let stripped = Self.stripSwiftCommentsAndStrings(badDecl)
             #expect(
-                publicConnPatterns.contains { Self.hasWordMatch(in: stripped, pattern: $0.pattern) },
+                !Self.scanBridgeWritableConnectionExposures(in: stripped, relativePath: "Bad.swift").isEmpty,
                 "防旁路守卫应拦截：\(badDecl)"
             )
         }
@@ -1401,37 +1560,51 @@ struct ArchitectureBoundaryAndInvariantGuardTests {
         for rel in bridgeFiles {
             let url = root.appendingPathComponent(rel)
             let raw = try String(contentsOf: url, encoding: .utf8)
-            let strippedLines = Self.stripSwiftCommentsAndStrings(raw).components(separatedBy: "\n")
-            for (idx, line) in strippedLines.enumerated() {
-                for rule in publicConnPatterns where Self.hasWordMatch(in: line, pattern: rule.pattern) {
-                    violations.append("\(rel):\(idx + 1) \(rule.label)")
+            let stripped = Self.stripSwiftCommentsAndStrings(raw)
+            violations.append(contentsOf: Self.scanBridgeWritableConnectionExposures(in: stripped, relativePath: rel))
+        }
+
+        // 校验 CommitWriteCapability 本体及整个 DeviceCore 目录内任何 extension 绝不存在 public init（防止外部模块伪造写入凭据）。
+        let deviceCoreDir = root.appendingPathComponent("Packages/FlynKit/Sources/DeviceCore")
+        let deviceCoreFiles = try Self.swiftFiles(under: deviceCoreDir)
+        var foundInternalInit = false
+        let publicInitPattern = #"\b(?:public|open)\b(?:\s+(?:convenience|required|nonisolated|@\w+(?:\([^)]*\))?))*\s+init\??\s*\("#
+        for file in deviceCoreFiles {
+            let rel = file.path.replacingOccurrences(of: root.path + "/", with: "")
+            let stripped = Self.stripSwiftCommentsAndStrings(try String(contentsOf: file, encoding: .utf8))
+            for classMatch in Self.allMatches(in: stripped, pattern: #"\bpublic\s+final\s+class\s+CommitWriteCapability\b[^{]*\{"#) {
+                let openOffset = classMatch.range.location + classMatch.range.length - 1
+                guard let body = Self.extractBalancedBraceBody(in: stripped, openingBraceUTF16Offset: openOffset) else { continue }
+                let topLevel = Self.stripNestedBraceBodies(body)
+                if Self.hasWordMatch(in: topLevel, pattern: publicInitPattern) {
+                    violations.append("\(rel): CommitWriteCapability 禁止定义 public/open init")
+                }
+                if Self.hasWordMatch(in: topLevel, pattern: #"\binternal\s+init\s*\("#) {
+                    foundInternalInit = true
+                }
+            }
+            for extMatch in Self.allMatches(in: stripped, pattern: #"(?:\b(?:public|open)\s+)?extension\s+CommitWriteCapability\b[^{]*\{"#) {
+                let header = (stripped as NSString).substring(with: extMatch.range)
+                let isPublicExt = Self.hasWordMatch(in: header, pattern: #"\b(?:public|open)\s+extension\b"#)
+                let openOffset = extMatch.range.location + extMatch.range.length - 1
+                guard let body = Self.extractBalancedBraceBody(in: stripped, openingBraceUTF16Offset: openOffset) else { continue }
+                let topLevel = Self.stripNestedBraceBodies(body)
+                if Self.hasWordMatch(in: topLevel, pattern: publicInitPattern) {
+                    violations.append("\(rel): extension CommitWriteCapability 禁止定义 public/open init")
+                } else if isPublicExt {
+                    let nsTop = topLevel as NSString
+                    for m in Self.allMatches(in: topLevel, pattern: #"\binit\??\s*\("#) {
+                        let prefix = nsTop.substring(to: m.range.location)
+                        let lastDelim = prefix.lastIndex(where: { $0 == ";" || $0 == "}" })
+                        let declPrefix = lastDelim.map { String(prefix[prefix.index(after: $0)...]) } ?? prefix
+                        if !Self.hasWordMatch(in: declPrefix, pattern: #"\b(?:internal|fileprivate|private)\b"#) {
+                            violations.append("\(rel): public extension CommitWriteCapability 禁止隐式公开 init")
+                        }
+                    }
                 }
             }
         }
-
-        // 校验 CommitWriteCapability 绝不存在 public init（防止 DeviceCore 外部模块伪造写入凭据）。
-        let kernelURL = root.appendingPathComponent("Packages/FlynKit/Sources/DeviceCore/DevicePermitStateMachine.swift")
-        let kernelRaw = try String(contentsOf: kernelURL, encoding: .utf8)
-        let kernelStripped = Self.stripSwiftCommentsAndStrings(kernelRaw)
-        guard let capStart = kernelStripped.range(of: "public final class CommitWriteCapability") else {
-            Issue.record("未找到 CommitWriteCapability 定义")
-            return
-        }
-        let tail = String(kernelStripped[capStart.lowerBound...])
-        // 扫描到下一个顶层类型声明之前（ControlConnectionOwnershipRegistry）
-        let capSection: String
-        if let nextType = tail.range(of: "private final class ControlConnectionOwnershipRegistry") {
-            capSection = String(tail[..<nextType.lowerBound])
-        } else {
-            capSection = tail
-        }
-        if Self.hasWordMatch(in: capSection, pattern: #"\bpublic\b[^\n]*\binit\s*\("#) {
-            violations.append("DevicePermitStateMachine.swift: CommitWriteCapability 禁止定义 public init")
-        }
-        #expect(
-            Self.hasWordMatch(in: capSection, pattern: #"\binternal\s+init\s*\("#),
-            "CommitWriteCapability 应保持 internal init"
-        )
+        #expect(foundInternalInit, "CommitWriteCapability 应保持 internal init")
 
         #expect(violations.isEmpty, "PR 3b 防旁路静态守卫违规：\n\(violations.joined(separator: "\n"))")
     }

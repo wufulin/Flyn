@@ -973,6 +973,65 @@ struct OfflineDualWindowRegressionTests {
         }
     }
 
+    @Test("PR #36 P2-2 回归：拖动中途掉线退役污染连接，恢复换新连接后新点击精确写入新连接并更新回显与色相")
+    @MainActor
+    func midDragDisconnectThenRecoverSwapsReplayConnectionAndEchoesNewTaps() async throws {
+        let rig = await makeRig()
+        await rig.bindAndPresentAll()
+        let ctrl = rig.controller
+        let devB = ctrl.deviceB
+        let bindingB = try #require(ctrl.currentSurfaceBinding(for: devB.id))
+        let initialConnection = devB.controlConnection
+        let center = CGPoint(x: 200, y: 320)
+
+        // 选中 B 并开启一次拖动（按下并拖动但未抬起）。
+        await ctrl.activateWindow(.main)
+        _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
+        #expect(ctrl.globalInputTargetID == devB.id)
+
+        _ = await ctrl.pointerDown(
+            in: .main,
+            surfaceID: rig.surfaceB,
+            deviceID: devB.id,
+            viewPoint: center,
+            viewport: rig.viewport
+        )
+        _ = ctrl.pointerDragged(
+            in: .main,
+            surfaceID: rig.surfaceB,
+            deviceID: devB.id,
+            viewPoint: CGPoint(x: 215, y: 340),
+            viewport: rig.viewport
+        )
+        #expect(initialConnection.committedRecords.count >= 1)
+
+        // 拖动中途模拟掉线：未闭合手势使旧连接被污染关闭。
+        await ctrl.simulateDisconnect(deviceID: devB.id)
+        #expect(initialConnection.isOpen == false)
+        let archivedCountAtDisconnect = initialConnection.committedRecords.count
+
+        // 恢复流：归档旧连接并挂载全新不可重绑定 ReplayControlConnection，真实呈现新代次首帧解锁输入。
+        _ = try #require(await ctrl.simulateRecover(deviceID: devB.id, produceMetadataFrame: true))
+        let newConnection = ctrl.deviceB.controlConnection
+        #expect(newConnection.connectionID != initialConnection.connectionID)
+        #expect(newConnection.isOpen == true)
+        #expect(ctrl.deviceB.archivedControlConnections.contains { $0.connectionID == initialConnection.connectionID })
+
+        #expect(await rig.presentCurrentFrame(for: devB.id, binding: bindingB) == true)
+
+        // 恢复后首次点按选中 B，随后二次点按真实派发到新连接。
+        _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
+        #expect(ctrl.globalInputTargetID == devB.id)
+        _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
+
+        // 新点击只写入新连接，旧归档连接保持 0 新增；新连接回显与色相均正常更新。
+        #expect(initialConnection.committedRecords.count == archivedCountAtDisconnect)
+        #expect(newConnection.committedRecords.count == 1)
+        #expect(newConnection.recentEchoes.count == 1)
+        #expect(newConnection.activeColorIndex == 1)
+        #expect(ctrl.deviceB.receivedTapCount == 1)
+    }
+
     private static func waitForSemaphore(_ semaphore: DispatchSemaphore, timeoutSeconds: Double) async -> Bool {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInteractive).async {

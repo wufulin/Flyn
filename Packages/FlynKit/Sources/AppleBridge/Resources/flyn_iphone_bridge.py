@@ -75,6 +75,12 @@ def log_stderr(message: str) -> None:
     sys.stderr.flush()
 
 
+def _rtp_ts_is_newer(ts: int, floor: int) -> bool:
+    """RFC 3550 32-bit wraparound comparison: True iff ts is strictly newer than floor."""
+    diff = (ts - floor) & 0xFFFFFFFF
+    return 0 < diff < 0x80000000
+
+
 def parse_active_session_count(status: dict[str, Any]) -> int:
     if not isinstance(status, dict):
         return 0
@@ -128,6 +134,13 @@ class FlynCoreDeviceBridge:
         self.cached_sps: Optional[bytes] = None
         self.cached_pps: Optional[bytes] = None
 
+        self._active_video_udp_sock: Optional[socket.socket] = None
+        self._video_barrier_seq: int = 0
+        self._video_max_seen_rtp_ts: Optional[int] = None
+        self._video_barrier_floor_rtp_ts: Optional[int] = None
+        self._video_barrier_last_seq: Optional[int] = None
+        self._video_barrier_dropped_timestamps: set[int] = set()
+
         self.shutdown_event = asyncio.Event()
 
     async def handle_request(self, raw_line: str) -> None:
@@ -180,9 +193,14 @@ class FlynCoreDeviceBridge:
             return
 
         if method == "set_view_only":
-            if session_gen > self.session_generation:
+            gen_advanced = session_gen > self.session_generation
+            if gen_advanced:
                 self.session_generation = session_gen
-            self.view_only = str(params.get("viewOnly", "true")).lower() == "true"
+            new_view_only = str(params.get("viewOnly", "true")).lower() == "true"
+            exiting_view_only = self.view_only and not new_view_only
+            self.view_only = new_view_only
+            if gen_advanced:
+                self._advance_video_generation_barrier()
             if self.view_only:
                 await self._close_indigo()
                 reply(True, payload={"viewOnly": "true", "indigoConnected": "false"})
@@ -201,6 +219,8 @@ class FlynCoreDeviceBridge:
                     except Exception as exc:
                         log_stderr(f"Indigo HID reconnect failed: {type(exc).__name__}")
                         indigo_connected = False
+            if exiting_view_only:
+                self._advance_video_generation_barrier()
             if indigo_connected:
                 rsd_token = f"rsd-{uuid.uuid4().hex[:12]}"
             reply(
@@ -419,6 +439,11 @@ class FlynCoreDeviceBridge:
             self.cached_vps = None
             self.cached_sps = None
             self.cached_pps = None
+            self._video_barrier_seq = 0
+            self._video_max_seen_rtp_ts = None
+            self._video_barrier_floor_rtp_ts = None
+            self._video_barrier_last_seq = None
+            self._video_barrier_dropped_timestamps.clear()
             self.video_stream_id += 1
             stream_id = self.video_stream_id
             self.video_active = True
@@ -464,28 +489,112 @@ class FlynCoreDeviceBridge:
         start_bit = (fu_header & 0x80) != 0
         return not start_bit
 
+    def _record_seen_rtp_ts(self, rtp_ts: int) -> None:
+        if self._video_max_seen_rtp_ts is None or _rtp_ts_is_newer(rtp_ts, self._video_max_seen_rtp_ts):
+            self._video_max_seen_rtp_ts = rtp_ts
+
+    def _bump_video_barrier_floor_rtp_ts(self, rtp_ts: int) -> None:
+        if self._video_barrier_floor_rtp_ts is None or _rtp_ts_is_newer(rtp_ts, self._video_barrier_floor_rtp_ts):
+            self._video_barrier_floor_rtp_ts = rtp_ts
+
+    def _advance_video_generation_barrier(self) -> None:
+        """建立同步视频换代屏障：立即排空换代前已入内核 UDP 缓冲区的旧包并锁定 RTP 时间戳下界。"""
+        self._video_barrier_seq += 1
+        sock = self._active_video_udp_sock
+        if sock is None and self.video_udp_transport is not None:
+            sock = getattr(self.video_udp_transport, "_sock", None)
+        if sock is not None:
+            for _ in range(4096):
+                try:
+                    data, addr = sock.recvfrom(65535)
+                except (BlockingIOError, InterruptedError, OSError):
+                    break
+                if len(data) < 12 or (data[0] >> 6) != 2:
+                    continue
+                if self.sender_port and addr and len(addr) >= 2 and addr[1] != self.sender_port:
+                    continue
+                if rtp_payload(data) is None:
+                    continue
+                pkt_ssrc = int.from_bytes(data[8:12], "big")
+                if self.remote_ssrc and pkt_ssrc != self.remote_ssrc:
+                    continue
+                seq = int.from_bytes(data[2:4], "big")
+                rtp_ts = int.from_bytes(data[4:8], "big")
+                self.rtp_packets_received += 1
+                self.rtp_highest_seq = extend_sequence(self.rtp_highest_seq, seq)
+                self._record_seen_rtp_ts(rtp_ts)
+                self._video_barrier_dropped_timestamps.add(rtp_ts)
+                if self._video_barrier_last_seq is None or ((seq - self._video_barrier_last_seq) & 0xFFFF) < 0x8000:
+                    self._video_barrier_last_seq = seq
+        if self._video_max_seen_rtp_ts is not None:
+            self._bump_video_barrier_floor_rtp_ts(self._video_max_seen_rtp_ts)
+
+    async def _recv_udp_with_generation(
+        self, loop: asyncio.AbstractEventLoop, sock: socket.socket
+    ) -> tuple[bytes, Any, int, int]:
+        """在实际调用 recvfrom 的瞬间同步采样 (session_generation, _video_barrier_seq)，消除就绪队列滞后重标竞态。"""
+        try:
+            data, addr = sock.recvfrom(65535)
+            return data, addr, self.session_generation, self._video_barrier_seq
+        except (BlockingIOError, InterruptedError):
+            pass
+
+        fut: asyncio.Future[tuple[bytes, Any, int, int]] = loop.create_future()
+        fd = sock.fileno()
+
+        def on_readable() -> None:
+            if fut.done():
+                return
+            try:
+                data, addr = sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(fd)
+                fut.set_exception(exc)
+                return
+            with contextlib.suppress(Exception):
+                loop.remove_reader(fd)
+            fut.set_result((data, addr, self.session_generation, self._video_barrier_seq))
+
+        loop.add_reader(fd, on_readable)
+        try:
+            return await fut
+        finally:
+            with contextlib.suppress(Exception):
+                loop.remove_reader(fd)
+
     async def _video_recv_loop(self, transport: Any, stream_id: int) -> None:
         loop = asyncio.get_running_loop()
         fu_buffer = bytearray()
         nals: list[bytes] = []
         current_au: list[bytes] = []
+        au_vps: Optional[bytes] = None
+        au_sps: Optional[bytes] = None
+        au_pps: Optional[bytes] = None
         au_is_key = False
         au_corrupt = False
         in_au = False
         au_generation: Optional[int] = None
+        au_barrier: Optional[int] = None
         au_rtp_ts: Optional[int] = None
         last_seen_generation = self.session_generation
+        last_seen_barrier = self._video_barrier_seq
         last_seq: Optional[int] = None
         last_pli_time = 0.0
         raw_udp_sock = getattr(transport, "_sock", None)
+        self._active_video_udp_sock = raw_udp_sock
 
         try:
             while self.video_active and stream_id == self.video_stream_id:
                 if raw_udp_sock is not None:
-                    data, addr = await loop.sock_recvfrom(raw_udp_sock, 65535)
+                    data, addr, recv_gen, recv_barrier = await self._recv_udp_with_generation(loop, raw_udp_sock)
                 else:
                     data = await transport.recv(65535)
                     addr = None
+                    recv_gen = self.session_generation
+                    recv_barrier = self._video_barrier_seq
 
                 if not self.video_active or stream_id != self.video_stream_id:
                     break
@@ -517,50 +626,97 @@ class FlynCoreDeviceBridge:
 
                 is_fu_cont = self._is_hevc_fu_continuation(payload) if payload else False
 
-                # PR #35 Round 3 P0-1：严禁将跨代次拼接的残缺 AU/FU 分片重新标为新代次输出。
-                # 一旦检测到 session_generation 推进，立即清空未闭合的 fu_buffer 与 current_au；
-                # 若当前包仍属于跨代残缺 AU（同 RTP 时间戳或非起始 FU 续片），将整帧标记为 au_corrupt 丢弃直至新 AU。
-                pkt_gen = self.session_generation
-                if pkt_gen != last_seen_generation:
-                    had_partial_au = in_au or bool(current_au) or bool(fu_buffer)
-                    prev_au_rtp_ts = au_rtp_ts
+                # PR #36 P0-1：若数据包在屏障推进前已从 UDP 读出但协程直到屏障后才恢复，立刻淘汰并推高屏障时间戳下界。
+                if raw_udp_sock is not None and (
+                    recv_gen != self.session_generation or recv_barrier != self._video_barrier_seq
+                ):
+                    self._record_seen_rtp_ts(rtp_ts)
+                    self._bump_video_barrier_floor_rtp_ts(rtp_ts)
+                    self._video_barrier_dropped_timestamps.add(rtp_ts)
                     fu_buffer.clear()
                     current_au.clear()
-                    au_is_key = False
-                    au_generation = None
-                    last_seen_generation = pkt_gen
-                    if had_partial_au and (rtp_ts == prev_au_rtp_ts or is_fu_cont):
-                        au_corrupt = True
-                        in_au = True
-                        au_rtp_ts = prev_au_rtp_ts
-                    elif is_fu_cont:
-                        au_corrupt = True
-                        in_au = True
-                        au_rtp_ts = rtp_ts
-                    else:
-                        au_corrupt = False
-                        in_au = False
-                        au_rtp_ts = None
-
-                # 若前一个损坏 AU 的 marker 丢失、本包已是新时间戳且非 FU 续片，则干净开启新 AU。
-                if au_corrupt and au_rtp_ts is not None and rtp_ts != au_rtp_ts and not is_fu_cont:
-                    fu_buffer.clear()
-                    current_au.clear()
-                    au_is_key = False
-                    au_corrupt = False
-                    in_au = False
-                    au_generation = None
-                    au_rtp_ts = None
-
-                if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
-                    fu_buffer.clear()
-                    current_au.clear()
+                    au_vps = au_sps = au_pps = None
                     au_is_key = False
                     au_corrupt = True
                     in_au = True
                     au_generation = None
-                    if au_rtp_ts is None:
+                    au_barrier = None
+                    au_rtp_ts = rtp_ts
+                    if last_seq is None or ((seq - last_seq) & 0xFFFF) < 0x8000:
+                        last_seq = seq
+                    continue
+
+                # 检测换代或换代屏障推进：先以旧代次已观测最大时间戳锁定下界，再同步已排空序号并清空未闭合 AU。
+                pkt_gen = recv_gen
+                cur_barrier = recv_barrier
+                if pkt_gen != last_seen_generation or cur_barrier != last_seen_barrier:
+                    if self._video_max_seen_rtp_ts is not None:
+                        self._bump_video_barrier_floor_rtp_ts(self._video_max_seen_rtp_ts)
+                    if au_rtp_ts is not None:
+                        self._bump_video_barrier_floor_rtp_ts(au_rtp_ts)
+                        self._video_barrier_dropped_timestamps.add(au_rtp_ts)
+                    if self._video_barrier_last_seq is not None:
+                        if last_seq is None or ((self._video_barrier_last_seq - last_seq) & 0xFFFF) < 0x8000:
+                            last_seq = self._video_barrier_last_seq
+                    fu_buffer.clear()
+                    current_au.clear()
+                    au_vps = au_sps = au_pps = None
+                    au_is_key = False
+                    au_corrupt = False
+                    in_au = False
+                    au_generation = None
+                    au_barrier = None
+                    au_rtp_ts = None
+                    last_seen_generation = pkt_gen
+                    last_seen_barrier = cur_barrier
+
+                self._record_seen_rtp_ts(rtp_ts)
+
+                # 换代屏障后的任意时间戳 <= 屏障下界（或处于已丢弃跨代时间戳集合）一律整帧拒绝。
+                if (
+                    self._video_barrier_floor_rtp_ts is not None
+                    and not _rtp_ts_is_newer(rtp_ts, self._video_barrier_floor_rtp_ts)
+                ) or rtp_ts in self._video_barrier_dropped_timestamps:
+                    fu_buffer.clear()
+                    current_au.clear()
+                    au_vps = au_sps = au_pps = None
+                    au_is_key = False
+                    au_corrupt = True
+                    in_au = True
+                    au_generation = None
+                    au_barrier = None
+                    au_rtp_ts = rtp_ts
+                    if last_seq is None or ((seq - last_seq) & 0xFFFF) < 0x8000:
+                        last_seq = seq
+                    continue
+
+                # 前一个 AU 缺失 marker 而进入新 RTP 时间戳：丢弃前一个未闭合 AU 与其暂存参数集。
+                if in_au and au_rtp_ts is not None and rtp_ts != au_rtp_ts:
+                    fu_buffer.clear()
+                    current_au.clear()
+                    au_vps = au_sps = au_pps = None
+                    au_is_key = False
+                    au_corrupt = False
+                    in_au = False
+                    au_generation = None
+                    au_barrier = None
+                    au_rtp_ts = None
+                    if is_fu_cont:
+                        au_corrupt = True
+                        in_au = True
                         au_rtp_ts = rtp_ts
+
+                # PR #36 P0-2：序号断裂时无条件将损坏 AU 绑定到当前包的 RTP 时间戳，并清空暂存参数集。
+                if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
+                    fu_buffer.clear()
+                    current_au.clear()
+                    au_vps = au_sps = au_pps = None
+                    au_is_key = False
+                    au_corrupt = True
+                    in_au = True
+                    au_generation = None
+                    au_barrier = None
+                    au_rtp_ts = rtp_ts
                     now_t = time.monotonic()
                     if self.sender_ip and self.sender_port and self.local_ssrc and self.remote_ssrc and (now_t - last_pli_time) > 0.3:
                         last_pli_time = now_t
@@ -573,9 +729,11 @@ class FlynCoreDeviceBridge:
                     if marker:
                         current_au.clear()
                         fu_buffer.clear()
+                        au_vps = au_sps = au_pps = None
                         au_is_key = False
                         au_corrupt = False
                         au_generation = None
+                        au_barrier = None
                         au_rtp_ts = None
                         in_au = False
                     continue
@@ -585,11 +743,15 @@ class FlynCoreDeviceBridge:
                         au_corrupt = True
                         in_au = True
                         au_generation = None
+                        au_barrier = None
                         au_rtp_ts = rtp_ts
                     else:
                         in_au = True
                         au_generation = pkt_gen
+                        au_barrier = cur_barrier
                         au_rtp_ts = rtp_ts
+                        if self._video_barrier_dropped_timestamps:
+                            self._video_barrier_dropped_timestamps.clear()
 
                 if not au_corrupt:
                     nals.clear()
@@ -599,11 +761,11 @@ class FlynCoreDeviceBridge:
                             continue
                         nt = (nal[0] >> 1) & 0x3F
                         if nt == HEVC_NAL_VPS:
-                            self.cached_vps = nal
+                            au_vps = nal
                         elif nt == HEVC_NAL_SPS:
-                            self.cached_sps = nal
+                            au_sps = nal
                         elif nt == HEVC_NAL_PPS:
-                            self.cached_pps = nal
+                            au_pps = nal
                         if nt in HEVC_KEY_NALS:
                             au_is_key = True
                         current_au.append(nal)
@@ -614,7 +776,15 @@ class FlynCoreDeviceBridge:
                         and not au_corrupt
                         and au_generation is not None
                         and au_generation == self.session_generation
+                        and au_barrier == self._video_barrier_seq
                     ):
+                        # 仅在完整非损坏 AU 获准输出时提交参数集缓存，严禁残缺/丢包 AU 污染缓存。
+                        if au_vps is not None:
+                            self.cached_vps = au_vps
+                        if au_sps is not None:
+                            self.cached_sps = au_sps
+                        if au_pps is not None:
+                            self.cached_pps = au_pps
                         out_nals = self._prepare_au_nals(current_au, au_is_key)
                         if out_nals:
                             payload_bytes = b"".join(len(n).to_bytes(4, "big") + n for n in out_nals)
@@ -636,9 +806,11 @@ class FlynCoreDeviceBridge:
                                 self.aus_sent += 1
                     current_au.clear()
                     fu_buffer.clear()
+                    au_vps = au_sps = au_pps = None
                     au_is_key = False
                     au_corrupt = False
                     au_generation = None
+                    au_barrier = None
                     au_rtp_ts = None
                     in_au = False
         except asyncio.CancelledError:
@@ -647,6 +819,9 @@ class FlynCoreDeviceBridge:
             log_stderr("video unix socket closed by host")
         except Exception as exc:
             log_stderr(f"video recv loop ended: {type(exc).__name__}: {exc}")
+        finally:
+            if self._active_video_udp_sock is raw_udp_sock:
+                self._active_video_udp_sock = None
 
     def _prepare_au_nals(self, au_nals: list[bytes], is_key: bool) -> list[bytes]:
         if not is_key:

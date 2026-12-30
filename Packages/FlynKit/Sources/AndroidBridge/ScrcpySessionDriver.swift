@@ -931,6 +931,14 @@ public actor ScrcpySessionDriver {
                       receipt.wasAwaitingBinding,
                       let owner = previousPending.ownerToRestore ?? receipt.previousOwner {
                 qualifiedOwner = owner
+            } else if let existingPause = cleanViewOnlyPause,
+                      !receipt.hadActiveConnection,
+                      !receipt.hadActiveGesture,
+                      receipt.session == existingPause.expectedSession,
+                      receipt.previousConnectionEpoch == existingPause.expectedConnectionEpoch,
+                      receipt.previousAuthorizationSequence == existingPause.expectedAuthSequence {
+                cleanViewOnlyPause = nil
+                qualifiedOwner = existingPause.ownerToRestore
             } else {
                 cleanViewOnlyPause = nil
                 if receipt.hadActiveGesture
@@ -998,6 +1006,23 @@ public actor ScrcpySessionDriver {
                     continue
                 }
                 detachForViewOnlyPreservingQualificationIfHealthy(reason: "仅投屏模式已关闭控制")
+            } else if let detachCtx = pendingCleanDetach {
+                pendingCleanDetach = nil
+                let preExitSnap = session.currentPermitSnapshot
+                if !controlChannelPermanentlyRetired,
+                   preExitSnap.session == detachCtx.sessionBeforeDetach,
+                   preExitSnap.connectionEpoch == detachCtx.epochAfterDetach,
+                   preExitSnap.authorizationSequence == detachCtx.authSeqAfterDetach {
+                    cleanViewOnlyPause = CleanViewOnlyPauseQualification(
+                        ownerToRestore: detachCtx.ownerToRestore,
+                        expectedSession: preExitSnap.session,
+                        expectedAuthSequence: preExitSnap.authorizationSequence,
+                        expectedConnectionEpoch: preExitSnap.connectionEpoch
+                    )
+                } else {
+                    cleanViewOnlyPause = nil
+                    controlChannelPermanentlyRetired = true
+                }
             } else if let pause = cleanViewOnlyPause {
                 // 退出仅投屏前先核对仅投屏期间是否发生外部显式撤权/禁控/锁屏/换代，任意偏离立即永久取消恢复资格。
                 let preExitSnap = session.currentPermitSnapshot

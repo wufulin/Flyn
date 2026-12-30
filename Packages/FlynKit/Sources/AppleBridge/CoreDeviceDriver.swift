@@ -885,6 +885,16 @@ public actor CoreDeviceDriver {
                       receipt.wasAwaitingBinding,
                       let owner = previousTicket.ownerToRestore ?? receipt.previousOwner {
                 qualifiedOwner = owner
+            } else if let existingPause = cleanViewOnlyPause,
+                      !receipt.hadActiveConnection,
+                      !receipt.hadActiveGesture,
+                      receipt.session == existingPause.expectedSession,
+                      receipt.previousConnectionEpoch == existingPause.expectedConnectionEpoch,
+                      receipt.previousAuthorizationSequence == existingPause.expectedAuthSequence {
+                // PR #36 P1-1：退出仅投屏 RPC 尚未返回（尚未挂载新控制连接）即并发切回仅投屏，
+                // 且期间未发生任何外部撤权/禁控/锁屏/换代，沿用既有健康暂停资格，绝不误判为永久退役。
+                cleanViewOnlyPause = nil
+                qualifiedOwner = existingPause.ownerToRestore
             } else {
                 cleanViewOnlyPause = nil
                 if receipt.hadActiveGesture
@@ -985,8 +995,25 @@ public actor CoreDeviceDriver {
                 continue
             }
 
-            // 退出仅投屏前先核对仅投屏期间是否发生外部显式撤权/禁控/锁屏/换代。
-            if let pause = cleanViewOnlyPause {
+            // 退出仅投屏前先核对仅投屏期间或并发切换合并窗口内是否发生外部显式撤权/禁控/锁屏/换代。
+            if let detachCtx = pendingCleanDetach {
+                pendingCleanDetach = nil
+                let preExitSnap = session.currentPermitSnapshot
+                if !controlChannelPermanentlyRetired,
+                   preExitSnap.session == detachCtx.sessionBeforeDetach,
+                   preExitSnap.connectionEpoch == detachCtx.epochAfterDetach,
+                   preExitSnap.authorizationSequence == detachCtx.authSeqAfterDetach {
+                    cleanViewOnlyPause = CleanViewOnlyPauseQualification(
+                        ownerToRestore: detachCtx.ownerToRestore,
+                        expectedSession: preExitSnap.session,
+                        expectedAuthSequence: preExitSnap.authorizationSequence,
+                        expectedConnectionEpoch: preExitSnap.connectionEpoch
+                    )
+                } else {
+                    cleanViewOnlyPause = nil
+                    controlChannelPermanentlyRetired = true
+                }
+            } else if let pause = cleanViewOnlyPause {
                 let preExitSnap = session.currentPermitSnapshot
                 if preExitSnap.session != pause.expectedSession
                     || preExitSnap.connectionEpoch != pause.expectedConnectionEpoch

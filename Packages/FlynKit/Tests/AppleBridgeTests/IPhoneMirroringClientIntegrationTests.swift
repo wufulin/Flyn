@@ -1725,6 +1725,120 @@ struct IPhoneMirroringClientIntegrationTests {
             #expect(surfaceProbe.observeVisibleOutputWithoutRedraw().detectedSession == .sessionB)
         }
     }
+
+    @Test("PR #36 P2-2 离屏回归：LocalReplayProducer 恢复换连后从新 ReplayControlConnection 读取点击、色相与回显")
+    @MainActor
+    func localReplayProducerSwapsControlConnectionOnRecoveryAndRendersNewTapEchoes() async throws {
+        let clock = ManualClock(initialNanoseconds: 50_000_000_000)
+        let controller = OfflineWorkspaceController(
+            runtimeMode: .offlineDemo,
+            sideEffectGateway: OfflineZeroSideEffectGateway(),
+            clock: clock
+        )
+        await controller.bootstrapSessions(produceInitialMetadata: true)
+        let devB = controller.deviceB
+        let oldConn = devB.controlConnection
+        let surfaceB = UUID()
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 400, height: 640))
+        let bindingB = await controller.bindSurface(
+            windowID: .main,
+            surfaceID: surfaceB,
+            bindingGeneration: 1,
+            deviceID: devB.id
+        )
+
+        let slot = LatestFrameSlot(deviceID: devB.id)
+        let producer = LocalReplayProducer(
+            deviceID: devB.id,
+            title: devB.displayName,
+            subtitle: devB.subtitle,
+            watermarkID: devB.watermarkID,
+            sourceSize: PixelSize(width: 320, height: 640),
+            orientation: .portrait0,
+            isViewOnly: false,
+            initialSession: devB.session.currentSnapshot.session,
+            frameSlot: slot,
+            controlConnection: oldConn,
+            clock: clock
+        )
+        defer { producer.stop() }
+
+        func readPixelDigest(_ pb: CVPixelBuffer) -> Data {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let height = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return Data() }
+            return Data(bytes: base, count: height * bpr)
+        }
+
+        // 1. 呈现首帧、选中 B 并拖动中途掉线（关闭受污染旧连接）。
+        let initialFrame = try #require(devB.session.currentSnapshot.latestFrame)
+        clock.advance(seconds: 0.005)
+        #expect(await controller.receivePresentationReceipt(PresentationReceipt(
+            binding: bindingB,
+            session: initialFrame.session,
+            frameID: initialFrame.frameID,
+            geometryID: initialFrame.geometryID,
+            generatedAtNanoseconds: initialFrame.receivedAtNanoseconds,
+            presentedAtNanoseconds: clock.nowNanoseconds()
+        )))
+        let center = CGPoint(x: 200, y: 320)
+        await controller.activateWindow(.main)
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerUp(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerDragged(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: CGPoint(x: 215, y: 340), viewport: viewport)
+        await controller.simulateDisconnect(deviceID: devB.id)
+        #expect(oldConn.isOpen == false)
+
+        // 2. 恢复并更换新控制连接，同步更新 LocalReplayProducer，生产恢复后点击前帧。
+        let recoveredFrame = try #require(await controller.simulateRecover(deviceID: devB.id, produceMetadataFrame: true))
+        let newConn = controller.deviceB.controlConnection
+        #expect(newConn.connectionID != oldConn.connectionID)
+        clock.advance(seconds: 0.005)
+        #expect(await controller.receivePresentationReceipt(PresentationReceipt(
+            binding: bindingB,
+            session: recoveredFrame.session,
+            frameID: recoveredFrame.frameID,
+            geometryID: recoveredFrame.geometryID,
+            generatedAtNanoseconds: recoveredFrame.receivedAtNanoseconds,
+            presentedAtNanoseconds: clock.nowNanoseconds()
+        )))
+        producer.update(
+            session: recoveredFrame.session,
+            isFrozenDisconnected: false,
+            geometryID: recoveredFrame.geometryID,
+            controlConnection: newConn,
+            renderImmediately: true
+        )
+        for _ in 0..<40 {
+            if slot.readLatest()?.snapshot.session == recoveredFrame.session { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let beforeTapFrame = try #require(slot.readLatest())
+        let beforePixels = readPixelDigest(beforeTapFrame.pixelBuffer)
+
+        // 3. 在新连接上执行点按（旧连接 0 新增，新连接写入回显并推进 activeColorIndex），刷新帧必须体现新回显/色相像素变化。
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerUp(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = await controller.pointerDown(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        _ = controller.pointerUp(in: .main, surfaceID: surfaceB, deviceID: devB.id, viewPoint: center, viewport: viewport)
+        #expect(newConn.committedRecords.count == 1)
+        #expect(newConn.recentEchoes.count == 1)
+        #expect(newConn.activeColorIndex == 1)
+
+        let targetFrameID = beforeTapFrame.snapshot.frameID + 1
+        producer.triggerImmediateRefresh()
+        for _ in 0..<40 {
+            if (slot.readLatest()?.snapshot.frameID ?? 0) >= targetFrameID { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let afterTapFrame = try #require(slot.readLatest())
+        #expect(afterTapFrame.snapshot.frameID >= targetFrameID)
+        let afterPixels = readPixelDigest(afterTapFrame.pixelBuffer)
+        #expect(afterPixels != beforePixels, "LocalReplayProducer 恢复换连后应从新控制连接渲染点击回显与色相变化")
+    }
 }
 
 /// 可控在途上屏探针：绑定离屏 `MTKView`（零桌面弹窗、零焦点抢占）并走生产 `MetalVideoRenderer.submitDisplayDraw` 路径，

@@ -107,7 +107,7 @@ public final class OfflineWorkspaceEventCoordinator {
     // MARK: - P0-3 画布初始化与重绑严格同步衔接
 
     /// 供 `DeviceMetalSurfaceView` 初始化与 `rebindIfNeeded` 共用的生产绑定衔接：
-    /// 1. 先同步失效旧呈现凭据、仅撤销该设备旧授权、注册新 `SurfaceBindingKey` 到 `DeviceSession.permitBox`；
+    /// 1. 先同步失效旧呈现凭据、仅撤销该设备旧授权、注册新 `SurfaceBindingKey` 到 `DeviceSession.permitStateMachine`；
     /// 2. 再执行 `onRendererRebind(key)`（绑定/重绑 `MetalVideoRenderer` 并开启 `MTKView`）；
     /// 3. 最后将 actor 对齐排入 FIFO 队列。
     @discardableResult

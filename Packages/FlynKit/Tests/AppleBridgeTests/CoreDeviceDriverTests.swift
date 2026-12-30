@@ -1116,7 +1116,7 @@ struct CoreDeviceDriverTests {
     func pythonBridgeDropsCrossGenerationHEVCFragmentsAndStraddlingAUs() throws {
         let scriptURL = try #require(CoreDeviceDiscovery.bundledBridgeScriptURL())
         let pyScript = """
-import asyncio, importlib.util, socket, struct, sys, types
+import asyncio, contextlib, importlib.util, socket, struct, sys, types
 
 bridge_path = sys.argv[1]
 pkgs = [
@@ -1295,6 +1295,91 @@ async def main():
     assert int((4000 * 1_000_000_000) // 24_000) not in pts_list
     assert bridge.aus_sent == 3
 
+    # PR #36 P0-1：真实 UDP 回环套接字在换代前已入队的完整旧代次关键帧，经 set_view_only 换代后必被排空丢弃（0 输出），
+    # 随后新代次完整帧（严格递增 RTP 时间戳）可无误输出。
+    bridge_q = mod.FlynCoreDeviceBridge()
+    bridge_q.video_active = True
+    bridge_q.video_stream_id = 1
+    bridge_q.session_generation = 1
+    bridge_q.remote_ssrc = 0x11223344
+    tx_q, rx_q = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    tx_q.setblocking(False)
+    rx_q.setblocking(False)
+    bridge_q.video_unix_sock = tx_q
+    udp_q = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_q.bind(("127.0.0.1", 0))
+    udp_q.setblocking(False)
+    src_q = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    recv_task_q = asyncio.create_task(bridge_q._video_recv_loop(types.SimpleNamespace(_sock=udp_q), stream_id=1))
+    await asyncio.sleep(0)
+    src_q.sendto(make_rtp(1, 2160, False, vps), udp_q.getsockname())
+    src_q.sendto(make_rtp(2, 2160, False, sps), udp_q.getsockname())
+    src_q.sendto(make_rtp(3, 2160, False, pps), udp_q.getsockname())
+    src_q.sendto(make_rtp(4, 2160, True, hevc_nal(19, b"\\xaa\\xbb\\xcc\\xdd")), udp_q.getsockname())
+    assert len(udp_q.recv(65535, socket.MSG_PEEK)) > 0
+    await bridge_q.handle_request('{"version":1,"requestID":"q1","deviceID":"d","sessionGeneration":2,"method":"set_view_only","parameters":{"viewOnly":"true"}}')
+    await asyncio.sleep(0.05)
+    assert bridge_q.aus_sent == 0, f"queued pre-bump frame must not emit, aus_sent={bridge_q.aus_sent}"
+    # 随后到达的新代次完整关键帧必须正常放行并标为 gen=2。
+    src_q.sendto(make_rtp(5, 3000, False, vps), udp_q.getsockname())
+    src_q.sendto(make_rtp(6, 3000, False, sps), udp_q.getsockname())
+    src_q.sendto(make_rtp(7, 3000, False, pps), udp_q.getsockname())
+    src_q.sendto(make_rtp(8, 3000, True, hevc_nal(19, b"\\x11\\x22\\x33\\x44")), udp_q.getsockname())
+    hdr_q = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(rx_q, 65535), 1.0)
+    recv_task_q.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await recv_task_q
+    tx_q.close(); rx_q.close(); udp_q.close(); src_q.close()
+    magic_q, gen_q, pts_q, _, _, plen_q = struct.unpack(">IQQIiI", hdr_q[:32])
+    assert magic_q == mod.FLNV_MAGIC and gen_q == 2
+    assert pts_q == int((3000 * 1_000_000_000) // 24_000)
+    assert bridge_q.aus_sent == 1
+
+    # PR #36 P0-2：丢包后无条件更新损坏 AU 时间戳，且未闭合 AU 严禁污染 cached_vps/sps/pps；换代后同时间戳 IDR 必须整帧丢弃。
+    bridge_g = mod.FlynCoreDeviceBridge()
+    bridge_g.video_active = True
+    bridge_g.video_stream_id = 1
+    bridge_g.session_generation = 1
+    bridge_g.remote_ssrc = 0x11223344
+    tx_g, rx_g = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    tx_g.setblocking(False)
+    rx_g.setblocking(False)
+    bridge_g.video_unix_sock = tx_g
+    udp_g = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_g.bind(("127.0.0.1", 0))
+    udp_g.setblocking(False)
+    src_g = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    recv_task_g = asyncio.create_task(bridge_g._video_recv_loop(types.SimpleNamespace(_sock=udp_g), stream_id=1))
+    await asyncio.sleep(0)
+    src_g.sendto(make_rtp(1, 1200, False, vps), udp_g.getsockname())
+    src_g.sendto(make_rtp(2, 1200, False, sps), udp_g.getsockname())
+    src_g.sendto(make_rtp(3, 1200, False, pps), udp_g.getsockname())
+    # 丢弃 seq 4、5，送入时间戳 2160 的 SEI（seq=6）
+    src_g.sendto(make_rtp(6, 2160, False, hevc_nal(39, b"\\x01\\x02")), udp_g.getsockname())
+    while bridge_g.rtp_packets_received < 4:
+        await asyncio.sleep(0.002)
+    assert bridge_g.cached_vps is None and bridge_g.cached_sps is None and bridge_g.cached_pps is None
+    await bridge_g.handle_request('{"version":1,"requestID":"g1","deviceID":"d","sessionGeneration":2,"method":"set_view_only","parameters":{"viewOnly":"true"}}')
+    # 补齐旧时间戳 2160 的 IDR 分片（marker=True）：必须 0 输出且缓存仍为空。
+    src_g.sendto(make_rtp(7, 2160, False, make_fu(19, True, False, b"\\x01\\x02\\x03")), udp_g.getsockname())
+    src_g.sendto(make_rtp(8, 2160, True, make_fu(19, False, True, b"\\x04\\x05\\x06")), udp_g.getsockname())
+    while bridge_g.rtp_packets_received < 6:
+        await asyncio.sleep(0.002)
+    await asyncio.sleep(0.05)
+    recv_task_g.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await recv_task_g
+    tx_g.close()
+    leaked = b""
+    try:
+        leaked = rx_g.recv(65535)
+    except BlockingIOError:
+        pass
+    rx_g.close(); udp_g.close(); src_g.close()
+    assert leaked == b"", f"corrupt cross-gen AU must emit 0 bytes, got {len(leaked)}"
+    assert bridge_g.aus_sent == 0
+    assert bridge_g.cached_vps is None and bridge_g.cached_sps is None and bridge_g.cached_pps is None
+
 asyncio.run(main())
 """
         let proc = Process()
@@ -1306,6 +1391,158 @@ asyncio.run(main())
         proc.waitUntilExit()
         let errText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         #expect(proc.terminationStatus == 0, "Python 桥跨代 HEVC 分片回归失败：\(errText)")
+    }
+
+    @Test("PR #36 Round 1 回归（P1-1）：退出仅投屏 RPC 挂起期间并发切回仅投屏保留健康资格，若夹杂外部撤权仍永久阻断")
+    func concurrentSetViewOnlyTrueDuringInFlightExitPreservesHealthyQualificationWhileExternalRevokeStillBlocks() async throws {
+        let keyframePayload = try #require(OfflineVideoFixtureHelper.encodeOneH264Keyframe(
+            size: PixelSize(width: 320, height: 640)
+        ))
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 320, height: 640))
+
+        for revokeDuringInFlightExit in [false, true] {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-p1-1-ios-\(revokeDuringInFlightExit)-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+            let videoClientLock = OSAllocatedUnfairLock<OfflineVideoFixtureHelper.PersistentUnixVideoClient?>(initialState: nil)
+            defer { videoClientLock.withLock { $0?.close(); $0 = nil } }
+
+            let exitCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let firstExitEntered = DispatchSemaphore(value: 0)
+            let releaseFirstExit = DispatchSemaphore(value: 0)
+            let releaseOnceLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let releaseFirstExitOnce: @Sendable () -> Void = {
+                if releaseOnceLock.withLock({ done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }) {
+                    releaseFirstExit.signal()
+                }
+            }
+            defer { releaseFirstExitOnce() }
+
+            let backend = MockCoreDeviceProcessBackend { req, reply in
+                switch req.method {
+                case "connect":
+                    reply(BridgeResponseMessage(
+                        requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                        payload: [
+                            "connected": "true", "productType": "iPhone16,1", "osVersion": "18.4",
+                            "displayServiceAvailable": "true", "indigoHIDAvailable": "true", "indigoConnected": "true",
+                            "width": "320", "height": "640", "rsdSessionToken": "rsd-p11-0"
+                        ]
+                    ))
+                case "start_video":
+                    let sockPath = req.parameters["videoSocketPath"] ?? ""
+                    let raw = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
+                        sessionGeneration: req.sessionGeneration, orientation: .portrait0,
+                        unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 10_000_000, isConfig: false, isKeyframe: true)
+                    ))
+                    DispatchQueue.global().async {
+                        if let client = OfflineVideoFixtureHelper.PersistentUnixVideoClient(path: sockPath) {
+                            videoClientLock.withLock { $0 = client }
+                            _ = client.send(raw)
+                        }
+                    }
+                    reply(BridgeResponseMessage(requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true, payload: ["streamStarted": "true"]))
+                case "set_view_only":
+                    let vo = req.parameters["viewOnly"] == "true"
+                    if !vo {
+                        let n = exitCountLock.withLock { c -> Int in
+                            c += 1
+                            return c
+                        }
+                        if n == 1 {
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                firstExitEntered.signal()
+                                _ = releaseFirstExit.wait(timeout: .now() + 15)
+                                reply(BridgeResponseMessage(
+                                    requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                                    payload: ["viewOnly": "false", "indigoConnected": "true", "rsdSessionToken": "rsd-p11-exit-1"]
+                                ))
+                            }
+                            return
+                        }
+                        reply(BridgeResponseMessage(
+                            requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                            payload: ["viewOnly": "false", "indigoConnected": "true", "rsdSessionToken": "rsd-p11-exit-\(n)"]
+                        ))
+                    } else {
+                        reply(BridgeResponseMessage(
+                            requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true,
+                            payload: ["viewOnly": "true", "indigoConnected": "false"]
+                        ))
+                    }
+                default:
+                    reply(BridgeResponseMessage(requestID: req.requestID, deviceID: req.deviceID, sessionGeneration: req.sessionGeneration, ok: true))
+                }
+            }
+
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+            let identity = DeviceIdentityToken(verifiedIdentifier: "00008120-00P11CONC\(revokeDuringInFlightExit ? "1" : "0")")
+            let record = DeviceRecord(platform: .iOS, verifiedIdentity: identity, displayName: "P11-iOS", transport: .usb)
+            let driver = CoreDeviceDriver(
+                record: record, identity: identity, isViewOnly: false, supervisor: supervisor,
+                launchOptions: CoreDeviceBridgeLaunchOptions(executablePath: "/usr/bin/mock-bridge", arguments: ["--stdio"]),
+                initialScreenLockState: .unlocked
+            )
+            _ = try await driver.start(startVideo: true)
+            for _ in 0..<40 {
+                if driver.session.currentSnapshot.latestFrame != nil && driver.session.currentSnapshot.controlState.isReady { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(driver.session.currentPermitSnapshot.isInputAuthorized == true)
+
+            // 序列：true → false（RPC 挂起）→ [可选外部撤权] → true → RPC 返回 → false → 新帧
+            await driver.setViewOnly(true)
+            let firstExitTask = Task { await driver.setViewOnly(false) }
+            await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = firstExitEntered.wait(timeout: .now() + 15)
+                    cont.resume()
+                }
+            }
+            if revokeDuringInFlightExit {
+                _ = await driver.session.revokeInputAuthorization()
+            }
+            let reenterTask = Task { await driver.setViewOnly(true) }
+            try? await Task.sleep(for: .milliseconds(25))
+            releaseFirstExitOnce()
+            await firstExitTask.value
+            await reenterTask.value
+            #expect(driver.session.currentPermitSnapshot.isViewOnly == true)
+
+            await driver.setViewOnly(false)
+            let finalGen = driver.session.currentPermitSnapshot.session.generation
+            let freshPkt = CoreDeviceVideoStreamDemuxer.encodePacket(CoreDeviceVideoFramePacket(
+                sessionGeneration: finalGen, orientation: .portrait0,
+                unit: EncodedVideoUnit(codec: .h264, framing: .lengthPrefixed4Byte, payload: keyframePayload, presentationTimestampNanoseconds: 120_000_000, isConfig: false, isKeyframe: true)
+            ))
+            #expect(videoClientLock.withLock { $0?.send(freshPkt) ?? false })
+            for _ in 0..<40 {
+                if !revokeDuringInFlightExit && driver.session.currentPermitSnapshot.isInputAuthorized { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            let router = InputRouter()
+            router.register(session: driver.session)
+            let tapRes = router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport)
+            let handle = try #require(backend.lastHandle)
+            let tapCalls = handle.receivedRequests.filter { $0.method == "tap" }
+            if revokeDuringInFlightExit {
+                #expect(driver.session.currentPermitSnapshot.isInputAuthorized == false)
+                #expect(!tapRes.wasDispatched)
+                #expect(tapCalls.isEmpty)
+            } else {
+                #expect(driver.session.currentPermitSnapshot.isInputAuthorized == true)
+                #expect(tapRes.wasDispatched)
+                #expect(tapCalls.count == 1)
+            }
+            _ = await driver.stop()
+        }
     }
 
     @Test("桥接脚本已打包在 AppleBridge 资源包内")
