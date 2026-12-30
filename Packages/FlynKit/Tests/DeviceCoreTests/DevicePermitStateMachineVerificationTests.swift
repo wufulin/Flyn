@@ -723,7 +723,7 @@ struct DevicePermitStateMachineVerificationTests {
     }
 
     @Test("真实内核定向安全反例：Burn-Before-Verify、不可重绑定 E1→E2、锁屏默认 .unknown、deliveryUnknown 无重试、跨设备令牌隔离与手势唯一性")
-    func realKernelTargetedSecurityCounterexamples() {
+    func realKernelTargetedSecurityCounterexamples() throws {
         let clock = ManualClock(initialNanoseconds: 20_000_000_000)
         let devAID = UUID()
         let devBID = UUID()
@@ -865,14 +865,14 @@ struct DevicePermitStateMachineVerificationTests {
         let epoch2 = machine.attachControlConnection(connE2)
         #expect(epoch2 != nil && epoch2! > 1)
         machine.setScreenLockState(.unlocked)
-        #expect(machine.acceptFrameMetadata(session: gen1, frameID: 2, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+        let frame2 = try #require(machine.acceptFrameMetadata(session: gen1, frameID: 2, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0))
         clock.advance(nanoseconds: 5_000_000)
         #expect(machine.recordPresentation(PresentationReceipt(
             binding: surface1,
             session: gen1,
-            frameID: 2,
-            geometryID: machine.currentGeometryID,
-            producedAtNanoseconds: 20_000_005_000,
+            frameID: frame2.frameID,
+            geometryID: frame2.geometryID,
+            producedAtNanoseconds: frame2.producedAtNanoseconds,
             presentedAtNanoseconds: clock.nowNanoseconds()
         )).wasAccepted == true)
         let proof2 = BindingProof(connectionToken: "conn-2", verifiedAtNanoseconds: clock.nowNanoseconds(), validForNanoseconds: 30_000_000_000)
@@ -1264,13 +1264,13 @@ struct DevicePermitStateMachineVerificationTests {
 
     // MARK: - 5. PR #33 独立对抗性复核全部 12 项发现的零参考模型定向回归（P0-1~P2-3）
 
-    private final class SpoofedIDStealingConnection: ControlConnection, @unchecked Sendable {
+    private final class DuplicateIDConnection: ControlConnection, @unchecked Sendable {
         let connectionID: UUID
         let capturedCapabilityLock = OSAllocatedUnfairLock<CommitWriteCapability?>(initialState: nil)
         let openLock = OSAllocatedUnfairLock<Bool>(initialState: true)
 
-        init(spoofedID: UUID) {
-            self.connectionID = spoofedID
+        init(sharedID: UUID) {
+            self.connectionID = sharedID
         }
 
         var isOpen: Bool { openLock.withLock { $0 } }
@@ -1344,16 +1344,16 @@ struct DevicePermitStateMachineVerificationTests {
         #expect(await canonical.grantInputAuthorization() == nil)
         #expect(canonical.currentPermitSnapshot.isInputAuthorized == false)
 
-        // 正常经受护栏入口授权后，尝试借废弃 setTransport(E2) 与 inputExecutor.setTransport(E2) 迁移 E1 证明/授权
+        // 正常经受护栏入口授权后，调用废弃 setTransport(E2) 与 inputExecutor.setTransport(E2) 必须全部被规范会话拒绝
         let authSeq = try #require(await canonical.grantInputAuthorization(
             owner: .localUser,
             expectedSession: key1,
             expectedConnectionEpoch: 1,
             expectedAuthorizationSequence: 0
         ))
-        let rogueTransportE2 = ReplayInputTransport(connected: true, clock: clock)
-        await canonical.setTransport(rogueTransportE2)
-        canonical.inputExecutor.setTransport(rogueTransportE2)
+        let unattachedTransportE2 = ReplayInputTransport(connected: true, clock: clock)
+        await canonical.setTransport(unattachedTransportE2)
+        canonical.inputExecutor.setTransport(unattachedTransportE2)
         #expect(canonical.currentPermitSnapshot.connectionEpoch == 1)
         #expect(canonical.currentPermitSnapshot.activeConnectionID == conn1.connectionID)
 
@@ -1369,7 +1369,7 @@ struct DevicePermitStateMachineVerificationTests {
         )
         let legacyRes = canonical.inputExecutor.dispatchSynchronously(legacyIntent)
         #expect(legacyRes == .rejected(.staleConnectionEpoch(expected: 1, actual: 0)))
-        #expect(rogueTransportE2.receivedCommands.isEmpty)
+        #expect(unattachedTransportE2.receivedCommands.isEmpty)
         #expect(conn1.committedRecords.isEmpty)
 
         // 向量 B：规范会话同样拒绝废弃无护栏 updateControl(.ready) / setBindingProof / markRecovered(controlReady: true)
@@ -1411,16 +1411,46 @@ struct DevicePermitStateMachineVerificationTests {
         #expect(!blockedAfterRevoke.wasDispatched)
         #expect(legacyT1.receivedCommands.isEmpty)
 
-        // 旧会话切换传输到 E2：必须清空证明、关闭控制就绪、要求新帧并撤权
-        await legacySession.setTransport(legacyT2)
-        let afterSwap = legacySession.currentPermitSnapshot
-        #expect(afterSwap.bindingProof == nil)
-        #expect(afterSwap.controlReady == false)
-        #expect(afterSwap.requiresFreshFrameForControl == true)
-        #expect(afterSwap.isInputAuthorized == false)
+        // 旧会话经由 inputExecutor.setTransport / permitStateMachine.revokeAuthorization / lock->unlock 撤权后，同样不得由 updateControl(.ready) 复活
+        for mode in ["executorSwap", "revokeKernel", "lockThenUnlock", "executorToggle"] {
+            let tA = ReplayInputTransport(connected: true, clock: clock)
+            let tB = ReplayInputTransport(connected: true, clock: clock)
+            let ls = DeviceSession(
+                record: DeviceRecord(platform: .iOS, displayName: "旧兼容-\(mode)", transport: .replay),
+                isViewOnly: false,
+                initialCapabilities: .fullReplay,
+                requiresExplicitAuthorization: false,
+                clock: clock,
+                transport: tA
+            )
+            let lk = await ls.currentSessionKey()
+            _ = await ls.acceptFrameMetadata(session: lk, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+            await ls.updateControl(state: .ready, capabilities: .fullReplay)
+            #expect(ls.currentPermitSnapshot.isInputAuthorized == true)
+
+            switch mode {
+            case "executorSwap", "executorToggle":
+                ls.inputExecutor.setTransport(tB)
+            case "revokeKernel":
+                _ = ls.permitStateMachine.revokeAuthorization(allowTrustedCancel: false, reason: "内核直接撤权")
+            case "lockThenUnlock":
+                ls.setScreenLockState(.locked(reason: "锁屏"))
+                ls.setScreenLockState(.unlocked)
+            default:
+                break
+            }
+            if mode == "executorToggle" {
+                await ls.setViewOnly(true)
+                await ls.setViewOnly(false)
+            } else if mode == "executorSwap" {
+                _ = await ls.acceptFrameMetadata(session: lk, frameID: 2, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+            }
+            await ls.updateControl(state: .ready, capabilities: .fullReplay)
+            #expect(ls.currentPermitSnapshot.isInputAuthorized == false, "模式 \(mode) 下 updateControl(.ready) 不得自动复活已撤权会话")
+        }
     }
 
-    @Test("Round 1 P0-2 回归：外部伪造同 UUID 连接盗用 CommitWriteCapability 重放与双机共挂连接均被彻底阻断")
+    @Test("Round 1 P0-2 回归：相同 UUID 另一连接复用 CommitWriteCapability 与双机挂载同一连接实例均被阻断")
     func round1P0_2_commitWriteCapabilityAntiReplayAndExclusiveOwnership() throws {
         let clock = ManualClock(initialNanoseconds: 70_000_000_000)
 
@@ -1440,7 +1470,7 @@ struct DevicePermitStateMachineVerificationTests {
         )
 
         // 1. 同一连接实例严禁同时挂载到第二台状态机（跨状态机独占归属）
-        let thiefMachineForSameInstance = DevicePermitStateMachine(
+        let secondMachineForSameInstance = DevicePermitStateMachine(
             configuration: DevicePermitStateMachine.Configuration(
                 deviceID: UUID(),
                 platform: .iOS,
@@ -1451,12 +1481,12 @@ struct DevicePermitStateMachineVerificationTests {
             ),
             clock: clock
         )
-        #expect(thiefMachineForSameInstance.attachControlConnection(targetConn) == nil)
-        #expect(thiefMachineForSameInstance.currentConnectionEpoch == 0)
+        #expect(secondMachineForSameInstance.attachControlConnection(targetConn) == nil)
+        #expect(secondMachineForSameInstance.currentConnectionEpoch == 0)
 
-        // 2. 外部自定义 ControlConnection 伪造目标连接 UUID，从另一台状态机截获 CommitWriteCapability 并尝试重放至锁屏目标连接
-        let spoofedConn = SpoofedIDStealingConnection(spoofedID: targetConn.connectionID)
-        let attackerMachine = DevicePermitStateMachine(
+        // 2. 另一台状态机上使用相同 connectionID 的自定义连接保存单次能力对象，跨连接实例或二次调用均必须返回 .notSent
+        let duplicateIDConn = DuplicateIDConnection(sharedID: targetConn.connectionID)
+        let secondaryMachine = DevicePermitStateMachine(
             configuration: DevicePermitStateMachine.Configuration(
                 deviceID: UUID(),
                 platform: .iOS,
@@ -1466,25 +1496,25 @@ struct DevicePermitStateMachineVerificationTests {
                 initialScreenLockState: .unlocked
             ),
             clock: clock,
-            initialConnection: spoofedConn
+            initialConnection: duplicateIDConn
         )
-        let attackerSession = attackerMachine.currentSession
-        #expect(attackerMachine.acceptFrameMetadata(session: attackerSession, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
-        #expect(attackerMachine.enableControl(capabilities: .fullReplay, expectedSession: attackerSession, expectedConnectionEpoch: 1) == true)
-        let attackerCtx = attackerMachine.currentInputContext(owner: .localUser)
-        guard case .success(let tok) = attackerMachine.issuePermitToken(
-            for: InputIntent(context: attackerCtx, sequence: 1, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())
+        let secondarySession = secondaryMachine.currentSession
+        #expect(secondaryMachine.acceptFrameMetadata(session: secondarySession, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+        #expect(secondaryMachine.enableControl(capabilities: .fullReplay, expectedSession: secondarySession, expectedConnectionEpoch: 1) == true)
+        let secondaryCtx = secondaryMachine.currentInputContext(owner: .localUser)
+        guard case .success(let tok) = secondaryMachine.issuePermitToken(
+            for: InputIntent(context: secondaryCtx, sequence: 1, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())
         ) else {
-            Issue.record("攻击机自身签发应成功")
+            Issue.record("第二状态机自身签发应成功")
             return
         }
-        guard case .committed = attackerMachine.consumeAndCommit(tok) else {
-            Issue.record("攻击机自身提交应成功")
+        guard case .committed = secondaryMachine.consumeAndCommit(tok) else {
+            Issue.record("第二状态机自身提交应成功")
             return
         }
 
-        let stolenCap = try #require(spoofedConn.capturedCapabilityLock.withLock { $0 })
-        let forgedPayload = InputCommandPayload(
+        let capturedCapability = try #require(duplicateIDConn.capturedCapabilityLock.withLock { $0 })
+        let alternatePayload = InputCommandPayload(
             session: targetMachine.currentSession,
             connectionEpoch: targetMachine.currentConnectionEpoch,
             geometryID: 1,
@@ -1496,11 +1526,11 @@ struct DevicePermitStateMachineVerificationTests {
             videoPixelPoint: nil,
             binding: nil
         )
-        // 即使 UUID 完全一致，重放至锁屏目标连接或原连接都必须全部被拒且目标收包为 0！
-        let replayOnTarget1 = targetConn.write(forgedPayload, capability: stolenCap)
-        let replayOnTarget2 = targetConn.write(forgedPayload, capability: stolenCap)
-        if case .notSent = replayOnTarget1 {} else { Issue.record("跨实例重放凭据必须返回 .notSent，实际 \(replayOnTarget1)") }
-        if case .notSent = replayOnTarget2 {} else { Issue.record("二次重放凭据必须返回 .notSent，实际 \(replayOnTarget2)") }
+        // 即使 UUID 相同，跨实例或作用域外复用能力对象必须全部返回 .notSent 且目标收包为 0
+        let replayOnTarget1 = targetConn.write(alternatePayload, capability: capturedCapability)
+        let replayOnTarget2 = targetConn.write(alternatePayload, capability: capturedCapability)
+        if case .notSent = replayOnTarget1 {} else { Issue.record("跨实例复用能力对象必须返回 .notSent，实际 \(replayOnTarget1)") }
+        if case .notSent = replayOnTarget2 {} else { Issue.record("二次复用能力对象必须返回 .notSent，实际 \(replayOnTarget2)") }
         #expect(targetConn.committedRecords.isEmpty)
         #expect(targetConn.writeAttemptCount == 0)
         #expect(targetMachine.snapshot().commitSequence == 0)
@@ -1595,9 +1625,11 @@ struct DevicePermitStateMachineVerificationTests {
         #expect(machineA.setBindingProof(oldProof, expectedSession: s1, expectedConnectionEpoch: 1) == true)
         #expect(machineA.enableControl(capabilities: noHomeCaps, expectedSession: s1, expectedConnectionEpoch: 1) == true)
 
-        // setViewOnly(false) 无 newCapabilities 参数，无法偷渡开启 Home
+        // setViewOnly(false) 无 newCapabilities 参数，disableControl 同样不得将不可用控制能力反升为可用
         #expect(machineA.setViewOnly(false) == true)
         #expect(machineA.snapshot().capabilities.home.isAvailable == false)
+        #expect(machineA.disableControl(reason: "测试降级", capabilities: .fullReplay) == true)
+        #expect(machineA.snapshot().capabilities.home.isAvailable == false, "disableControl 绝不能提升原不可用能力")
 
         // beginRecoveredSessionAwaitingFirstFrame 尝试传 .fullReplay 绝不能提升 home 能力，且必清空旧 proof
         let s2 = machineA.beginRecoveredSessionAwaitingFirstFrame(capabilities: .fullReplay)
@@ -1679,7 +1711,7 @@ struct DevicePermitStateMachineVerificationTests {
         #expect(mP15.clearPresentation(clearExpectedBinding: false, allowTrustedCancel: false) == true)
         // 清空前已生成但迟到的帧 2 回执（即使换用更大时间戳或省略 epoch）必须被拒！
         #expect(mP15.recordPresentation(preClearFrame2Receipt).wasAccepted == false)
-        let forgedBumpedFrame2 = PresentationReceipt(
+        let bumpedTimestampFrame2 = PresentationReceipt(
             binding: p15Surf,
             session: p15Sess,
             frameID: f2.frameID,
@@ -1687,7 +1719,7 @@ struct DevicePermitStateMachineVerificationTests {
             producedAtNanoseconds: f2.producedAtNanoseconds,
             presentedAtNanoseconds: clock.nowNanoseconds() + 9_000_000
         )
-        #expect(mP15.recordPresentation(forgedBumpedFrame2).wasAccepted == false)
+        #expect(mP15.recordPresentation(bumpedTimestampFrame2).wasAccepted == false)
         #expect(mP15.grantAuthorization(owner: .localUser, expectedSession: p15Sess, expectedConnectionEpoch: 1, expectedAuthorizationSequence: mP15.currentAuthorizationSequence) == nil)
 
         // 旋转冻结在途旧帧边界
@@ -1696,16 +1728,25 @@ struct DevicePermitStateMachineVerificationTests {
         clock.advance(nanoseconds: 5_000_000)
         mP15.freezeVideoInputForGeometryTransition(allowTrustedCancel: false)
         #expect(mP15.snapshot().videoInputFrozen == true)
-        // 携带冻结前几何 / 冻结前时间戳 / 冻结前 freezeEpoch 的更高帧号在途帧均不得解除冻结！
+        // 携带冻结前几何 / 冻结前时间戳 / 冻结前或未来 freezeEpoch 的更高帧号在途帧均不得解除冻结！
         #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedGeometryID: preFreezeGeo) == nil)
         #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedFreezeEpoch: preFreezeEpoch) == nil)
+        #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedFreezeEpoch: preFreezeEpoch + 99) == nil)
         #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, receivedAtNanoseconds: preFreezeTS) == nil)
         #expect(mP15.snapshot().videoInputFrozen == true)
-        // 携带冻结后时间与新 freezeEpoch 的帧 3 才正常解除冻结
+        // 携带冻结后时间与新 freezeEpoch 的帧 3 才正常解除冻结；但 producedAt 早于帧生产时间的异常回执仍被拒
         clock.advance(nanoseconds: 5_000_000)
         let f3 = try #require(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedFreezeEpoch: mP15.snapshot().geometryFreezeEpoch, receivedAtNanoseconds: clock.nowNanoseconds()))
         #expect(mP15.snapshot().videoInputFrozen == false)
+        #expect(mP15.recordPresentation(PresentationReceipt(binding: p15Surf, session: p15Sess, frameID: f3.frameID, geometryID: f3.geometryID, producedAtNanoseconds: f3.producedAtNanoseconds - 1, presentedAtNanoseconds: clock.nowNanoseconds())).wasAccepted == false)
         #expect(mP15.recordPresentation(PresentationReceipt(binding: p15Surf, session: p15Sess, frameID: f3.frameID, geometryID: f3.geometryID, producedAtNanoseconds: f3.producedAtNanoseconds, presentedAtNanoseconds: clock.nowNanoseconds(), presentationClearEpoch: mP15.snapshot().presentationClearEpoch)).wasAccepted)
+        // ABA 重绑（A -> B -> clear -> A）：切离 A 时已记录 A 的高水位，回到 A 严禁重放旧帧 3
+        let p15SurfB = SurfaceBindingKey(windowID: "win-p15-b", surfaceID: UUID(), bindingGeneration: 2, deviceID: mP15.deviceID)
+        #expect(mP15.bindSurface(p15SurfB, allowTrustedCancel: false) == true)
+        #expect(mP15.clearPresentation(clearExpectedBinding: true, allowTrustedCancel: false) == true)
+        #expect(mP15.bindSurface(p15Surf, allowTrustedCancel: false) == true)
+        clock.advance(nanoseconds: 5_000_000)
+        #expect(mP15.recordPresentation(PresentationReceipt(binding: p15Surf, session: p15Sess, frameID: f3.frameID, geometryID: f3.geometryID, producedAtNanoseconds: f3.producedAtNanoseconds, presentedAtNanoseconds: clock.nowNanoseconds())).wasAccepted == false)
 
         // 4. P1-6：ReplayControlConnection 公开回调 onCommittedRecord 严格在权威锁外执行，阻塞期间并发读状态机快照绝不阻塞
         let enteredCallback = DispatchSemaphore(value: 0)
@@ -1803,7 +1844,7 @@ struct DevicePermitStateMachineVerificationTests {
         let staleSession = await p21Session.currentSessionKey()
         await p21Session.disconnect(reason: "测试断线")
         let recovered = await p21Session.markRecovered(
-            verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "SPOOF-ID"),
+            verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "UNEXPECTED-ID"),
             controlReady: true,
             expectedSession: staleSession,
             expectedConnectionEpoch: 1
@@ -1811,6 +1852,44 @@ struct DevicePermitStateMachineVerificationTests {
         #expect(recovered == false)
         #expect(p21Session.currentSnapshot.isOnline == false)
         #expect(p21Session.currentSnapshot.record.verifiedIdentity?.unsafeRawValue == "ORIG-ID")
+
+        // 当 markRecovered / enableControl 在清理手势时遇到 deliveryUnknown 返回 false，状态版本已推进，订阅者仍必须收到故障快照
+        for mode in ["recover", "enable"] {
+            let fConn = ReplayControlConnection(initiallyOpen: true, clock: clock)
+            let fRec = DeviceRecord(platform: .iOS, displayName: "故障广播-\(mode)", transport: .replay)
+            let fSess = DeviceSession(record: fRec, isViewOnly: false, authorizationPolicy: .authorizedUntilRevoked, initialCapabilities: .fullReplay, initialScreenLockState: .unlocked, clock: clock, initialConnection: fConn)
+            let fk = await fSess.currentSessionKey()
+            _ = await fSess.acceptFrameMetadata(session: fk, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+            #expect(await fSess.enableControl(capabilities: .fullReplay, expectedSession: fk, expectedConnectionEpoch: 1) == true)
+            let fRouter = InputRouter(clock: clock)
+            fRouter.register(session: fSess)
+            #expect(fRouter.beginGesture(on: fRec.id, viewPoint: CGPoint(x: 150, y: 300), viewport: SurfaceViewport(boundsSize: CGSize(width: 300, height: 650))).gestureID != nil)
+            var fIter = (await fSess.snapshots()).makeAsyncIterator()
+            let initialSnap = try #require(await fIter.next())
+            var noDrag = Capabilities.fullReplay
+            noDrag.drag = .unavailable(reason: "下调 drag")
+            fConn.setNextWriteOutcome(.deliveryUnknown(reason: "清理写入结果不明"))
+            let applied: Bool
+            if mode == "recover" {
+                applied = await fSess.markRecovered(controlReady: true, capabilities: noDrag, expectedSession: fk, expectedConnectionEpoch: 1)
+            } else {
+                applied = await fSess.enableControl(capabilities: noDrag, expectedSession: fk, expectedConnectionEpoch: 1)
+            }
+            #expect(applied == false)
+            #expect(fConn.isOpen == false)
+            var faultSnap: SessionSnapshot? = nil
+            for _ in 0..<8 {
+                let candidate = try #require(await fIter.next())
+                #expect(candidate.permitStateRevision >= initialSnap.permitStateRevision)
+                if candidate.permitStateRevision > initialSnap.permitStateRevision {
+                    faultSnap = candidate
+                    break
+                }
+            }
+            let resolvedFault = try #require(faultSnap)
+            #expect(resolvedFault.permitStateRevision > initialSnap.permitStateRevision)
+            #expect(resolvedFault.controlState.isReady == false)
+        }
     }
 
     @Test("Round 1 P1-3 回归：Phase 1/2 切设备竞态、配额耗尽 endGesture 失败及 markRecovered 下调 drag 均不留远端按下态")
@@ -1909,5 +1988,26 @@ struct DevicePermitStateMachineVerificationTests {
         #expect(await sessDrag.markRecovered(controlReady: true, capabilities: noDragCaps, expectedSession: kD, expectedConnectionEpoch: 1) == true)
         #expect(sessDrag.permitStateMachine.hasActiveGesture == false, "markRecovered 移除 drag 能力时必须清理活跃手势")
         #expect(connDrag.committedRecords.last?.payload.action == .touchCancel)
+
+        // 场景 D：同 deviceID 重注册新 DeviceSession 实例时，先清理旧会话的活跃手势，绝不留悬空按下态
+        let sharedDevID = UUID()
+        let rRec1 = DeviceRecord(id: sharedDevID, platform: .iOS, displayName: "旧实例", transport: .replay)
+        let rRec2 = DeviceRecord(id: sharedDevID, platform: .iOS, displayName: "新实例", transport: .replay)
+        let rConn1 = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let rConn2 = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let rSess1 = DeviceSession(record: rRec1, isViewOnly: false, authorizationPolicy: .authorizedUntilRevoked, initialCapabilities: .fullReplay, initialScreenLockState: .unlocked, clock: clock, initialConnection: rConn1)
+        let rSess2 = DeviceSession(record: rRec2, isViewOnly: false, authorizationPolicy: .authorizedUntilRevoked, initialCapabilities: .fullReplay, initialScreenLockState: .unlocked, clock: clock, initialConnection: rConn2)
+        for s in [rSess1, rSess2] {
+            let k = await s.currentSessionKey()
+            _ = await s.acceptFrameMetadata(session: k, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+            #expect(await s.enableControl(capabilities: .fullReplay, expectedSession: k, expectedConnectionEpoch: 1) == true)
+        }
+        let rRouter = InputRouter(clock: clock)
+        rRouter.register(session: rSess1)
+        #expect(rRouter.beginGesture(on: sharedDevID, viewPoint: CGPoint(x: 150, y: 300), viewport: viewport).gestureID != nil)
+        #expect(rSess1.permitStateMachine.hasActiveGesture == true)
+        rRouter.register(session: rSess2)
+        #expect(rSess1.permitStateMachine.hasActiveGesture == false, "重注册新会话实例必须先清理旧实例活跃手势")
+        #expect(rConn1.isOpen == false)
     }
 }

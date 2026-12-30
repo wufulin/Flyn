@@ -42,7 +42,6 @@ public actor DeviceSession {
         var pendingControlReadySession: SessionKey?
         var pendingControlReadyCapabilities: Capabilities?
         var didToggleViewOnly: Bool = false
-        var wasExplicitlyRevoked: Bool = false
         var lastKnownGeometry: (size: PixelSize, orientation: VideoOrientation, crop: NormalizedRect)?
     }
 
@@ -293,14 +292,10 @@ public actor DeviceSession {
     public func setTransport(_ transport: (any SynchronousInputTransport)?) {
         // 规范模式严格拒绝废弃旧传输替换入口，绝不创建兼容垫片或迁移旧证明/授权（P0-1）。
         guard !isCanonicalSession else { return }
-        let isReplacingExisting = permitStateMachine.currentConnectionEpoch > 0
         legacyShimLock.withLock { shim in
             shim?.transport = transport
             shim?.pendingControlReadySession = nil
             shim?.pendingControlReadyCapabilities = nil
-            if isReplacingExisting {
-                shim?.wasExplicitlyRevoked = true
-            }
         }
         if let transport, transport.isConnected {
             _ = permitStateMachine.attachLegacyCompatibilityConnection(
@@ -358,7 +353,7 @@ public actor DeviceSession {
         return outcome.wasAccepted
     }
 
-    /// 规范入口：受非可选预期护栏保护的原子授权授予。
+    /// 规范入口：受非可选预期护栏保护的原子授权授予；若清理手势期间触发故障状态变更，同样必须广播最新故障快照。
     @discardableResult
     public func grantInputAuthorization(
         owner: InputOwner = .localUser,
@@ -366,16 +361,18 @@ public actor DeviceSession {
         expectedConnectionEpoch: UInt64,
         expectedAuthorizationSequence: UInt64
     ) -> UInt64? {
+        let revBefore = permitStateMachine.snapshot().stateRevision
         let granted = permitStateMachine.grantAuthorization(
             owner: owner,
             expectedSession: expectedSession,
             expectedConnectionEpoch: expectedConnectionEpoch,
             expectedAuthorizationSequence: expectedAuthorizationSequence
         )
-        if granted != nil {
-            if !isCanonicalSession {
-                legacyShimLock.withLock { $0?.wasExplicitlyRevoked = false }
-            }
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        if granted == nil && mutated {
+            inputExecutor.drainPendingQueue()
+        }
+        if granted != nil || mutated {
             publishSnapshot()
         }
         return granted
@@ -410,9 +407,6 @@ public actor DeviceSession {
         endActiveGestureIfTrusted: Bool = true,
         reason: String = "同步撤权"
     ) -> UInt64 {
-        if !isCanonicalSession {
-            legacyShimLock.withLock { $0?.wasExplicitlyRevoked = true }
-        }
         let seq = permitStateMachine.revokeAuthorization(
             allowTrustedCancel: endActiveGestureIfTrusted,
             reason: reason
@@ -519,19 +513,24 @@ public actor DeviceSession {
         publishSnapshot()
     }
 
-    /// 规范入口：受非可选护栏保护的权限提升（启用控制或更新能力）。
+    /// 规范入口：受非可选护栏保护的权限提升（启用控制或更新能力）；若能力下调清理手势故障推进了状态版本，同样必须清空队列并广播最新故障快照。
     @discardableResult
     public func enableControl(
         capabilities updatedCapabilities: Capabilities? = nil,
         expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64
     ) -> Bool {
+        let revBefore = permitStateMachine.snapshot().stateRevision
         let applied = permitStateMachine.enableControl(
             capabilities: updatedCapabilities,
             expectedSession: expectedSession,
             expectedConnectionEpoch: expectedConnectionEpoch
         )
-        if applied {
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        if !applied && mutated {
+            inputExecutor.drainPendingQueue()
+        }
+        if applied || mutated {
             publishSnapshot()
         }
         return applied
@@ -585,8 +584,7 @@ public actor DeviceSession {
                     fallbackOrientation: lastGeo.orientation,
                     fallbackCrop: lastGeo.crop,
                     capabilities: updatedCapabilities,
-                    owner: shim.initialOwner,
-                    restoreAuthorization: !shim.wasExplicitlyRevoked
+                    owner: shim.initialOwner
                 )
                 legacyShimLock.withLock { $0?.didToggleViewOnly = false }
                 publishSnapshot()
@@ -606,8 +604,8 @@ public actor DeviceSession {
                 expectedSession: snap.session,
                 expectedConnectionEpoch: snap.connectionEpoch
             )
-            // 严禁普通控制状态更新复活显式撤权（P0-1）；仅在从未被显式撤权且满足连接前提时承接旧自动授权语义。
-            if let shim = legacyShimLock.withLock({ $0 }), !shim.wasExplicitlyRevoked {
+            // 严禁普通控制状态更新复活显式撤权/锁屏/换传输撤权（由内核 legacyAutoAuthorizeBlockedByRevocation 统一守卫）。
+            if let shim = legacyShimLock.withLock({ $0 }) {
                 permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(owner: shim.initialOwner)
             }
             publishSnapshot()
@@ -702,7 +700,7 @@ public actor DeviceSession {
         return status
     }
 
-    /// 规范入口：受非可选护栏保护的传输恢复；当权威内核因过期护栏或连接未打开拒绝恢复时，严禁修改编排态（P2-1）。
+    /// 规范入口：受非可选护栏保护的传输恢复；当权威内核返回 `false` 时绝不修改编排态，但若清理手势故障推进了状态版本须广播故障快照。
     @discardableResult
     public func markRecovered(
         verifiedIdentity: DeviceIdentityToken? = nil,
@@ -712,6 +710,7 @@ public actor DeviceSession {
         expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64
     ) -> Bool {
+        let revBefore = permitStateMachine.snapshot().stateRevision
         let applied = permitStateMachine.markRecovered(
             controlReady: controlReady,
             bindingProof: bindingProof,
@@ -719,7 +718,14 @@ public actor DeviceSession {
             expectedSession: expectedSession,
             expectedConnectionEpoch: expectedConnectionEpoch
         )
-        guard applied else { return false }
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        guard applied else {
+            if mutated {
+                inputExecutor.drainPendingQueue()
+                publishSnapshot()
+            }
+            return false
+        }
         orchestrationStore.markRecovered(verifiedIdentity: verifiedIdentity)
         if !controlReady || !permitStateMachine.snapshot().controlState.isReady {
             inputExecutor.drainPendingQueue()
@@ -749,8 +755,7 @@ public actor DeviceSession {
             expectedConnectionEpoch: snap.connectionEpoch
         )
         if applied && controlReady,
-           let shim = legacyShimLock.withLock({ $0 }),
-           !shim.wasExplicitlyRevoked {
+           let shim = legacyShimLock.withLock({ $0 }) {
             permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(owner: shim.initialOwner)
             publishSnapshot()
         }
