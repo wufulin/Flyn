@@ -129,7 +129,7 @@ public final class InputRouter: @unchecked Sendable {
     }
 
     public func register(session: DeviceSession) {
-        let replacedSession: DeviceSession? = stateLock.withLock { state in
+        let replacedGesture: (DeviceSession, UUID)? = stateLock.withLock { state in
             state.gestureEpoch &+= 1
             let previous = state.sessions[session.deviceID]
             state.sessions[session.deviceID] = session
@@ -139,40 +139,55 @@ public final class InputRouter: @unchecked Sendable {
                     state.cancelledInFlightTrust[pinned.gestureID] = false
                 }
                 state.pinnedGesture = nil
+                return (previous, pinned.gestureID)
             }
-            return previous
+            return nil
         }
-        // 同 deviceID 重注册新会话实例时，先清理旧会话实例的未闭合手势与待发队列，绝不留悬空按下态。
-        replacedSession?.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: false)
+        // 同 deviceID 重注册新会话实例时，仅按本路由器原手势 ID 精确清理旧实例未闭合手势，不误伤其他路由器新发起的手势（R3 P1-2）。
+        if let (previous, gestureID) = replacedGesture {
+            previous.inputExecutor.cancelGestureIfMatchesAndDrain(
+                gestureID: gestureID,
+                endActiveGestureIfTrusted: false
+            )
+        }
     }
 
     public func unregister(deviceID: UUID) {
-        let removedSession: DeviceSession? = stateLock.withLock { state in
+        let removedGesture: (DeviceSession, UUID)? = stateLock.withLock { state in
             state.gestureEpoch &+= 1
             if state.selectedDeviceID == deviceID {
                 state.selectedDeviceID = nil
             }
+            let removed = state.sessions.removeValue(forKey: deviceID)
             if let pinned = state.pinnedGesture, pinned.context.deviceID == deviceID {
                 if pinned.isInFlight {
                     state.cancelledInFlightTrust[pinned.gestureID] = false
                 }
                 state.pinnedGesture = nil
+                if let removed {
+                    return (removed, pinned.gestureID)
+                }
             }
-            return state.sessions.removeValue(forKey: deviceID)
+            return nil
         }
-        removedSession?.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: false)
+        if let (removedSession, gestureID) = removedGesture {
+            removedSession.inputExecutor.cancelGestureIfMatchesAndDrain(
+                gestureID: gestureID,
+                endActiveGestureIfTrusted: false
+            )
+        }
     }
 
     public var selectedDeviceID: UUID? {
         stateLock.withLock { $0.selectedDeviceID }
     }
 
-    /// 切换选中目标：若原设备有进行中或在途手势，先在原通道可信时向原设备结束手势，绝不将后续抬起发给新设备或留下悬空按下态。
+    /// 切换选中目标：若原设备有进行中或在途手势，先在原通道可信时按精确 `gestureID` 结束手势，绝不将后续抬起发给新设备或误伤其他路由器的活跃手势。
     public func selectDevice(_ deviceID: UUID?) {
-        let gestureToEnd: (DeviceSession, UInt64)? = stateLock.withLock { state in
+        let gestureToEnd: (DeviceSession, UUID, UInt64)? = stateLock.withLock { state in
             let oldSelected = state.selectedDeviceID
             state.selectedDeviceID = deviceID
-            if oldSelected != deviceID {
+            if oldSelected != deviceID || deviceID == nil {
                 state.gestureEpoch &+= 1
             }
             guard oldSelected != deviceID,
@@ -187,17 +202,21 @@ public final class InputRouter: @unchecked Sendable {
             state.pinnedGesture = nil
             let seq = state.nextSequence
             state.nextSequence &+= 1
-            return (oldSession, seq)
+            return (oldSession, pinned.gestureID, seq)
         }
 
-        if let (oldSession, seq) = gestureToEnd {
-            oldSession.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: true, sequence: seq)
+        if let (oldSession, gestureID, seq) = gestureToEnd {
+            oldSession.inputExecutor.cancelGestureIfMatchesAndDrain(
+                gestureID: gestureID,
+                endActiveGestureIfTrusted: true,
+                sequence: seq
+            )
         }
     }
 
-    /// 翻页、副屏断开、旋转、失焦或人工停止时调用：推进手势失效代次并安全结束当前固定或在途手势。
+    /// 翻页、副屏断开、旋转、失焦或人工停止时调用：推进手势失效代次并按精确 `gestureID` 安全结束当前固定或在途手势。
     public func cancelActiveGesture(forDevice deviceID: UUID? = nil, channelTrusted: Bool = true) {
-        let target: (DeviceSession, UInt64)? = stateLock.withLock { state in
+        let target: (DeviceSession, UUID, UInt64)? = stateLock.withLock { state in
             state.gestureEpoch &+= 1
             guard let pinned = state.pinnedGesture else { return nil }
             if let deviceID, pinned.context.deviceID != deviceID { return nil }
@@ -208,10 +227,14 @@ public final class InputRouter: @unchecked Sendable {
             guard let session = state.sessions[pinned.context.deviceID] else { return nil }
             let seq = state.nextSequence
             state.nextSequence &+= 1
-            return (session, seq)
+            return (session, pinned.gestureID, seq)
         }
-        if let (session, seq) = target {
-            session.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: channelTrusted, sequence: seq)
+        if let (session, gestureID, seq) = target {
+            session.inputExecutor.cancelGestureIfMatchesAndDrain(
+                gestureID: gestureID,
+                endActiveGestureIfTrusted: channelTrusted,
+                sequence: seq
+            )
         }
     }
 
@@ -275,11 +298,31 @@ public final class InputRouter: @unchecked Sendable {
         pinnedGeometryID: UInt64? = nil,
         pinnedConnectionEpoch: UInt64? = nil
     ) -> (gestureID: UUID?, result: InputDispatchResult) {
-        // 先结束可能残留的上一条手势。
-        cancelActiveGesture(channelTrusted: true)
-
-        let (maybeSession, startGestureEpoch): (DeviceSession?, UInt64) = stateLock.withLock { state in
-            (state.sessions[deviceID], state.gestureEpoch)
+        // R3 P1-1：先在原子锁内取出上一条残留手势并立即锁定 `startGestureEpoch`，再在锁外取消上一条手势；
+        // 若清理阻塞期间发生 `selectDevice(nil)` / `cancelActiveGesture` / `unregister`，`gestureEpoch` 将严格大于
+        // `startGestureEpoch`，随后的登记阶段立即中止，绝不在取消选中后落盘第二次按下。
+        let (maybeSession, startGestureEpoch, priorToCancel): (DeviceSession?, UInt64, (DeviceSession, UUID, UInt64)?) = stateLock.withLock { state in
+            var prior: (DeviceSession, UUID, UInt64)? = nil
+            if let pinned = state.pinnedGesture {
+                state.gestureEpoch &+= 1
+                if pinned.isInFlight {
+                    state.cancelledInFlightTrust[pinned.gestureID] = true
+                }
+                state.pinnedGesture = nil
+                if let prevSession = state.sessions[pinned.context.deviceID] {
+                    let seq = state.nextSequence
+                    state.nextSequence &+= 1
+                    prior = (prevSession, pinned.gestureID, seq)
+                }
+            }
+            return (state.sessions[deviceID], state.gestureEpoch, prior)
+        }
+        if let (prevSession, prevGestureID, prevSeq) = priorToCancel {
+            prevSession.inputExecutor.cancelGestureIfMatchesAndDrain(
+                gestureID: prevGestureID,
+                endActiveGestureIfTrusted: true,
+                sequence: prevSeq
+            )
         }
         guard let session = maybeSession else {
             return (nil, .rejected(.transportDisconnected))
@@ -308,7 +351,7 @@ public final class InputRouter: @unchecked Sendable {
             let enqueuedAt = clock.nowNanoseconds()
             // 先在原子锁内严格校验目标会话仍为原实例且期间未发生任何切目标（含 A->nil->A）、取消、注销或重注册，再登记在途手势。
             enum PinAttempt {
-                case pinned(sequence: UInt64, superseded: (DeviceSession, UInt64)?)
+                case pinned(sequence: UInt64, superseded: (DeviceSession, UUID, UInt64)?)
                 case rejected(InputRejectionReason)
             }
             let pinAttempt: PinAttempt = stateLock.withLock { state in
@@ -318,7 +361,7 @@ public final class InputRouter: @unchecked Sendable {
                 guard state.gestureEpoch == startGestureEpoch else {
                     return .rejected(.queueDrained)
                 }
-                var prevToCancel: (DeviceSession, UInt64)? = nil
+                var prevToCancel: (DeviceSession, UUID, UInt64)? = nil
                 if let prev = state.pinnedGesture {
                     if prev.isInFlight {
                         state.cancelledInFlightTrust[prev.gestureID] = true
@@ -326,7 +369,7 @@ public final class InputRouter: @unchecked Sendable {
                     if let prevSession = state.sessions[prev.context.deviceID] {
                         let prevSeq = state.nextSequence
                         state.nextSequence &+= 1
-                        prevToCancel = (prevSession, prevSeq)
+                        prevToCancel = (prevSession, prev.gestureID, prevSeq)
                     }
                 }
                 let seq = state.nextSequence
@@ -344,8 +387,12 @@ public final class InputRouter: @unchecked Sendable {
                 return (nil, .rejected(reason))
             case .pinned(let seq, let superseded):
                 intentSequence = seq
-                if let (prevSession, prevSeq) = superseded {
-                    prevSession.inputExecutor.cancelAndDrain(endActiveGestureIfTrusted: true, sequence: prevSeq)
+                if let (prevSession, prevGestureID, prevSeq) = superseded {
+                    prevSession.inputExecutor.cancelGestureIfMatchesAndDrain(
+                        gestureID: prevGestureID,
+                        endActiveGestureIfTrusted: true,
+                        sequence: prevSeq
+                    )
                 }
             }
             let intent = InputIntent(
@@ -370,10 +417,10 @@ public final class InputRouter: @unchecked Sendable {
                     return stillRegistered ? trusted : false
                 }
                 if let rollbackTrust {
-                    // 按下在途期间目标已切换或被取消：精确按 gestureID 回滚该刚落地的按下态，绝不留下远端悬空按下。
-                    session.permitStateMachine.cancelActiveGestureIfMatches(
+                    // 按下在途期间目标已切换或被取消：精确按 gestureID 回滚该刚落地的按下态，并在故障时同步广播快照。
+                    session.inputExecutor.cancelGestureIfMatchesAndDrain(
                         gestureID: gestureID,
-                        channelTrusted: rollbackTrust,
+                        endActiveGestureIfTrusted: rollbackTrust,
                         sequence: allocateSequence()
                     )
                     return (nil, .rejected(.queueDrained))
@@ -404,9 +451,9 @@ public final class InputRouter: @unchecked Sendable {
         let permitSnap = session.currentPermitSnapshot
         if permitSnap.session != pinned.context.session {
             _ = popPinnedGesture(matching: gestureID)
-            session.permitStateMachine.cancelActiveGestureIfMatches(
+            session.inputExecutor.cancelGestureIfMatchesAndDrain(
                 gestureID: pinned.gestureID,
-                channelTrusted: false,
+                endActiveGestureIfTrusted: false,
                 sequence: allocateSequence()
             )
             return .rejected(.staleSession(expected: permitSnap.session.generation, actual: pinned.context.session.generation))
@@ -414,9 +461,9 @@ public final class InputRouter: @unchecked Sendable {
         guard let frame = permitSnap.latestFrame,
               frame.geometryID == pinned.context.geometryID else {
             _ = popPinnedGesture(matching: gestureID)
-            session.permitStateMachine.cancelActiveGestureIfMatches(
+            session.inputExecutor.cancelGestureIfMatchesAndDrain(
                 gestureID: pinned.gestureID,
-                channelTrusted: false,
+                endActiveGestureIfTrusted: false,
                 sequence: allocateSequence()
             )
             return .rejected(.geometryMismatch(expected: permitSnap.latestFrame?.geometryID ?? 0, actual: pinned.context.geometryID))
@@ -461,18 +508,18 @@ public final class InputRouter: @unchecked Sendable {
         let permitSnap = session.currentPermitSnapshot
         if permitSnap.session != pinned.context.session {
             // 仅按原 gestureID 精确清理，严禁误伤其他路由在同会话发起的新活跃手势或关闭健康连接（P1-3）。
-            session.permitStateMachine.cancelActiveGestureIfMatches(
+            session.inputExecutor.cancelGestureIfMatchesAndDrain(
                 gestureID: pinned.gestureID,
-                channelTrusted: false,
+                endActiveGestureIfTrusted: false,
                 sequence: allocateSequence()
             )
             return .rejected(.staleSession(expected: permitSnap.session.generation, actual: pinned.context.session.generation))
         }
         guard let frame = permitSnap.latestFrame,
               frame.geometryID == pinned.context.geometryID else {
-            session.permitStateMachine.cancelActiveGestureIfMatches(
+            session.inputExecutor.cancelGestureIfMatchesAndDrain(
                 gestureID: pinned.gestureID,
-                channelTrusted: false,
+                endActiveGestureIfTrusted: false,
                 sequence: allocateSequence()
             )
             return .rejected(.geometryMismatch(expected: permitSnap.latestFrame?.geometryID ?? 0, actual: pinned.context.geometryID))
@@ -496,10 +543,10 @@ public final class InputRouter: @unchecked Sendable {
         let result = session.inputExecutor.dispatchSynchronously(intent)
         if !result.wasDispatched {
             // 结束手势失败（如每纪元配额耗尽、撤权或写入失败）绝不留下远端悬空按下态：
-            // 精确核对原 gestureID 经权威内核可信取消，否则关闭受污染连接（P1-3）。
-            session.permitStateMachine.cancelActiveGestureIfMatches(
+            // 精确核对原 gestureID 经权威内核可信取消，否则关闭受污染连接并广播最新故障快照（P1-3 / R3 P2-1）。
+            session.inputExecutor.cancelGestureIfMatchesAndDrain(
                 gestureID: pinned.gestureID,
-                channelTrusted: true,
+                endActiveGestureIfTrusted: true,
                 sequence: allocateSequence()
             )
         }

@@ -59,11 +59,19 @@ internal final class LegacyTransportControlConnectionAdapter: ControlConnection,
     }
 
     var isOpen: Bool {
-        !closedLock.withLock { $0 } && transport.isConnected
+        if closedLock.withLock({ $0 }) {
+            return false
+        }
+        // R3 P0-4：一旦观测到底层旧传输断开，立即永久锁闭本适配器，遵循 INV-7 单调关闭不可重开语义。
+        if !transport.isConnected {
+            closedLock.withLock { $0 = true }
+            return false
+        }
+        return true
     }
 
     func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
-        guard !closedLock.withLock({ $0 }), transport.isConnected else {
+        guard isOpen else {
             return .notSent(reason: "旧控制传输已断开或已关闭")
         }
         guard capability.authorizeSingleWrite(on: self, payload: payload) else {
@@ -229,6 +237,45 @@ public struct InputExecutorMetrics: Sendable, Equatable {
         self.rejectedCount = rejectedCount
         self.deliveryUnknownCount = deliveryUnknownCount
         self.lastRejectionReason = lastRejectionReason
+    }
+}
+
+/// PR 2 过渡期废弃旧版 `InputIntent(session:...)` 一次性入口归属表（PR 3b 随旧兼容垫片一并移除）：
+/// 同一旧版 `intentID` 首次进入任意旧兼容执行器时即永久钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)`，
+/// 彻底禁止在重建同设备旧实例间或撤权重新授权后重放同一旧意图（R3 P0-3）。
+private final class LegacyIntentEntryRegistry: @unchecked Sendable {
+    struct Binding: Sendable, Equatable {
+        let stateMachineInstanceID: UUID
+        let connectionEpoch: UInt64
+        let authorizationSequence: UInt64
+    }
+
+    private struct Storage {
+        static let capacity = 65_536
+        var bindings: [UUID: Binding] = [:]
+        var ring: [UUID] = []
+        var head: Int = 0
+    }
+
+    static let shared = LegacyIntentEntryRegistry()
+    private let lock = OSAllocatedUnfairLock(initialState: Storage())
+
+    func bindOrLookup(intentID: UUID, firstBinding: Binding) -> Binding {
+        lock.withLock { storage in
+            if let existing = storage.bindings[intentID] {
+                return existing
+            }
+            storage.bindings[intentID] = firstBinding
+            if storage.ring.count < Storage.capacity {
+                storage.ring.append(intentID)
+            } else {
+                let evicted = storage.ring[storage.head]
+                storage.bindings.removeValue(forKey: evicted)
+                storage.ring[storage.head] = intentID
+                storage.head = (storage.head + 1) % Storage.capacity
+            }
+            return firstBinding
+        }
     }
 }
 
@@ -460,6 +507,24 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         }
     }
 
+    /// 仅清空待执行队列中属于指定 `gestureID` 的未发送项（不误伤同设备其他手势或非手势操作）。
+    public func drainPendingQueue(matchingGestureID gestureID: UUID) {
+        let dropped: [PendingItem] = queueLock.withLock { state in
+            var removed: [PendingItem] = []
+            state.pending.removeAll { item in
+                if item.intent.gestureID == gestureID {
+                    removed.append(item)
+                    return true
+                }
+                return false
+            }
+            return removed
+        }
+        for item in dropped {
+            item.completion?(.rejected(.queueDrained))
+        }
+    }
+
     /// 仅供 PR 2 过渡期 `ScrcpySessionDriver` 流中旋转冻结兼容调用（PR 3a 改为 `freezeVideoInputForGeometryTransition`，PR 3b 删除本方法）。
     @available(*, deprecated, message: "PR 3b 将移除；请改用 DeviceSession.freezeVideoInputForGeometryTransition 或权威状态机方法")
     @discardableResult
@@ -468,6 +533,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         sequence: UInt64 = UInt64.max,
         updatingPermit permitTransform: (inout InputPermit) -> Void
     ) -> InputPermit {
+        let revBefore = permitStateMachine.snapshot().stateRevision
         let before = AtomicInputPermitBox.projectPermit(from: permitStateMachine.snapshot())
         var next = before
         permitTransform(&next)
@@ -487,19 +553,50 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         }
 
         drainPendingQueue()
-        return AtomicInputPermitBox.projectPermit(from: permitStateMachine.snapshot())
+        let after = permitStateMachine.snapshot()
+        if after.stateRevision != revBefore {
+            onPermitStateFaultOrTransition?()
+        }
+        return AtomicInputPermitBox.projectPermit(from: after)
     }
 
-    /// 取消当前活跃手势并清空队列（与权威许可状态机严格串行）。
+    /// 取消当前活跃手势并清空队列（与权威许可状态机严格串行）；若取消过程触发状态变更或连接故障则同步广播快照。
     public func cancelAndDrain(
         endActiveGestureIfTrusted: Bool,
         sequence: UInt64 = UInt64.max
     ) {
+        let revBefore = permitStateMachine.snapshot().stateRevision
         permitStateMachine.cancelActiveGesture(
             channelTrusted: endActiveGestureIfTrusted,
             sequence: sequence
         )
         drainPendingQueue()
+        if permitStateMachine.snapshot().stateRevision != revBefore {
+            onPermitStateFaultOrTransition?()
+        }
+    }
+
+    /// 仅当权威状态机当前活跃手势严格匹配指定 `gestureID` 时安全取消该手势，避免误伤其他路由器的新活跃手势（R3 P1-2）；
+    /// 若取消期间触发写入故障或状态变更，同步清队并通知快照广播器（R3 P2-1）。
+    public func cancelGestureIfMatchesAndDrain(
+        gestureID: UUID,
+        endActiveGestureIfTrusted: Bool,
+        sequence: UInt64 = UInt64.max
+    ) {
+        let revBefore = permitStateMachine.snapshot().stateRevision
+        permitStateMachine.cancelActiveGestureIfMatches(
+            gestureID: gestureID,
+            channelTrusted: endActiveGestureIfTrusted,
+            sequence: sequence
+        )
+        drainPendingQueue(matchingGestureID: gestureID)
+        let after = permitStateMachine.snapshot()
+        if after.stateRevision != revBefore {
+            if !after.controlReady || after.activeConnectionID == nil {
+                drainPendingQueue()
+            }
+            onPermitStateFaultOrTransition?()
+        }
     }
 
     /// 等待当前异步队列上已经排队的任务全部完成（供测试与人工接管确认）。
@@ -525,7 +622,8 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     }
 
     /// 仅对通过旧兼容 `DeviceSession`（`allowsLegacyIntentResolution == true`）且经旧 `InputIntent.init` 构造的意图
-    /// 在入口一次性补齐缺失的连接纪元；规范会话永不改写或漂移意图上下文。
+    /// 在首次进入时一次性钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)`；
+    /// 同一旧 `intentID` 再次进入任意旧实例或在撤权重授权后重放时沿用首次钉死归属，绝不重签放行（R3 P0-3）。
     private func resolveIntentAtEntry(_ intent: InputIntent) -> InputIntent {
         guard allowsLegacyIntentResolution,
               !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence else {
@@ -535,10 +633,18 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         let fallbackAuth: UInt64 = (snap.authorizationPolicy == .authorizedUntilRevoked)
             ? snap.authorizationSequence
             : 0
+        let pinned = LegacyIntentEntryRegistry.shared.bindOrLookup(
+            intentID: intent.intentID,
+            firstBinding: LegacyIntentEntryRegistry.Binding(
+                stateMachineInstanceID: snap.stateMachineInstanceID,
+                connectionEpoch: snap.connectionEpoch,
+                authorizationSequence: fallbackAuth
+            )
+        )
         return intent.withResolvedLegacyContext(
-            stateMachineInstanceID: snap.stateMachineInstanceID,
-            connectionEpoch: snap.connectionEpoch,
-            authorizationSequence: fallbackAuth
+            stateMachineInstanceID: pinned.stateMachineInstanceID,
+            connectionEpoch: pinned.connectionEpoch,
+            authorizationSequence: pinned.authorizationSequence
         )
     }
 
@@ -547,13 +653,20 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     /// - 钩子点：在零持锁状态下触发测试屏障（并发撤权/换连接/锁屏可在此精确竞态）；
     /// - Phase 2：`permitStateMachine.consumeAndCommit` 在权威单锁内执行 Burn-Before-Verify 终检并同步写入连接。
     private func executeSingleIntent(_ intent: InputIntent) -> InputDispatchResult {
-        // Phase 1：签发一次性许可令牌（权威锁内校验与去重，失败直接快返）。
+        // Phase 1：签发一次性许可令牌（权威锁内校验与去重，失败直接快返；若检测到死链故障则立即清队并广播）。
+        let preIssueSnap = permitStateMachine.snapshot()
         let token: InputPermitToken
         switch permitStateMachine.issuePermitToken(for: intent) {
         case .failure(let rejection):
             metricsLock.withLock {
                 $0.rejectedCount &+= 1
                 $0.lastRejectionReason = rejection
+            }
+            let postIssueSnap = permitStateMachine.snapshot()
+            if postIssueSnap.stateRevision != preIssueSnap.stateRevision
+                && (!postIssueSnap.controlReady || postIssueSnap.activeConnectionID == nil) {
+                drainPendingQueue()
+                onPermitStateFaultOrTransition?()
             }
             let result = InputDispatchResult.rejected(rejection)
             if let hook = afterCriticalSectionHookLock.withLock({ $0 }) {

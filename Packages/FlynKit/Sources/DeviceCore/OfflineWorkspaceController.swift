@@ -1581,7 +1581,9 @@ public final class OfflineWorkspaceController {
            !dev.isPermanentlyViewOnly,
            devices[idx].awaitingAutoControlEnableOnFirstFrame {
             let permitSnap = dev.session.currentPermitSnapshot
-            if !permitSnap.controlReady {
+            // R3 P1-5：仅当会话仍处于等待首帧/等待核对新画面的 `.awaitingBinding` 态时才自动完成首帧启控；
+            // 若等待期间已被显式 `disableControl` 切入 `.disabled`、进入 `.fault` 或已经 `.ready`，必须尊重当前状态并清除等待标记。
+            if case .awaitingBinding = permitSnap.controlState {
                 if case .recoveringAwaitingPresentation = devices[idx].recoveryPhase {
                     _ = await dev.session.markRecovered(
                         controlReady: true,

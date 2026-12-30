@@ -658,6 +658,44 @@ private struct BoundedTokenDiagnosticRing: Sendable, Equatable, Hashable {
     }
 }
 
+/// 4096 条固定容量单几何帧号-生产时间窗口（与生产内核 `BoundedFrameIDWindow` 容量与淘汰策略完全一致 · R3 P2-2）。
+private struct RefBoundedFrameIDWindow: Sendable, Equatable, Hashable {
+    static let capacity = 4096
+    private(set) var producedAtByFrameID: [UInt64: UInt64] = [:]
+    private var ring: [UInt64] = []
+    private var head: Int = 0
+
+    var set: Set<UInt64> {
+        Set(producedAtByFrameID.keys)
+    }
+
+    mutating func insert(_ frameID: UInt64, producedAtNanoseconds: UInt64) {
+        if producedAtByFrameID[frameID] != nil {
+            producedAtByFrameID[frameID] = producedAtNanoseconds
+            return
+        }
+        producedAtByFrameID[frameID] = producedAtNanoseconds
+        if ring.count < Self.capacity {
+            ring.append(frameID)
+        } else {
+            let evicted = ring[head]
+            producedAtByFrameID.removeValue(forKey: evicted)
+            ring[head] = frameID
+            head = (head + 1) % Self.capacity
+        }
+    }
+
+    func producedAt(for frameID: UInt64) -> UInt64? {
+        producedAtByFrameID[frameID]
+    }
+
+    mutating func removeAll() {
+        producedAtByFrameID.removeAll(keepingCapacity: false)
+        ring.removeAll(keepingCapacity: false)
+        head = 0
+    }
+}
+
 // MARK: - 4. 独立纯值参考状态机（ReferencePermitModel — 规范真相源，零生产代码复用）
 
 struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
@@ -681,12 +719,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var frozenAtNanoseconds: UInt64? = nil
     private var presentationClearEpoch: UInt64 = 0
     private var requiresFreshFrameForControl: Bool = false
+    private var freshFrameRequiredSinceNanoseconds: UInt64? = nil
     private var controlReady: Bool = false
     private var capabilities: Set<CapabilityName>
     private var geometryID: UInt64 = 0
     private var latestFrameID: UInt64? = nil
     private var latestFrameSessionGeneration: UInt64? = nil
-    private var acceptedFrameProducedAtByID: [UInt64: UInt64] = [:]
+    private var acceptedFrameProducedAtByID = RefBoundedFrameIDWindow()
     private var latestSourceSize: PixelSize = PixelSize(width: 0, height: 0)
     private var latestOrientation: VideoOrientation = .unknown
     private var bindingProof: RefBindingProof? = nil
@@ -747,8 +786,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             geometryID: geometryID,
             latestFrameID: latestFrameID,
             latestFrameSessionGeneration: latestFrameSessionGeneration,
-            acceptedFrameIDsForCurrentGeometry: Set(acceptedFrameProducedAtByID.keys),
-            acceptedFrameProducedAtByID: acceptedFrameProducedAtByID,
+            acceptedFrameIDsForCurrentGeometry: acceptedFrameProducedAtByID.set,
+            acceptedFrameProducedAtByID: acceptedFrameProducedAtByID.producedAtByFrameID,
             orientation: latestOrientation,
             bindingRequired: config.bindingRequired,
             bindingProofID: bindingProof?.proofID,
@@ -796,6 +835,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             bindingProof = nil
             if isReconnect {
                 requiresFreshFrameForControl = true
+                freshFrameRequiredSinceNanoseconds = nowNanoseconds
                 revokeAuthorizationLocked(reason: "新控制连接需重新核对与授权")
             }
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -850,13 +890,14 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 frozenAtGeometryID = nil
                 frozenAtNanoseconds = nil
                 requiresFreshFrameForControl = true
+                freshFrameRequiredSinceNanoseconds = nowNanoseconds
                 activePresentation = nil
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
                 geometryID = 0
                 latestOrientation = .unknown
                 latestSourceSize = PixelSize(width: 0, height: 0)
-                acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+                acceptedFrameProducedAtByID.removeAll()
                 highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
                 controlReady = false
                 capabilities = capabilities.intersection([.video, .capture])
@@ -916,9 +957,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             abandonActiveGestureUntrustedIfPresent()
             videoReady = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             controlReady = false
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             revokeAuthorizationLocked(reason: "视频中断")
             purgeOutstandingTokens(reason: .revokedByTransition)
             syncIntentDedupEpochIfChanged()
@@ -934,10 +976,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 abandonActiveGestureUntrustedIfPresent()
             }
             if let prevExpected = expectedSurfaceBinding,
-               prevExpected != binding,
-               latestFrameSessionGeneration == sessionGeneration,
-               let latestID = latestFrameID,
-               latestID > 0 {
+               prevExpected != binding {
                 let prevMax: UInt64
                 if let prev = highestPresentedFrameBySurface[prevExpected],
                    prev.sessionGeneration == sessionGeneration {
@@ -945,6 +984,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 } else {
                     prevMax = 0
                 }
+                let latestID = (latestFrameSessionGeneration == sessionGeneration) ? (latestFrameID ?? 0) : 0
                 highestPresentedFrameBySurface[prevExpected] = RefPresentedFrameWaterMark(
                     sessionGeneration: sessionGeneration,
                     frameID: max(prevMax, latestID),
@@ -1002,7 +1042,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                   receipt.sessionGeneration == sessionGeneration,
                   latestFrameSessionGeneration == sessionGeneration,
                   receipt.frameID > 0,
-                  let recordedProducedAt = acceptedFrameProducedAtByID[receipt.frameID],
+                  let recordedProducedAt = acceptedFrameProducedAtByID.producedAt(for: receipt.frameID),
                   videoReady,
                   !videoInputFrozen,
                   geometryID != 0,
@@ -1138,13 +1178,14 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             activePresentation = nil
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
             latestOrientation = .unknown
             latestSourceSize = PixelSize(width: 0, height: 0)
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             controlReady = false
             revokeAuthorizationLocked(reason: "同机证明失效")
@@ -1234,9 +1275,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             bindingProof = nil
             expectedSurfaceBinding = nil
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             videoReady = false
             controlReady = false
             if !keepVideoFrozen {
@@ -1292,11 +1334,12 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             geometryID = 0
             latestOrientation = .unknown
             latestSourceSize = PixelSize(width: 0, height: 0)
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             controlReady = false
             revokeAuthorizationLocked(reason: "停止投屏")
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -1312,12 +1355,13 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             bindingProof = nil
             expectedSurfaceBinding = nil
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             videoInputFrozen = false
             controlReady = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             revokeAuthorizationLocked(reason: "已断开")
             purgeOutstandingTokens(reason: .revokedByTransition)
             activeGesture = nil
@@ -1831,6 +1875,12 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 return .boolResult(false)
             }
         }
+        if requiresFreshFrameForControl,
+           let requiredSince = freshFrameRequiredSinceNanoseconds,
+           let explicitTS = explicitReceivedAtNanoseconds,
+           explicitTS < requiredSince {
+            return .boolResult(false)
+        }
         // 同会话代次内帧号必须严格递增（拒绝倒退与重复旧帧），避免重放旧帧解除重连等待或旋转冻结；新会话代次允许从 1 重起。
         if latestFrameSessionGeneration == sessionGeneration,
            let prevID = latestFrameID,
@@ -1852,14 +1902,14 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 activeGesture = nil
             }
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             purgeOutstandingTokens(reason: .revokedByTransition)
             geometryID &+= 1
         }
         let timestamp = explicitReceivedAtNanoseconds ?? nowNanoseconds
         latestFrameID = frameID
         latestFrameSessionGeneration = sessionGeneration
-        acceptedFrameProducedAtByID[frameID] = timestamp
+        acceptedFrameProducedAtByID.insert(frameID, producedAtNanoseconds: timestamp)
         latestSourceSize = sourceSize
         latestOrientation = orientation
         videoReady = true
@@ -1867,6 +1917,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         frozenAtGeometryID = nil
         frozenAtNanoseconds = nil
         requiresFreshFrameForControl = false
+        freshFrameRequiredSinceNanoseconds = nil
         capabilities.insert(.video)
         capabilities.insert(.capture)
         syncIntentDedupEpochIfChanged()
@@ -2016,12 +2067,13 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var frozenAtNanoseconds: UInt64? = nil
     private var presentationClearEpoch: UInt64 = 0
     private var requiresFreshFrameForControl: Bool = false
+    private var freshFrameRequiredSinceNanoseconds: UInt64? = nil
     private var controlReady: Bool = false
     private var capabilities: Set<CapabilityName>
     private var geometryID: UInt64 = 0
     private var latestFrameID: UInt64? = nil
     private var latestFrameSessionGeneration: UInt64? = nil
-    private var acceptedFrameProducedAtByID: [UInt64: UInt64] = [:]
+    private var acceptedFrameProducedAtByID = RefBoundedFrameIDWindow()
     private var latestSourceSize: PixelSize = PixelSize(width: 0, height: 0)
     private var latestOrientation: VideoOrientation = .unknown
     private var bindingProof: RefBindingProof? = nil
@@ -2090,8 +2142,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             geometryID: geometryID,
             latestFrameID: latestFrameID,
             latestFrameSessionGeneration: latestFrameSessionGeneration,
-            acceptedFrameIDsForCurrentGeometry: Set(acceptedFrameProducedAtByID.keys),
-            acceptedFrameProducedAtByID: acceptedFrameProducedAtByID,
+            acceptedFrameIDsForCurrentGeometry: acceptedFrameProducedAtByID.set,
+            acceptedFrameProducedAtByID: acceptedFrameProducedAtByID.producedAtByFrameID,
             orientation: latestOrientation,
             bindingRequired: config.bindingRequired,
             bindingProofID: bindingProof?.proofID,
@@ -2137,6 +2189,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             bindingProof = nil
             if isReconnect {
                 requiresFreshFrameForControl = true
+                freshFrameRequiredSinceNanoseconds = nowNanoseconds
                 revokeAuth(reason: "新控制连接需重新核对与授权")
             }
             purgeTokens(reason: .revokedByTransition)
@@ -2192,13 +2245,14 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 frozenAtGeometryID = nil
                 frozenAtNanoseconds = nil
                 requiresFreshFrameForControl = true
+                freshFrameRequiredSinceNanoseconds = nowNanoseconds
                 activePresentation = nil
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
                 geometryID = 0
                 latestOrientation = .unknown
                 latestSourceSize = PixelSize(width: 0, height: 0)
-                acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+                acceptedFrameProducedAtByID.removeAll()
                 highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
                 controlReady = false
                 capabilities = capabilities.intersection([.video, .capture])
@@ -2262,9 +2316,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             abandonActiveGestureUntrustedIfPresent()
             videoReady = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             controlReady = false
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             revokeAuth(reason: "视频中断")
             if mutation != .keepOutstandingTokensOnRevoke {
                 purgeTokens(reason: .revokedByTransition)
@@ -2282,10 +2337,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 abandonActiveGestureUntrustedIfPresent()
             }
             if let prevExpected = expectedSurfaceBinding,
-               prevExpected != binding,
-               latestFrameSessionGeneration == sessionGeneration,
-               let latestID = latestFrameID,
-               latestID > 0 {
+               prevExpected != binding {
                 let prevMax: UInt64
                 if let prev = highestPresentedFrameBySurface[prevExpected],
                    prev.sessionGeneration == sessionGeneration {
@@ -2293,6 +2345,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 } else {
                     prevMax = 0
                 }
+                let latestID = (latestFrameSessionGeneration == sessionGeneration) ? (latestFrameID ?? 0) : 0
                 highestPresentedFrameBySurface[prevExpected] = RefPresentedFrameWaterMark(
                     sessionGeneration: sessionGeneration,
                     frameID: max(prevMax, latestID),
@@ -2374,7 +2427,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                   receipt.sessionGeneration == sessionGeneration,
                   latestFrameSessionGeneration == sessionGeneration,
                   receipt.frameID > 0,
-                  let recordedProducedAt = acceptedFrameProducedAtByID[receipt.frameID],
+                  let recordedProducedAt = acceptedFrameProducedAtByID.producedAt(for: receipt.frameID),
                   videoReady,
                   !videoInputFrozen,
                   geometryID != 0,
@@ -2508,13 +2561,14 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             activePresentation = nil
             latestFrameID = nil
             latestFrameSessionGeneration = nil
             geometryID = 0
             latestOrientation = .unknown
             latestSourceSize = PixelSize(width: 0, height: 0)
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             controlReady = false
             revokeAuth(reason: "同机证明失效")
@@ -2612,9 +2666,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             bindingProof = nil
             expectedSurfaceBinding = nil
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             videoReady = false
             controlReady = false
             if !keepVideoFrozen {
@@ -2673,11 +2728,12 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             geometryID = 0
             latestOrientation = .unknown
             latestSourceSize = PixelSize(width: 0, height: 0)
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             controlReady = false
             revokeAuth(reason: "停止投屏")
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2695,12 +2751,13 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             bindingProof = nil
             expectedSurfaceBinding = nil
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             videoReady = false
             videoInputFrozen = false
             controlReady = false
             requiresFreshFrameForControl = true
+            freshFrameRequiredSinceNanoseconds = nowNanoseconds
             revokeAuth(reason: "已断开")
             if mutation != .keepOutstandingTokensOnRevoke {
                 purgeTokens(reason: .revokedByTransition)
@@ -3276,6 +3333,12 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 return .boolResult(false)
             }
         }
+        if requiresFreshFrameForControl,
+           let requiredSince = freshFrameRequiredSinceNanoseconds,
+           let explicitTS = explicitReceivedAtNanoseconds,
+           explicitTS < requiredSince {
+            return .boolResult(false)
+        }
         if latestFrameSessionGeneration == sessionGeneration, let prev = latestFrameID, fid <= prev {
             return .boolResult(false)
         }
@@ -3290,14 +3353,14 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze)
             if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
             activePresentation = nil
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             purgeTokens(reason: .revokedByTransition)
             geometryID &+= 1
         }
         let timestamp = explicitReceivedAtNanoseconds ?? nowNanoseconds
         latestFrameID = fid
         latestFrameSessionGeneration = sessionGeneration
-        acceptedFrameProducedAtByID[fid] = timestamp
+        acceptedFrameProducedAtByID.insert(fid, producedAtNanoseconds: timestamp)
         latestSourceSize = size
         latestOrientation = orientation
         videoReady = true
@@ -3305,6 +3368,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         frozenAtGeometryID = nil
         frozenAtNanoseconds = nil
         requiresFreshFrameForControl = false
+        freshFrameRequiredSinceNanoseconds = nil
         capabilities.insert(.video)
         capabilities.insert(.capture)
         syncIntentDedupEpoch()
@@ -3375,17 +3439,23 @@ struct StandaloneInvariantTracker: Sendable {
     private var connectionBoundEpochByID: [UUID: UInt64] = [:]
     private var commitRejectedTokenIDs: Set<UInt64> = []
     private var issuedIntentKeys: Set<IntentDedupKey> = []
-    private var acceptedFrameProducedAtByID: [UInt64: UInt64] = [:]
+    private var acceptedFrameProducedAtByID = RefBoundedFrameIDWindow()
     private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
     private var lastPresentationClearedAtNanoseconds: UInt64? = nil
+    private var freshFrameRequiredSinceNanoseconds: UInt64? = nil
+    private var frozenAtNanoseconds: UInt64? = nil
+    private var hasEverAttachedConnection: Bool
 
     init(initialSnapshot: RefModelSnapshot) {
         self.previousSnapshot = initialSnapshot
-        // R3 P2-1 / PR 2 P2-3：完整恢复初始/中段快照的逐帧生产时间与呈现高水位，后续步骤仍由追踪器独立维护，不回读受测主体快照。
-        self.acceptedFrameProducedAtByID = initialSnapshot.acceptedFrameProducedAtByID
+        // R3 P2-1 / PR 2 P2-3 / R3 P2-2：完整恢复初始/中段快照的逐帧生产时间（4096 固定窗口）与呈现高水位，后续步骤由追踪器独立维护。
+        for (fid, ts) in initialSnapshot.acceptedFrameProducedAtByID.sorted(by: { $0.key < $1.key }) {
+            self.acceptedFrameProducedAtByID.insert(fid, producedAtNanoseconds: ts)
+        }
         self.highestPresentedFrameBySurface = initialSnapshot.highestPresentedFrameBySurface
         self.lastAcceptedPresentedAt = initialSnapshot.lastAcceptedPresentedAt
+        self.hasEverAttachedConnection = (initialSnapshot.activeConnectionID != nil)
     }
 
     mutating func observeStep(
@@ -3491,10 +3561,36 @@ struct StandaloneInvariantTracker: Sendable {
                     detail: "会话换代 \(prev.sessionGeneration) -> \(snap.sessionGeneration) 后未清空旧同机证明/画布绑定/呈现或控制授权"
                 )
             }
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
+            freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+            frozenAtNanoseconds = nil
         } else if snap.geometryID == 0 {
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
+        }
+
+        // R3 P1-4：追踪新帧等待起点与旋转冻结起点，独立核验重连/断流/冻结期间是否误收早于起点的在途旧帧。
+        switch action {
+        case .attachNewConnection:
+            // 仅在真正重连（此前已成功挂载过连接 hasEverAttachedConnection == true）推进纪元时刷新新帧起点。
+            if snap.connectionEpoch > prev.connectionEpoch {
+                if hasEverAttachedConnection && snap.requiresFreshFrameForControl {
+                    freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+                }
+                hasEverAttachedConnection = true
+            }
+        case .freezeVideoForRotation:
+            if !prev.isViewOnly {
+                frozenAtNanoseconds = prev.nowNanoseconds
+            }
+        case .videoInterrupted, .invalidateBinding, .invalidateSessionAndBeginReconnect, .stopMirroring, .disconnect:
+            freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+        case .setViewOnly(true):
+            if outcome == .boolResult(true) {
+                freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+            }
+        default:
+            break
         }
 
         // R3 P1-2：视频中断必须建立新的画面资格边界，废止中断前的全部帧呈现资格并撤权停控。
@@ -3510,16 +3606,13 @@ struct StandaloneInvariantTracker: Sendable {
                     detail: "videoInterrupted 后未清空画面资格、控制或授权状态"
                 )
             }
-            acceptedFrameProducedAtByID.removeAll(keepingCapacity: false)
+            acceptedFrameProducedAtByID.removeAll()
         }
 
-        // PR 2 P1-5：bindSurface 切换离开旧画布或 clearPresentation 时推进对应画布呈现高水位与清理时间戳，阻断旧画布 ABA 重绑及清空前生产迟到帧。
+        // PR 2 P1-5 / R3 P1-3：bindSurface 切换离开旧画布（无论此前是否已到首帧）或 clearPresentation 时推进对应画布高水位与清理时间戳。
         if case (.bindSurface(let binding, _), .boolResult(true)) = (action, outcome) {
             if let prevExpected = prev.expectedSurfaceBinding,
-               prevExpected != binding,
-               prev.latestFrameSessionGeneration == prev.sessionGeneration,
-               let latestID = prev.latestFrameID,
-               latestID > 0 {
+               prevExpected != binding {
                 let prevMax: UInt64
                 if let prevHigh = highestPresentedFrameBySurface[prevExpected],
                    prevHigh.sessionGeneration == prev.sessionGeneration {
@@ -3527,6 +3620,7 @@ struct StandaloneInvariantTracker: Sendable {
                 } else {
                     prevMax = 0
                 }
+                let latestID = (prev.latestFrameSessionGeneration == prev.sessionGeneration) ? (prev.latestFrameID ?? 0) : 0
                 highestPresentedFrameBySurface[prevExpected] = RefPresentedFrameWaterMark(
                     sessionGeneration: prev.sessionGeneration,
                     frameID: max(prevMax, latestID),
@@ -3573,6 +3667,18 @@ struct StandaloneInvariantTracker: Sendable {
             if let expFreezeEpoch = info.expFreezeEpoch, expFreezeEpoch != prev.geometryFreezeEpoch {
                 return false
             }
+            if prev.videoInputFrozen,
+               let frozenAt = frozenAtNanoseconds,
+               let explicitTS = info.explicitTS,
+               explicitTS < frozenAt {
+                return false
+            }
+            if prev.requiresFreshFrameForControl,
+               let requiredSince = freshFrameRequiredSinceNanoseconds,
+               let explicitTS = info.explicitTS,
+               explicitTS < requiredSince {
+                return false
+            }
             if prev.latestFrameSessionGeneration == prev.sessionGeneration,
                let prevID = prev.latestFrameID,
                info.fid <= prevID {
@@ -3586,15 +3692,16 @@ struct StandaloneInvariantTracker: Sendable {
                 return PermitVerificationFailure(
                     stepIndex: stepIndex,
                     invariant: "INV-6-FreshFrameIntegrity",
-                    detail: "acceptFrame 接受了旧代次/非正/重复/倒退或冻结代次失配帧 (gen=\(info.gen), fid=\(info.fid), prevGen=\(String(describing: prev.latestFrameSessionGeneration)), prevFid=\(String(describing: prev.latestFrameID)))"
+                    detail: "acceptFrame 接受了旧代次/非正/重复/倒退、冻结代次失配或早于重连/冻结起点的旧帧 (gen=\(info.gen), fid=\(info.fid), prevGen=\(String(describing: prev.latestFrameSessionGeneration)), prevFid=\(String(describing: prev.latestFrameID)))"
                 )
             }
             let ts = info.explicitTS ?? prev.nowNanoseconds
             if snap.geometryID != prev.geometryID {
-                acceptedFrameProducedAtByID = [info.fid: ts]
-            } else {
-                acceptedFrameProducedAtByID[info.fid] = ts
+                acceptedFrameProducedAtByID.removeAll()
             }
+            acceptedFrameProducedAtByID.insert(info.fid, producedAtNanoseconds: ts)
+            freshFrameRequiredSinceNanoseconds = nil
+            frozenAtNanoseconds = nil
         }
 
         if prev.videoInputFrozen && !snap.videoInputFrozen {
@@ -3668,7 +3775,7 @@ struct StandaloneInvariantTracker: Sendable {
                     detail: "冻结期违规接受呈现回执：\(receipt)"
                 )
             }
-            let recordedProducedAt = acceptedFrameProducedAtByID[receipt.frameID]
+            let recordedProducedAt = acceptedFrameProducedAtByID.producedAt(for: receipt.frameID)
             let prevHighForSurface: RefPresentedFrameWaterMark? = {
                 guard let prevHigh = highestPresentedFrameBySurface[receipt.binding],
                       prevHigh.sessionGeneration == prev.sessionGeneration else {
@@ -4059,6 +4166,13 @@ enum SymbolicPermitStep: Sendable, Equatable, Hashable {
     case setScreenLock(RefScreenLockState)
     case setViewOnly(Bool)
     case acceptFrame(useStaleSession: Bool, frameOffset: UInt64, orientation: VideoOrientation)
+    case acceptFrameWithGuards(
+        useStaleSession: Bool,
+        frameOffset: UInt64,
+        orientation: VideoOrientation,
+        staleFreezeEpoch: Bool,
+        timestampLagNanoseconds: UInt64?
+    )
     case freezeVideoForRotation(allowTrustedCancel: Bool)
     case videoInterrupted
     case bindSurface(surfaceIndex: Int, allowTrustedCancel: Bool)
@@ -4310,6 +4424,24 @@ struct SymbolicTraceRunner: Sendable {
             nextFrame = fid + 1
             let size = orient.isLandscapeRotation ? PixelSize(width: 2340, height: 1080) : PixelSize(width: 1080, height: 2340)
             return .acceptFrame(sessionGeneration: gen, frameID: fid, orientation: orient, sourceSize: size)
+        case .acceptFrameWithGuards(let stale, let offset, let orient, let staleFreeze, let lagNs):
+            let gen = stale ? mismatchedPositiveUInt64(snap.sessionGeneration) : snap.sessionGeneration
+            let fid = nextFrame + offset
+            nextFrame = fid + 1
+            let size = orient.isLandscapeRotation ? PixelSize(width: 2340, height: 1080) : PixelSize(width: 1080, height: 2340)
+            let expFreeze = staleFreeze ? mismatchedNonNegativeUInt64(snap.geometryFreezeEpoch) : snap.geometryFreezeEpoch
+            let explicitTS: UInt64? = lagNs.map { lag in
+                snap.nowNanoseconds > lag ? (snap.nowNanoseconds - lag) : 0
+            }
+            return .acceptFrameWithGuards(
+                sessionGeneration: gen,
+                frameID: fid,
+                orientation: orient,
+                sourceSize: size,
+                expectedGeometryID: nil,
+                expectedFreezeEpoch: expFreeze,
+                receivedAtNanoseconds: explicitTS
+            )
         case .freezeVideoForRotation(let allow):
             return .freezeVideoForRotation(allowTrustedCancel: allow)
         case .videoInterrupted:
@@ -4719,14 +4851,23 @@ struct RandomizedSymbolicTraceGenerator: Sendable {
                 }
 
             case connUpper..<videoUpper:
-                switch rng.nextInt(upperBound: 5) {
+                switch rng.nextInt(upperBound: 6) {
                 case 0:
                     emit(.acceptFrame(useStaleSession: rng.nextInt(upperBound: 4) == 0, frameOffset: 0, orientation: rng.pick([.portrait0, .landscape90, .portrait180, .landscape270])))
                 case 1:
-                    emit(.freezeVideoForRotation(allowTrustedCancel: rng.nextBool()))
+                    let lagOptions: [UInt64?] = [nil, 0, 50_000_000]
+                    emit(.acceptFrameWithGuards(
+                        useStaleSession: rng.nextInt(upperBound: 5) == 0,
+                        frameOffset: 0,
+                        orientation: rng.pick([.portrait0, .landscape90]),
+                        staleFreezeEpoch: rng.nextInt(upperBound: 3) == 0,
+                        timestampLagNanoseconds: rng.pick(lagOptions)
+                    ))
                 case 2:
-                    emit(.bindSurface(surfaceIndex: rng.nextInt(upperBound: 2), allowTrustedCancel: rng.nextBool()))
+                    emit(.freezeVideoForRotation(allowTrustedCancel: rng.nextBool()))
                 case 3:
+                    emit(.bindSurface(surfaceIndex: rng.nextInt(upperBound: 2), allowTrustedCancel: rng.nextBool()))
+                case 4:
                     emit(.recordPresentation(
                         surfaceIndex: rng.nextInt(upperBound: 2),
                         staleSession: rng.nextInt(upperBound: 3) == 0,

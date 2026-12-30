@@ -562,7 +562,20 @@ public actor DeviceSession {
     }
 
     public func handleVideoInterrupted(reason: String) {
+        legacyShimLock.withLock { shim in
+            shim?.pendingControlReadySession = nil
+            shim?.pendingControlReadyCapabilities = nil
+            shim?.didToggleViewOnly = false
+            shim?.lastKnownGeometry = nil
+            shim?.lastKnownGeometryConnectionEpoch = nil
+        }
         permitStateMachine.handleVideoInterrupted(reason: reason)
+        if !isCanonicalSession && permitStateMachine.activeConnectionID == nil {
+            legacyShimLock.withLock { shim in
+                shim?.transport = nil
+                shim?.wasTransportReplacedOrDetached = true
+            }
+        }
         inputExecutor.drainPendingQueue()
         publishSnapshot()
     }
@@ -716,8 +729,17 @@ public actor DeviceSession {
         legacyShimLock.withLock { shim in
             shim?.pendingControlReadySession = nil
             shim?.pendingControlReadyCapabilities = nil
+            shim?.didToggleViewOnly = false
+            shim?.lastKnownGeometry = nil
+            shim?.lastKnownGeometryConnectionEpoch = nil
         }
         permitStateMachine.invalidateBinding(reason: reason)
+        if !isCanonicalSession && permitStateMachine.activeConnectionID == nil {
+            legacyShimLock.withLock { shim in
+                shim?.transport = nil
+                shim?.wasTransportReplacedOrDetached = true
+            }
+        }
         inputExecutor.drainPendingQueue()
         publishSnapshot()
     }
@@ -739,12 +761,20 @@ public actor DeviceSession {
             shim?.pendingControlReadySession = nil
             shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
+            shim?.lastKnownGeometry = nil
+            shim?.lastKnownGeometryConnectionEpoch = nil
         }
         _ = permitStateMachine.invalidateSessionAndBeginReconnect(
             reason: reason,
             recoverable: recoverable,
             keepVideoFrozen: keepVideoFrozen
         )
+        if !isCanonicalSession && permitStateMachine.activeConnectionID == nil {
+            legacyShimLock.withLock { shim in
+                shim?.transport = nil
+                shim?.wasTransportReplacedOrDetached = true
+            }
+        }
         let status = orchestrationStore.recordReconnectFailure(
             reason: reason,
             recoverable: recoverable,
@@ -827,11 +857,19 @@ public actor DeviceSession {
             shim?.pendingControlReadySession = nil
             shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
+            shim?.lastKnownGeometry = nil
+            shim?.lastKnownGeometryConnectionEpoch = nil
         }
         let newSession = permitStateMachine.beginRecoveredSessionAwaitingFirstFrame(
             minimumGeneration: minimumGeneration,
             capabilities: updatedCapabilities
         )
+        if !isCanonicalSession && permitStateMachine.activeConnectionID == nil {
+            legacyShimLock.withLock { shim in
+                shim?.transport = nil
+                shim?.wasTransportReplacedOrDetached = true
+            }
+        }
         orchestrationStore.markRecovered(verifiedIdentity: verifiedIdentity)
         inputExecutor.drainPendingQueue()
         publishSnapshot()
@@ -840,9 +878,13 @@ public actor DeviceSession {
 
     public func stopMirroring(reason: String = "已停止投屏") {
         legacyShimLock.withLock { shim in
+            shim?.transport = nil
+            shim?.wasTransportReplacedOrDetached = true
             shim?.pendingControlReadySession = nil
             shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
+            shim?.lastKnownGeometry = nil
+            shim?.lastKnownGeometryConnectionEpoch = nil
         }
         permitStateMachine.stopMirroring(reason: reason)
         orchestrationStore.markOfflineAndIdle()
@@ -852,9 +894,13 @@ public actor DeviceSession {
 
     public func disconnect(reason: String = "已手动断开") {
         legacyShimLock.withLock { shim in
+            shim?.transport = nil
+            shim?.wasTransportReplacedOrDetached = true
             shim?.pendingControlReadySession = nil
             shim?.pendingControlReadyCapabilities = nil
             shim?.didToggleViewOnly = false
+            shim?.lastKnownGeometry = nil
+            shim?.lastKnownGeometryConnectionEpoch = nil
         }
         permitStateMachine.disconnect(reason: reason)
         orchestrationStore.markOfflineAndIdle()
@@ -917,21 +963,26 @@ public actor DeviceSession {
     }
 
     private func ensureLegacyTransportAttachedIfConnected(preserveFreshFrame: Bool) {
-        // 仅允许在从未发生过显式替换/断开（!wasTransportReplacedOrDetached）的旧会话上承接首次延迟连接或
+        // 仅允许在从未发生过显式替换/断开/停投（!wasTransportReplacedOrDetached）的旧会话上承接首次延迟连接或
         // 未迁移 `ScrcpySessionDriver` 在 `setViewOnly(true->false)` 后的同源重连；
-        // 一旦发生过 `setTransport`/`inputExecutor.setTransport`/`attachControlConnection`/`detachControlConnection`，
-        // 严禁从过期副本重新挂载旧传输（P0-2）。
-        guard permitStateMachine.activeConnectionID == nil else { return }
+        // 并在进入内核前采样 expectedConnectionEpoch，内核单锁内原子验证 activeConnection == nil 且纪元未前进，
+        // 彻底消除与并发 `attachControlConnection` 的 TOCTOU 窗口（R3 P0-2）。
+        let preSnap = permitStateMachine.snapshot()
+        guard preSnap.activeConnectionID == nil else { return }
+        let observedEpoch = preSnap.connectionEpoch
         let shim: LegacyCompatShimState? = legacyShimLock.withLock { $0 }
         guard let shim, !shim.wasTransportReplacedOrDetached else { return }
-        let isSameSourceViewOnlyRestore = shim.didToggleViewOnly && permitStateMachine.currentConnectionEpoch > 0
-        guard permitStateMachine.currentConnectionEpoch == 0 || isSameSourceViewOnlyRestore else { return }
+        let isSameSourceViewOnlyRestore = shim.didToggleViewOnly && observedEpoch > 0
+        guard observedEpoch == 0 || isSameSourceViewOnlyRestore else { return }
         if let transport = shim.transport {
             guard transport.isConnected else { return }
+            guard legacyShimLock.withLock({ $0?.wasTransportReplacedOrDetached == false }) else { return }
             _ = permitStateMachine.attachLegacyCompatibilityConnection(
                 LegacyTransportControlConnectionAdapter(transport: transport),
                 preserveFreshFrame: preserveFreshFrame,
-                markAsReplacedTransport: !isSameSourceViewOnlyRestore
+                markAsReplacedTransport: !isSameSourceViewOnlyRestore,
+                expectedConnectionEpoch: observedEpoch,
+                requireEmptyActiveConnection: true
             )
         } else {
             // 仅承接 PR 2 未迁移旧测试中 `DeviceSession(record:isViewOnly:false)`（未传 transport 且不发输入）的 `updateControl(.ready)`；
@@ -939,7 +990,9 @@ public actor DeviceSession {
             _ = permitStateMachine.attachLegacyCompatibilityConnection(
                 LegacyNoTransportPlaceholderConnection(),
                 preserveFreshFrame: preserveFreshFrame,
-                markAsReplacedTransport: !isSameSourceViewOnlyRestore
+                markAsReplacedTransport: !isSameSourceViewOnlyRestore,
+                expectedConnectionEpoch: observedEpoch,
+                requireEmptyActiveConnection: true
             )
         }
     }
