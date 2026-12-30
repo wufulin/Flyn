@@ -737,9 +737,8 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
     public let session: DeviceSession
     /// 当前绑定的不可重绑定本地回放控制连接（只读观察连接状态与当次连接提交记录）。
     public var controlConnection: ReplayControlConnection
-    /// PR 2 过渡期只读观察镜像（由 `controlConnection` 的 `onCommittedRecord` 回调单向镜像，供未修改的 `App/Flyn` 与既有测试读取累计回显，绝不作为发送路径；PR 3b 清理）。
-    @available(*, deprecated, message: "PR 3b 将移除；请读取 controlConnection.committedRecords")
-    public let transport: ReplayInputTransport
+    /// 历史上因模拟掉线/手势污染而关闭归档的旧不可重绑定连接（仅供离线回归与统计累计读取，不参与发送）。
+    public var archivedControlConnections: [ReplayControlConnection] = []
     public var orientation: VideoOrientation
     public var displayGroupID: String
     public var recoveryPhase: DeviceRecoveryPhase
@@ -765,7 +764,7 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
         isPermanentlyViewOnly: Bool,
         session: DeviceSession,
         controlConnection: ReplayControlConnection,
-        transport: ReplayInputTransport,
+        archivedControlConnections: [ReplayControlConnection] = [],
         orientation: VideoOrientation = .portrait0,
         displayGroupID: String,
         recoveryPhase: DeviceRecoveryPhase = .live,
@@ -782,23 +781,28 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
         self.isPermanentlyViewOnly = isPermanentlyViewOnly
         self.session = session
         self.controlConnection = controlConnection
-        self.transport = transport
+        self.archivedControlConnections = archivedControlConnections
         self.orientation = orientation
         self.displayGroupID = displayGroupID
         self.recoveryPhase = recoveryPhase
         self.nextFrameID = nextFrameID
     }
 
+    /// 跨重连累计的真实提交审计记录（按连接归档顺序串联，只读）。
+    public var committedRecords: [InputDispatchRecord] {
+        archivedControlConnections.flatMap(\.committedRecords) + controlConnection.committedRecords
+    }
+
     /// 真实回放收包端记录的有效输入计数（不依赖界面计数推断）。
     public var receivedTapCount: Int {
-        transport.receivedCommands.filter {
-            if case .tap = $0.action { return true }
+        committedRecords.filter {
+            if case .tap = $0.payload.action { return true }
             return false
         }.count
     }
 
     public var totalReceivedCommandCount: Int {
-        transport.receivedCommands.count
+        committedRecords.count
     }
 }
 
@@ -1167,11 +1171,9 @@ public final class OfflineWorkspaceController {
                 transport: spec.viewOnly ? .airPlay : .replay,
                 displayGroupID: spec.display
             )
-            let transportMirror = ReplayInputTransport(connected: true, clock: clock)
             let replayConnection = ReplayControlConnection(
                 initiallyOpen: true,
-                clock: clock,
-                mirrorTarget: transportMirror
+                clock: clock
             )
             let session = DeviceSession(
                 record: record,
@@ -1201,7 +1203,6 @@ public final class OfflineWorkspaceController {
                     isPermanentlyViewOnly: spec.viewOnly,
                     session: session,
                     controlConnection: replayConnection,
-                    transport: transportMirror,
                     orientation: .portrait0,
                     displayGroupID: spec.display
                 )
@@ -3215,15 +3216,14 @@ public final class OfflineWorkspaceController {
         let dev = devices[idx]
         let newKey = await dev.session.currentSessionKey()
         devices[idx].recoveryPhase = .recoveringAwaitingPresentation(targetGeneration: newKey.generation)
-        // 若掉线放弃手势时关闭了受污染连接，恢复期重新建立一条全新的不可重绑定回放控制连接。
+        // 若掉线放弃手势时关闭了受污染连接，恢复期归档旧连接并重新建立一条全新的不可重绑定回放控制连接。
         if !dev.isPermanentlyViewOnly && dev.session.currentPermitSnapshot.activeConnectionID == nil {
-            let mirror = dev.transport
             let freshConn = ReplayControlConnection(
                 initiallyOpen: true,
-                clock: clock,
-                mirrorTarget: mirror
+                clock: clock
             )
             _ = dev.session.attachControlConnection(freshConn)
+            devices[idx].archivedControlConnections.append(devices[idx].controlConnection)
             devices[idx].controlConnection = freshConn
         }
         // 换代已按架构边界清空旧画布绑定；恢复流时为仍在打开的宿主窗口重新建立本代次画布绑定。

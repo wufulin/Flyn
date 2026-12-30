@@ -152,7 +152,7 @@ struct FLYN007Round4RegressionTests {
                 ctrl.globalInteractionEpoch == epochAfterEnqueue,
                 "[\(topology.rawValue)] 消费阶段不得对同一选择重复推进 globalInteractionEpoch"
             )
-            #expect(devA.transport.receivedCommands.count == 0, "[\(topology.rawValue)] 选前旧点击与首击重选均应为 0 发送")
+            #expect(ctrl.deviceA.committedRecords.count == 0, "[\(topology.rawValue)] 选前旧点击与首击重选均应为 0 发送")
             #expect(
                 ctrl.globalInputTargetID == devA.id && devA.session.currentSnapshot.isInputAuthorized,
                 "[\(topology.rawValue)] 排空后必须已完成 A 的重选授权，不能误吞立即重选点击"
@@ -161,7 +161,7 @@ struct FLYN007Round4RegressionTests {
             // 5) 随后再独立点击 A 一次，必须恰收 1 笔！
             await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
             #expect(
-                devA.transport.receivedCommands.count == 1,
+                ctrl.deviceA.committedRecords.count == 1,
                 "[\(topology.rawValue)] 重选后的独立下一击必须恰收 1 笔（若前一次重选被吞则会变成 0）"
             )
 
@@ -178,9 +178,9 @@ struct FLYN007Round4RegressionTests {
             #expect(ctrl.globalInputTargetID == nil)
             await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
             #expect(ctrl.globalInputTargetID == devA.id)
-            #expect(devA.transport.receivedCommands.count == 1)
+            #expect(ctrl.deviceA.committedRecords.count == 1)
             await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-            #expect(devA.transport.receivedCommands.count == 2)
+            #expect(ctrl.deviceA.committedRecords.count == 2)
 
             // 正常列表切 B，且失效来源（副窗）不得污染当前主窗 B。
             coord.dispatchSelectDevice(devB.id, in: .main, from: .main)
@@ -228,10 +228,10 @@ struct FLYN007Round4RegressionTests {
         await coord.drainPendingEvents()
 
         #expect(ctrl.globalInteractionEpoch == epochAfterC)
-        #expect(devA.transport.receivedCommands.isEmpty, "挂起旧授权与旧排队点击均须为 0 发，新重选本身亦为 0 发")
+        #expect(ctrl.deviceA.committedRecords.isEmpty, "挂起旧授权与旧排队点击均须为 0 发，新重选本身亦为 0 发")
         #expect(ctrl.globalInputTargetID == devA.id && devA.session.currentSnapshot.isInputAuthorized)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
     }
 
     // MARK: - ② R4-B：生产不可变截图回调句柄（makeScreenshotSheetCallbacks）跨副窗关重开、同窗换图与双窗并存
@@ -362,7 +362,7 @@ struct FLYN007Round4RegressionTests {
         // A 原位抬起必须恰收 1 笔（手势未被副窗局部 Sheet 打断）！
         coord.dispatchPointerUp(payloadA)
         await coord.drainPendingEvents()
-        #expect(devA.transport.receivedCommands.count == 1, "副窗普通 Sheet 不得打断主窗 A 正在进行的有效按压")
+        #expect(ctrl.deviceA.committedRecords.count == 1, "副窗普通 Sheet 不得打断主窗 A 正在进行的有效按压")
 
         // 3) 排队中的主窗 A 点击跨越副窗普通离线边界 Sheet 亦正常完成（恰 +1）。
         #expect(coord.dispatchDismissScreenshot(in: .secondary, presentationID: presC.id) == true)
@@ -373,7 +373,7 @@ struct FLYN007Round4RegressionTests {
         #expect(ctrl.isModalPresented(in: .secondary) == true)
         #expect(ctrl.isModalPresented(in: .main) == false)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.count == 2, "副窗普通 Sheet 不得作废主窗排队有效点击")
+        #expect(ctrl.deviceA.committedRecords.count == 2, "副窗普通 Sheet 不得作废主窗排队有效点击")
         coord.dispatchDismissOfflineBoundaryInfo(in: .secondary)
 
         // 4) 对照四项全局撤权（全部仍同步撤权、推进 globalInteractionEpoch 且退出不自动恢复）：

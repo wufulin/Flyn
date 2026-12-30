@@ -1711,6 +1711,66 @@ struct AndroidControlledInputOfflineTests {
             #expect(mockServer.snapshotControlBytes().count == 32)
             _ = await driver.stop()
         }
+
+        // 场景 G（PR 3b 收口原 PR #35 Round 3 P1）：重复 setViewOnly(true) 保持幂等可恢复，期间夹杂外部撤权仍必阻断
+        for revokeBetweenDuplicates in [false, true] {
+            let ledgerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flyn-r3-dupvo-\(revokeBetweenDuplicates)-\(UUID().uuidString)")
+                .appendingPathComponent("ledger.json")
+            defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+            let mockServer = MockControlledScrcpyServer()
+            let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: mockServer.makeBackend(initialStream: stream))
+            let id = DeviceIdentityToken(verifiedIdentifier: "MOCK-R3-DUPVO-\(revokeBetweenDuplicates ? "1" : "0")")
+            let rec = DeviceRecord(platform: .android, verifiedIdentity: id, displayName: "DupVO-Android", transport: .usb)
+            let driver = ScrcpySessionDriver(
+                record: rec, identity: id, isViewOnly: false,
+                configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
+                supervisor: supervisor, adbExecutor: ControlledMockAdbExecutor(), initialScreenLockState: .unlocked
+            )
+            _ = try await driver.start()
+            for _ in 0..<40 {
+                if driver.frameSlot.readLatest() != nil && driver.session.currentPermitSnapshot.isInputAuthorized { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(driver.session.currentPermitSnapshot.isInputAuthorized == true)
+
+            await driver.setViewOnly(true)
+            let genAfterFirst = await driver.session.currentSessionKey().generation
+            let authAfterFirst = driver.session.currentPermitSnapshot.authorizationSequence
+            if revokeBetweenDuplicates {
+                _ = await driver.session.revokeInputAuthorization()
+            }
+            // 第二次重复进入仅投屏：必须幂等，不推进代次与内部授权序号，也不误伤健康暂停资格
+            await driver.setViewOnly(true)
+            #expect(await driver.session.currentSessionKey().generation == genAfterFirst)
+            if !revokeBetweenDuplicates {
+                #expect(driver.session.currentPermitSnapshot.authorizationSequence == authAfterFirst)
+            }
+
+            await driver.setViewOnly(false)
+            #expect(mockServer.pushVideoChunk(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 33_333, isConfig: false, isKeyframe: true, payload: key)))
+            for _ in 0..<40 {
+                if !revokeBetweenDuplicates && driver.session.currentPermitSnapshot.isInputAuthorized { break }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            let router = InputRouter()
+            router.register(session: driver.session)
+            let tapRes = router.sendTap(to: rec.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+            if revokeBetweenDuplicates {
+                #expect(driver.isControlConnected == false)
+                #expect(driver.session.currentPermitSnapshot.isInputAuthorized == false)
+                #expect(!tapRes.wasDispatched)
+                #expect(mockServer.snapshotControlBytes().isEmpty)
+            } else {
+                #expect(driver.isControlConnected == true)
+                #expect(driver.session.currentPermitSnapshot.isInputAuthorized == true)
+                #expect(tapRes.wasDispatched)
+                let bytes = await mockServer.waitForControlBytes(atLeast: 64)
+                #expect(bytes.count == 64)
+            }
+            _ = await driver.stop()
+        }
     }
 
     @Test("PR #35 Round 1 回归（P0-2）：同数据块中紧跟竖屏关键帧的横屏旋转通知绝不被排队旧方向帧解冻")

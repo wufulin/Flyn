@@ -1,223 +1,6 @@
 import Foundation
 import os
 
-// MARK: - PR 2 兼容垫片类型（仅供未迁移的双平台桥接与旧测试使用，PR 3b 彻底移除）
-
-/// 已通过临界区校验、准备交给旧同步传输层的输入命令（PR 2 兼容垫片，PR 3b 彻底移除）。
-@available(*, deprecated, message: "PR 3b 将移除；请迁移至纯值 InputCommandPayload 与不可重绑定 ControlConnection")
-public struct VerifiedInputCommand: Sendable, Equatable {
-    public let session: SessionKey
-    public let geometryID: UInt64
-    public let gestureID: UUID?
-    public let sequence: UInt64
-    public let action: InputAction
-    public let protocolPoint: NormalizedPoint?
-    public let videoPixelPoint: VideoPixelPoint?
-    public let authorizationSequence: UInt64
-    public let binding: SurfaceBindingKey?
-
-    public init(
-        session: SessionKey,
-        geometryID: UInt64,
-        gestureID: UUID?,
-        sequence: UInt64,
-        action: InputAction,
-        protocolPoint: NormalizedPoint?,
-        videoPixelPoint: VideoPixelPoint?,
-        authorizationSequence: UInt64 = 1,
-        binding: SurfaceBindingKey? = nil
-    ) {
-        self.session = session
-        self.geometryID = geometryID
-        self.gestureID = gestureID
-        self.sequence = sequence
-        self.action = action
-        self.protocolPoint = protocolPoint
-        self.videoPixelPoint = videoPixelPoint
-        self.authorizationSequence = authorizationSequence
-        self.binding = binding
-    }
-}
-
-/// 旧同步输入传输接口（PR 2 兼容垫片，PR 3b 彻底移除）。
-@available(*, deprecated, message: "PR 3b 将移除；请实现不可重绑定的 ControlConnection")
-public protocol SynchronousInputTransport: AnyObject, Sendable {
-    var isConnected: Bool { get }
-    func send(_ command: VerifiedInputCommand) throws
-}
-
-/// PR 2 过渡期将旧 `SynchronousInputTransport` 包装为单次不可重绑定 `ControlConnection` 的内部适配器（PR 3b 移除）。
-@available(*, deprecated, message: "PR 3b 随 SynchronousInputTransport 一并移除")
-internal final class LegacyTransportControlConnectionAdapter: ControlConnection, @unchecked Sendable {
-    let connectionID: UUID
-    private let transport: any SynchronousInputTransport
-    private let closedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
-
-    init(connectionID: UUID = UUID(), transport: any SynchronousInputTransport) {
-        self.connectionID = connectionID
-        self.transport = transport
-    }
-
-    var isOpen: Bool {
-        if closedLock.withLock({ $0 }) {
-            return false
-        }
-        // R3 P0-4：一旦观测到底层旧传输断开，立即永久锁闭本适配器，遵循 INV-7 单调关闭不可重开语义。
-        if !transport.isConnected {
-            closedLock.withLock { $0 = true }
-            return false
-        }
-        return true
-    }
-
-    func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
-        guard isOpen else {
-            return .notSent(reason: "旧控制传输已断开或已关闭")
-        }
-        guard capability.authorizeSingleWrite(on: self, payload: payload) else {
-            return .notSent(reason: "写入凭据归属、负载不匹配或已过期/已使用")
-        }
-        let legacyCommand = VerifiedInputCommand(
-            session: payload.session,
-            geometryID: payload.geometryID,
-            gestureID: payload.gestureID,
-            sequence: payload.sequence,
-            action: payload.action,
-            protocolPoint: payload.protocolPoint,
-            videoPixelPoint: payload.videoPixelPoint,
-            authorizationSequence: payload.authorizationSequence,
-            binding: payload.binding
-        )
-        do {
-            try transport.send(legacyCommand)
-            return .committed
-        } catch {
-            return .notSent(reason: error.localizedDescription)
-        }
-    }
-
-    func close() {
-        closedLock.withLock { $0 = true }
-    }
-}
-
-/// PR 2 过渡期未传旧传输层时的占位连接：绝不允许任何实际发送（`write` 恒返回 `.notSent` 并关闭），PR 3b 移除。
-@available(*, deprecated, message: "PR 3b 随旧构造器与旧兼容垫片一并移除")
-internal final class LegacyNoTransportPlaceholderConnection: ControlConnection, @unchecked Sendable {
-    let connectionID: UUID = UUID()
-    private let closedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
-
-    var isOpen: Bool {
-        !closedLock.withLock { $0 }
-    }
-
-    func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
-        closedLock.withLock { $0 = true }
-        return .notSent(reason: "未绑定控制连接")
-    }
-
-    func close() {
-        closedLock.withLock { $0 = true }
-    }
-}
-
-/// 旧版原子输入许可容器的极薄投影垫片（PR 2 不再持有权威副本，直接实时投影 `DevicePermitStateMachine`；PR 3b 彻底移除）。
-@available(*, deprecated, message: "PR 3b 将移除；请改用 DevicePermitStateMachine")
-public final class AtomicInputPermitBox: Sendable {
-    private let stateMachine: DevicePermitStateMachine?
-    private let standaloneLock: OSAllocatedUnfairLock<InputPermit>?
-
-    public init(initialPermit: InputPermit) {
-        self.stateMachine = nil
-        self.standaloneLock = OSAllocatedUnfairLock(initialState: initialPermit)
-    }
-
-    internal init(stateMachine: DevicePermitStateMachine) {
-        self.stateMachine = stateMachine
-        self.standaloneLock = nil
-    }
-
-    public func read() -> InputPermit {
-        if let stateMachine {
-            return Self.projectPermit(from: stateMachine.snapshot())
-        }
-        return standaloneLock!.withLock { $0 }
-    }
-
-    public func replace(_ permit: InputPermit) {
-        if let stateMachine {
-            applyLegacyDelta(to: stateMachine, target: permit)
-            return
-        }
-        standaloneLock?.withLock { $0 = permit }
-    }
-
-    @discardableResult
-    public func update(_ transform: @Sendable (inout InputPermit) -> Void) -> InputPermit {
-        if let stateMachine {
-            let before = Self.projectPermit(from: stateMachine.snapshot())
-            var next = before
-            transform(&next)
-            applyLegacyDelta(to: stateMachine, target: next)
-            return Self.projectPermit(from: stateMachine.snapshot())
-        }
-        return standaloneLock!.withLock { permit in
-            transform(&permit)
-            return permit
-        }
-    }
-
-    public func withCriticalSection<T>(_ body: (inout InputPermit) -> T) -> T {
-        if let stateMachine {
-            let before = Self.projectPermit(from: stateMachine.snapshot())
-            var next = before
-            let result = body(&next)
-            if next != before {
-                applyLegacyDelta(to: stateMachine, target: next)
-            }
-            return result
-        }
-        return standaloneLock!.withLockUnchecked { permit in
-            body(&permit)
-        }
-    }
-
-    internal static func projectPermit(from snap: PermitStateSnapshot) -> InputPermit {
-        InputPermit(
-            session: snap.session,
-            platform: snap.platform,
-            isViewOnly: snap.isViewOnly,
-            videoReady: snap.videoReady && !snap.videoInputFrozen && !snap.requiresFreshFrameForControl,
-            controlState: snap.controlState,
-            geometryID: snap.geometryID,
-            sourceSize: snap.latestFrame?.sourceSize ?? PixelSize(width: 0, height: 0),
-            orientation: snap.latestFrame?.orientation ?? .unknown,
-            activeCrop: snap.latestFrame?.activeCrop ?? .full,
-            capabilities: snap.capabilities,
-            bindingRequired: snap.bindingRequired,
-            bindingProof: snap.bindingProof,
-            activeOwner: snap.activeOwner,
-            requiresExplicitAuthorization: snap.authorizationPolicy == .explicitGrantRequired,
-            isInputAuthorized: snap.isInputAuthorized,
-            authorizationSequence: snap.authorizationSequence,
-            requiresPresentationEvidence: snap.requiresPresentationEvidence,
-            expectedSurfaceBinding: snap.expectedSurfaceBinding,
-            activePresentation: snap.activePresentation
-        )
-    }
-
-    private func applyLegacyDelta(to stateMachine: DevicePermitStateMachine, target: InputPermit) {
-        let before = Self.projectPermit(from: stateMachine.snapshot())
-        if target.session.generation > before.session.generation {
-            stateMachine.bumpGenerationForLegacyPermitBoxShim()
-        } else if before.videoReady && !target.videoReady && !before.isViewOnly {
-            stateMachine.freezeVideoInputForGeometryTransition(allowTrustedCancel: false)
-        } else if before.isInputAuthorized && !target.isInputAuthorized {
-            _ = stateMachine.revokeAuthorization(allowTrustedCancel: false, reason: "旧 permitBox 兼容撤权")
-        }
-    }
-}
-
 // MARK: - 串行输入执行器（基于单一权威 DevicePermitStateMachine + 一次性许可令牌）
 
 /// 输入执行器分发审计计数（用于在离线回归中严格区分“未到达分发层”、“已提交”、“结果未知”与“被拒绝”）。
@@ -261,12 +44,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     public let deviceID: UUID
     public let permitStateMachine: DevicePermitStateMachine
 
-    @available(*, deprecated, message: "PR 3b 将移除；请改用 permitStateMachine")
-    public let permitBox: AtomicInputPermitBox
-
     private let clock: any MonotonicClock
-    private let allowsLegacyIntentResolution: Bool
-    private let onLegacyTransportReplaced: (@Sendable () -> Void)?
     private let onPermitStateFaultOrTransition: (@Sendable () -> Void)?
     private let queue: DispatchQueue
     private let queueLock: OSAllocatedUnfairLock<QueueState>
@@ -284,10 +62,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     ) {
         self.deviceID = deviceID
         self.permitStateMachine = permitStateMachine
-        self.permitBox = AtomicInputPermitBox(stateMachine: permitStateMachine)
         self.clock = clock
-        self.allowsLegacyIntentResolution = false
-        self.onLegacyTransportReplaced = nil
         self.onPermitStateFaultOrTransition = nil
         self.queue = DispatchQueue(
             label: "com.flyn.device.input.\(deviceID.uuidString)",
@@ -303,16 +78,11 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         deviceID: UUID,
         permitStateMachine: DevicePermitStateMachine,
         clock: any MonotonicClock = SystemMonotonicClock(),
-        allowsLegacyIntentResolution: Bool,
-        onLegacyTransportReplaced: (@Sendable () -> Void)? = nil,
         onPermitStateFaultOrTransition: (@Sendable () -> Void)? = nil
     ) {
         self.deviceID = deviceID
         self.permitStateMachine = permitStateMachine
-        self.permitBox = AtomicInputPermitBox(stateMachine: permitStateMachine)
         self.clock = clock
-        self.allowsLegacyIntentResolution = allowsLegacyIntentResolution
-        self.onLegacyTransportReplaced = onLegacyTransportReplaced
         self.onPermitStateFaultOrTransition = onPermitStateFaultOrTransition
         self.queue = DispatchQueue(
             label: "com.flyn.device.input.\(deviceID.uuidString)",
@@ -322,59 +92,6 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         self.metricsLock = OSAllocatedUnfairLock(initialState: InputExecutorMetrics())
         self.criticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
         self.afterCriticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
-    }
-
-    @available(*, deprecated, message: "PR 3b 将移除；请使用 init(deviceID:permitStateMachine:clock:)")
-    public convenience init(
-        deviceID: UUID,
-        permitBox: AtomicInputPermitBox,
-        clock: any MonotonicClock = SystemMonotonicClock(),
-        transport: (any SynchronousInputTransport)? = nil
-    ) {
-        let initial = permitBox.read()
-        let config = DevicePermitStateMachine.Configuration(
-            deviceID: deviceID,
-            platform: initial.platform,
-            initialOwner: initial.activeOwner,
-            isViewOnly: initial.isViewOnly,
-            authorizationPolicy: initial.requiresExplicitAuthorization ? .explicitGrantRequired : .authorizedUntilRevoked,
-            bindingRequired: initial.bindingRequired,
-            requiresPresentationEvidence: initial.requiresPresentationEvidence,
-            initialCapabilities: initial.capabilities,
-            initialScreenLockState: .unlocked
-        )
-        let connection: (any ControlConnection)? = transport.map { LegacyTransportControlConnectionAdapter(transport: $0) }
-        let machine = DevicePermitStateMachine(configuration: config, clock: clock, initialConnection: connection)
-        self.init(
-            deviceID: deviceID,
-            permitStateMachine: machine,
-            clock: clock,
-            allowsLegacyIntentResolution: true
-        )
-    }
-
-    @available(*, deprecated, message: "PR 3b 将移除；请通过 DeviceSession.attachControlConnection / detachControlConnection 切换不可重绑定连接")
-    public func setTransport(_ transport: (any SynchronousInputTransport)?) {
-        // 规范模式严禁借废弃旧入口切换传输或创建兼容连接（P0-1 模式隔离）。
-        guard allowsLegacyIntentResolution else { return }
-        let entrySnap = permitStateMachine.snapshot()
-        let candidateConnection: (any ControlConnection)?
-        if let transport, transport.isConnected {
-            candidateConnection = LegacyTransportControlConnectionAdapter(transport: transport)
-        } else {
-            candidateConnection = nil
-        }
-        // R5 P0-2 / P1-4：在权威单锁内原子验证 `(session, connectionEpoch)` 并在替换失败/为空时同步关闭原旧连接。
-        let applied = permitStateMachine.replaceLegacyCompatibilityConnection(
-            with: candidateConnection,
-            preserveFreshFrame: true,
-            expectedSession: entrySnap.session,
-            expectedConnectionEpoch: entrySnap.connectionEpoch
-        )
-        guard applied else { return }
-        onLegacyTransportReplaced?()
-        drainPendingQueue()
-        onPermitStateFaultOrTransition?()
     }
 
     public func setBeforeCriticalSectionCheckHook(_ hook: (@Sendable (InputIntent) -> Void)?) {
@@ -424,20 +141,19 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         _ intent: InputIntent,
         completion: (@Sendable (InputDispatchResult) -> Void)? = nil
     ) {
-        let resolvedIntent = resolveIntentAtEntry(intent)
         let (replacedItem, shouldSchedule): (PendingItem?, Bool) = queueLock.withLock { state in
             var replaced: PendingItem?
             var schedule = false
-            if resolvedIntent.action.isCoalesceableMove,
-               let gestureID = resolvedIntent.gestureID,
+            if intent.action.isCoalesceableMove,
+               let gestureID = intent.gestureID,
                let last = state.pending.last,
                last.intent.action.isCoalesceableMove,
                last.intent.gestureID == gestureID,
-               last.intent.context == resolvedIntent.context {
+               last.intent.context == intent.context {
                 replaced = last
-                state.pending[state.pending.count - 1] = PendingItem(intent: resolvedIntent, completion: completion)
+                state.pending[state.pending.count - 1] = PendingItem(intent: intent, completion: completion)
             } else {
-                state.pending.append(PendingItem(intent: resolvedIntent, completion: completion))
+                state.pending.append(PendingItem(intent: intent, completion: completion))
             }
 
             if !state.isScheduled {
@@ -461,7 +177,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     /// 同步直接执行一次输入（Phase 1 签发令牌 → 锁外钩子 → Phase 2 Burn-Before-Verify 原子提交）。
     @discardableResult
     public func dispatchSynchronously(_ intent: InputIntent) -> InputDispatchResult {
-        executeSingleIntent(resolveIntentAtEntry(intent))
+        executeSingleIntent(intent)
     }
 
     /// 同步清空待执行队列，并在锁外向全部被丢弃项回调 `.rejected(.queueDrained)`。
@@ -492,47 +208,6 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         for item in dropped {
             item.completion?(.rejected(.queueDrained))
         }
-    }
-
-    /// 仅供 PR 2 过渡期 `ScrcpySessionDriver` 流中旋转冻结兼容调用（PR 3a 改为 `freezeVideoInputForGeometryTransition`，PR 3b 删除本方法）。
-    @available(*, deprecated, message: "PR 3b 将移除；请改用 DeviceSession.freezeVideoInputForGeometryTransition 或权威状态机方法")
-    @discardableResult
-    public func revokePermitAndDrain(
-        endActiveGestureIfTrusted: Bool,
-        sequence: UInt64 = UInt64.max,
-        updatingPermit permitTransform: (inout InputPermit) -> Void
-    ) -> InputPermit {
-        let revBefore = permitStateMachine.snapshot().stateRevision
-        let before = AtomicInputPermitBox.projectPermit(from: permitStateMachine.snapshot())
-        var next = before
-        permitTransform(&next)
-
-        if next.session.generation > before.session.generation {
-            permitStateMachine.cancelActiveGesture(channelTrusted: endActiveGestureIfTrusted, sequence: sequence)
-            permitStateMachine.bumpGenerationForLegacyPermitBoxShim()
-        } else if before.isInputAuthorized && !next.isInputAuthorized {
-            _ = permitStateMachine.revokeAuthorization(
-                allowTrustedCancel: endActiveGestureIfTrusted,
-                reason: "旧 revokePermitAndDrain 兼容撤权"
-            )
-        } else if !before.isViewOnly && !next.videoReady && next.session == before.session {
-            // R8 P0-1：非仅投屏态任何流中旋转通知（含连续旋转已冻结态、及退出仅投屏后尚未恢复首帧态）
-            // 均独立建立新的权威冻结边界与生产时间下界，杜绝漏冻结与中间帧错坐标放行。
-            permitStateMachine.freezeVideoInputForGeometryTransition(allowTrustedCancel: endActiveGestureIfTrusted)
-        } else if before.isViewOnly && next.session == before.session {
-            // R6 P0-5 / R7 P0-1 / R8 P0-2 / P0-3：兼容 `ScrcpySessionDriver` 在仅投屏期间收到流中旋转时累计待到达旋转帧数、
-            // 同步置位新帧门禁并推进生产时间下界，阻断过早元数据抵消计数及恢复/授权旁路。
-            permitStateMachine.markLegacyViewOnlyGeometryInvalidated()
-        } else {
-            permitStateMachine.cancelActiveGesture(channelTrusted: endActiveGestureIfTrusted, sequence: sequence)
-        }
-
-        drainPendingQueue()
-        let after = permitStateMachine.snapshot()
-        if after.stateRevision != revBefore {
-            onPermitStateFaultOrTransition?()
-        }
-        return AtomicInputPermitBox.projectPermit(from: after)
     }
 
     /// 取消当前活跃手势并清空队列（与权威许可状态机严格串行）；若取消过程触发状态变更或连接故障则同步广播快照。
@@ -594,24 +269,6 @@ public final class DeviceInputExecutor: @unchecked Sendable {
             let result = executeSingleIntent(item.intent)
             item.completion?(result)
         }
-    }
-
-    /// 仅对通过旧兼容 `DeviceSession`（`allowsLegacyIntentResolution == true`）且尚未升格规范连接域的会话、
-    /// 经旧 `InputIntent.init` 构造的意图在首次进入时于权威单锁内原子采样并一次性钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)`；
-    /// 一旦通过 `attachControlConnection` 挂载规范连接 B，单锁内立即返回 `nil` 永久关闭旧意图自动补齐（R3 P0-3 / R4 P0-1 / R8 P0-4）。
-    private func resolveIntentAtEntry(_ intent: InputIntent) -> InputIntent {
-        guard allowsLegacyIntentResolution,
-              !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence,
-              let ownershipPin = intent.legacyOwnershipPin,
-              let candidateBinding = permitStateMachine.legacyIntentResolutionBindingIfAllowed() else {
-            return intent
-        }
-        let pinned = ownershipPin.pinOnce(candidateBinding)
-        return intent.withResolvedLegacyContext(
-            stateMachineInstanceID: pinned.stateMachineInstanceID,
-            connectionEpoch: pinned.connectionEpoch,
-            authorizationSequence: pinned.authorizationSequence
-        )
     }
 
     /// 两阶段执行：

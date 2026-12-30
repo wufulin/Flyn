@@ -261,7 +261,7 @@ struct IndependentBorderlessWindowsTests {
         coordinator.dispatchPointerUp(.init(windowID: winA, surfaceID: surfA, deviceID: devA.id, viewPoint: center, viewport: viewport))
         await coordinator.drainPendingEvents()
         #expect(controller.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(controller.deviceA.committedRecords.count == 0)
 
         // 下一次独立点击 A 计数 +1
         coordinator.dispatchPointerDown(.init(windowID: winA, surfaceID: surfA, deviceID: devA.id, viewPoint: center, viewport: viewport, clickCount: 1))
@@ -292,7 +292,7 @@ struct IndependentBorderlessWindowsTests {
         coordinator.dispatchSelectDevice(devA.id, in: winA, from: .console)
         await coordinator.drainPendingEvents()
         #expect(controller.globalInputTargetID == devA.id)
-        #expect(devC.transport.receivedCommands.count == 0)
+        #expect(controller.deviceC.committedRecords.count == 0)
 
         // 4. 关闭并恢复独立设备窗（A 与 C）：绝不重置任何设备会话代次与累计计数
         coordinator.dispatchCloseDeviceWindow(devA.id)
@@ -320,7 +320,7 @@ struct IndependentBorderlessWindowsTests {
         coordinator.dispatchPointerDown(.init(windowID: winB, surfaceID: surfB, deviceID: devB.id, viewPoint: center, viewport: viewport, clickCount: 1))
         coordinator.dispatchPointerUp(.init(windowID: winB, surfaceID: surfB, deviceID: devB.id, viewPoint: center, viewport: viewport))
         await coordinator.drainPendingEvents()
-        #expect(devB.transport.receivedCommands.count == 0)
+        #expect(controller.deviceB.committedRecords.count == 0)
         #expect(controller.globalInputTargetID == nil)
 
         coordinator.dispatchShortcut(.toggleSolo, focus: .canvas, in: winB)

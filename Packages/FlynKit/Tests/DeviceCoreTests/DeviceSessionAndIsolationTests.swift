@@ -11,23 +11,26 @@ struct DeviceSessionAndIsolationTests {
         platform: DevicePlatform = .iOS,
         clock: ManualClock = ManualClock(),
         bindingRequired: Bool = false
-    ) async -> (DeviceSession, ReplayInputTransport) {
+    ) async -> (DeviceSession, ReplayControlConnection) {
         let record = DeviceRecord(
             platform: platform,
             verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "TEST-\(UUID().uuidString)"),
             displayName: name,
             transport: .replay
         )
-        let transport = ReplayInputTransport(connected: true, clock: clock)
+        let connection = ReplayControlConnection(initiallyOpen: true, clock: clock)
         let session = DeviceSession(
             record: record,
             isViewOnly: false,
             bindingRequired: bindingRequired,
+            authorizationPolicy: .authorizedUntilRevoked,
             initialCapabilities: .touchOnly(),
+            initialScreenLockState: .unlocked,
             clock: clock,
-            transport: transport
+            initialConnection: connection
         )
         let key = await session.currentSessionKey()
+        let epoch = await session.currentConnectionEpoch()
         _ = await session.acceptFrameMetadata(
             session: key,
             frameID: 1,
@@ -35,28 +38,36 @@ struct DeviceSessionAndIsolationTests {
             orientation: .portrait0
         )
         if bindingRequired {
-            await session.setBindingProof(
+            _ = await session.setBindingProof(
                 BindingProof(
                     connectionToken: "conn-1",
                     verifiedAtNanoseconds: clock.nowNanoseconds(),
                     validForNanoseconds: 10_000_000_000
-                )
+                ),
+                expectedSession: key,
+                expectedConnectionEpoch: epoch
             )
         }
-        await session.updateControl(state: .ready, capabilities: .touchOnly())
-        return (session, transport)
+        _ = await session.enableControl(
+            capabilities: .touchOnly(),
+            expectedSession: key,
+            expectedConnectionEpoch: epoch
+        )
+        return (session, connection)
     }
 
     @Test("仅投屏在操作分发层阻断所有输入，但仍允许查看与截图")
     func viewOnlyBlocksAllInputButAllowsCapture() async {
         let clock = ManualClock()
         let record = DeviceRecord(platform: .iOS, displayName: "AirPlay 仅投屏", transport: .airPlay)
-        let transport = ReplayInputTransport(connected: true, clock: clock)
+        let connection = ReplayControlConnection(initiallyOpen: true, clock: clock)
         let session = DeviceSession(
             record: record,
             isViewOnly: true,
+            authorizationPolicy: .explicitGrantRequired,
+            initialScreenLockState: .unlocked,
             clock: clock,
-            transport: transport
+            initialConnection: connection
         )
 
         let key = await session.currentSessionKey()
@@ -85,15 +96,15 @@ struct DeviceSessionAndIsolationTests {
         if case .rejected(.viewOnlyBlocked) = homeResult {} else {
             Issue.record("预期仅投屏阻断 home，实际得到 \(homeResult)")
         }
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(connection.committedRecords.isEmpty)
     }
 
     @Test("乱序旧代次帧与旧会话输入全部被丢弃")
     func rejectsStaleFramesAndStaleInputs() async {
         let clock = ManualClock()
-        let (session, transport) = await makeControllableSession(name: "手机 A", clock: clock)
-        let oldKey = await session.currentSessionKey()
-        let oldGeometry = await session.currentGeometryID()
+        let (session, connection) = await makeControllableSession(name: "手机 A", clock: clock)
+        let oldContext = session.currentPermitSnapshot.currentInputContext(owner: .localUser)
+        let oldKey = oldContext.session
 
         // 模拟重连导致会话代次递增。
         _ = await session.invalidateSessionAndBeginReconnect(reason: "无线闪断", recoverable: true)
@@ -109,35 +120,45 @@ struct DeviceSessionAndIsolationTests {
         )
         #expect(staleFrame == nil)
 
-        // 恢复新会话并发送新帧。
+        // 恢复新会话、发送新帧并显式受护栏重新授权。
         _ = await session.acceptFrameMetadata(
             session: newKey,
             frameID: 100,
             sourceSize: PixelSize(width: 1080, height: 2340),
             orientation: .portrait0
         )
-        await session.markRecovered(controlReady: true, capabilities: .touchOnly())
+        let recoverSnap = session.currentPermitSnapshot
+        _ = await session.markRecovered(
+            controlReady: true,
+            capabilities: .touchOnly(),
+            expectedSession: newKey,
+            expectedConnectionEpoch: recoverSnap.connectionEpoch
+        )
+        let authSnap = session.currentPermitSnapshot
+        _ = await session.grantInputAuthorization(
+            owner: .localUser,
+            expectedSession: newKey,
+            expectedConnectionEpoch: authSnap.connectionEpoch,
+            expectedAuthorizationSequence: authSnap.authorizationSequence
+        )
 
         // 用旧会话代次构造的输入必须被拒绝，发送数为 0。
         let staleIntent = InputIntent(
-            session: oldKey,
-            geometryID: oldGeometry,
-            owner: .localUser,
+            context: oldContext,
             sequence: 1,
             action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
             enqueuedAtNanoseconds: clock.nowNanoseconds()
         )
         let result = session.inputExecutor.dispatchSynchronously(staleIntent)
         #expect(result == .rejected(.staleSession(expected: newKey.generation, actual: oldKey.generation)))
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(connection.committedRecords.isEmpty)
     }
 
     @Test("ADR 0006 交错测试：校验前瞬间会话代次变化，临界区同步阻断旧输入")
     func criticalSectionRejectsWhenGenerationChangesRightBeforeCheck() async {
         let clock = ManualClock()
-        let (session, transport) = await makeControllableSession(name: "手机 A", clock: clock)
+        let (session, connection) = await makeControllableSession(name: "手机 A", clock: clock)
         let oldKey = await session.currentSessionKey()
-        let oldGeometry = await session.currentGeometryID()
 
         // 模拟在一次性令牌签发后、进入原子消费临界区前的一瞬间，会话代次已被原子递增（并主动销毁待消费令牌）。
         session.inputExecutor.setBeforeCriticalSectionCheckHook { _ in
@@ -161,14 +182,14 @@ struct DeviceSessionAndIsolationTests {
         }
         #expect(session.currentPermitSnapshot.session.generation == oldKey.generation + 1)
         #expect(session.currentPermitSnapshot.outstandingTokenCount == 0)
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(connection.committedRecords.isEmpty)
     }
 
     @Test("切换目标时原设备安全结束手势，绝不向新设备发送抬起事件")
     func targetSwitchEndsGestureOnOriginalDeviceWithoutLeakingToNewDevice() async {
         let clock = ManualClock()
-        let (sessionA, transportA) = await makeControllableSession(name: "iPhone A", clock: clock)
-        let (sessionB, transportB) = await makeControllableSession(name: "iPhone B", clock: clock)
+        let (sessionA, connectionA) = await makeControllableSession(name: "iPhone A", clock: clock)
+        let (sessionB, connectionB) = await makeControllableSession(name: "iPhone B", clock: clock)
 
         let router = InputRouter(clock: clock)
         router.register(session: sessionA)
@@ -188,12 +209,12 @@ struct DeviceSessionAndIsolationTests {
         router.selectDevice(sessionB.deviceID)
 
         // 原设备 A 收到 touchDown + touchCancel（通道可信时安全结束），新设备 B 收到 0 条命令！
-        #expect(transportA.receivedCommands.count == 2)
-        if case .touchDown = transportA.receivedCommands[0].action {} else {
+        #expect(connectionA.committedRecords.count == 2)
+        if case .touchDown = connectionA.committedRecords[0].payload.action {} else {
             Issue.record("预期 A 先收到 touchDown")
         }
-        #expect(transportA.receivedCommands[1].action == .touchCancel)
-        #expect(transportB.receivedCommands.isEmpty)
+        #expect(connectionA.committedRecords[1].payload.action == .touchCancel)
+        #expect(connectionB.committedRecords.isEmpty)
 
         // 原手势后续的 move / up 全部被拒绝，绝不会落到 B。
         if let gestureID {
@@ -202,15 +223,14 @@ struct DeviceSessionAndIsolationTests {
             #expect(lateMove == .rejected(.gestureMismatch))
             #expect(lateUp == .rejected(.gestureMismatch))
         }
-        #expect(transportB.receivedCommands.isEmpty)
+        #expect(connectionB.committedRecords.isEmpty)
     }
 
     @Test("同一拖动合并未发送的中间 touchMove，绝不丢弃 touchDown 与 touchUp")
     func coalescesIntermediateDragMovesPreservingStartAndEnd() async {
         let clock = ManualClock()
-        let (session, transport) = await makeControllableSession(name: "拖动测试机", clock: clock)
-        let key = await session.currentSessionKey()
-        let geo = await session.currentGeometryID()
+        let (session, connection) = await makeControllableSession(name: "拖动测试机", clock: clock)
+        let ctx = session.currentPermitSnapshot.currentInputContext(owner: .localUser)
         let gestureID = UUID()
 
         // 确定性双向屏障（P1-7）：精确等待首个 touchDown 停在消费临界区前，再批量入队 5 条 touchMove + touchUp 并放行，消除定时抖动。
@@ -235,7 +255,7 @@ struct DeviceSessionAndIsolationTests {
         }
 
         session.inputExecutor.enqueue(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 1, action: .touchDown(NormalizedPoint(u: 0.2, v: 0.2)), enqueuedAtNanoseconds: 1),
+            InputIntent(context: ctx, gestureID: gestureID, sequence: 1, action: .touchDown(NormalizedPoint(u: 0.2, v: 0.2)), enqueuedAtNanoseconds: 1),
             completion: recordResult
         )
 
@@ -250,12 +270,12 @@ struct DeviceSessionAndIsolationTests {
         for i in 2...6 {
             let p = NormalizedPoint(u: 0.2 + Double(i) * 0.05, v: 0.3)
             session.inputExecutor.enqueue(
-                InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: UInt64(i), action: .touchMove(p), enqueuedAtNanoseconds: UInt64(i)),
+                InputIntent(context: ctx, gestureID: gestureID, sequence: UInt64(i), action: .touchMove(p), enqueuedAtNanoseconds: UInt64(i)),
                 completion: recordResult
             )
         }
         session.inputExecutor.enqueue(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 7, action: .touchUp(NormalizedPoint(u: 0.6, v: 0.4)), enqueuedAtNanoseconds: 7),
+            InputIntent(context: ctx, gestureID: gestureID, sequence: 7, action: .touchUp(NormalizedPoint(u: 0.6, v: 0.4)), enqueuedAtNanoseconds: 7),
             completion: recordResult
         )
 
@@ -263,7 +283,7 @@ struct DeviceSessionAndIsolationTests {
         session.inputExecutor.flush()
 
         #expect(gateTimedOutLock.withLock { $0 } == false, "屏障放行不应超时")
-        let commands = transport.receivedCommands
+        let commands = connection.committedRecords.map(\.payload)
         #expect(commands.count == 3) // touchDown + 合并后的最后一个 touchMove(seq 6) + touchUp(seq 7)
         #expect(commands[0].sequence == 1)
         #expect(commands[1].sequence == 6)
@@ -278,9 +298,8 @@ struct DeviceSessionAndIsolationTests {
     @Test("迟到的 touchMove 绝不跨越已入队的 touchUp 与前段移动合并重排（P1-7）")
     func enqueueDoesNotCoalesceLateTouchMoveAcrossTouchUp() async {
         let clock = ManualClock()
-        let (session, transport) = await makeControllableSession(name: "拖动防重排测试机", clock: clock)
-        let key = await session.currentSessionKey()
-        let geo = await session.currentGeometryID()
+        let (session, connection) = await makeControllableSession(name: "拖动防重排测试机", clock: clock)
+        let ctx = session.currentPermitSnapshot.currentInputContext(owner: .localUser)
         let gestureID = UUID()
 
         let enteredDownHook = DispatchSemaphore(value: 0)
@@ -297,7 +316,7 @@ struct DeviceSessionAndIsolationTests {
 
         let seq4ResultLock = OSAllocatedUnfairLock<InputDispatchResult?>(initialState: nil)
         session.inputExecutor.enqueue(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 1, action: .touchDown(NormalizedPoint(u: 0.2, v: 0.2)), enqueuedAtNanoseconds: 1)
+            InputIntent(context: ctx, gestureID: gestureID, sequence: 1, action: .touchDown(NormalizedPoint(u: 0.2, v: 0.2)), enqueuedAtNanoseconds: 1)
         )
         let enteredBarrier: Bool = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -307,14 +326,14 @@ struct DeviceSessionAndIsolationTests {
         #expect(enteredBarrier)
 
         session.inputExecutor.enqueue(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 2, action: .touchMove(NormalizedPoint(u: 0.3, v: 0.3)), enqueuedAtNanoseconds: 2)
+            InputIntent(context: ctx, gestureID: gestureID, sequence: 2, action: .touchMove(NormalizedPoint(u: 0.3, v: 0.3)), enqueuedAtNanoseconds: 2)
         )
         session.inputExecutor.enqueue(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 3, action: .touchUp(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 3)
+            InputIntent(context: ctx, gestureID: gestureID, sequence: 3, action: .touchUp(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 3)
         )
         // 紧随 touchUp(3) 之后入队的迟到 touchMove(4)：严禁越过 touchUp(3) 覆盖 touchMove(2)！
         session.inputExecutor.enqueue(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 4, action: .touchMove(NormalizedPoint(u: 0.9, v: 0.9)), enqueuedAtNanoseconds: 4)
+            InputIntent(context: ctx, gestureID: gestureID, sequence: 4, action: .touchMove(NormalizedPoint(u: 0.9, v: 0.9)), enqueuedAtNanoseconds: 4)
         ) { res in
             seq4ResultLock.withLock { $0 = res }
         }
@@ -322,7 +341,7 @@ struct DeviceSessionAndIsolationTests {
         releaseDownGate.signal()
         session.inputExecutor.flush()
 
-        let seqs = transport.receivedCommands.map(\.sequence)
+        let seqs = connection.committedRecords.map(\.payload.sequence)
         #expect(seqs == [1, 2, 3], "迟到的 touchMove(4) 严禁跨过 touchUp(3) 被提前重排，实际序列：\(seqs)")
         #expect(seq4ResultLock.withLock { $0 } == .rejected(.gestureMismatch))
     }
@@ -330,8 +349,8 @@ struct DeviceSessionAndIsolationTests {
     @Test("并发压测：交替切换目标、断线重建与高频拖动，旧代次发送数为 0")
     func concurrentStressYieldsZeroStaleDispatches() async {
         let clock = ManualClock()
-        let (sessionA, transportA) = await makeControllableSession(name: "压测 A", clock: clock)
-        let (sessionB, transportB) = await makeControllableSession(name: "压测 B", clock: clock)
+        let (sessionA, connectionA) = await makeControllableSession(name: "压测 A", clock: clock)
+        let (sessionB, connectionB) = await makeControllableSession(name: "压测 B", clock: clock)
 
         let staleDispatches = OSAllocatedUnfairLock<Int>(initialState: 0)
 
@@ -339,12 +358,10 @@ struct DeviceSessionAndIsolationTests {
             // 协程 1：高频发送给 A，记录任何发送成功时的代次核对。
             group.addTask {
                 for seq in UInt64(1)...200 {
-                    let snap = sessionA.currentSnapshot
-                    guard let frame = snap.latestFrame else { continue }
+                    let permit = sessionA.currentPermitSnapshot
+                    guard permit.latestFrame != nil else { continue }
                     let intent = InputIntent(
-                        session: snap.session,
-                        geometryID: frame.geometryID,
-                        owner: .localUser,
+                        context: permit.currentInputContext(owner: .localUser),
                         sequence: seq,
                         action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
                         enqueuedAtNanoseconds: clock.nowNanoseconds()
@@ -364,19 +381,30 @@ struct DeviceSessionAndIsolationTests {
                         sourceSize: PixelSize(width: 1080, height: 2340),
                         orientation: .portrait0
                     )
-                    await sessionA.markRecovered(controlReady: true, capabilities: .touchOnly())
+                    let recSnap = sessionA.currentPermitSnapshot
+                    _ = await sessionA.markRecovered(
+                        controlReady: true,
+                        capabilities: .touchOnly(),
+                        expectedSession: key,
+                        expectedConnectionEpoch: recSnap.connectionEpoch
+                    )
+                    let grantSnap = sessionA.currentPermitSnapshot
+                    _ = await sessionA.grantInputAuthorization(
+                        owner: .localUser,
+                        expectedSession: key,
+                        expectedConnectionEpoch: grantSnap.connectionEpoch,
+                        expectedAuthorizationSequence: grantSnap.authorizationSequence
+                    )
                 }
             }
 
             // 协程 3：验证设备 B 独立工作不受 A 震荡影响。
             group.addTask {
                 for seq in UInt64(1)...50 {
-                    let snap = sessionB.currentSnapshot
-                    guard let frame = snap.latestFrame else { continue }
+                    let permit = sessionB.currentPermitSnapshot
+                    guard permit.latestFrame != nil else { continue }
                     let intent = InputIntent(
-                        session: snap.session,
-                        geometryID: frame.geometryID,
-                        owner: .localUser,
+                        context: permit.currentInputContext(owner: .localUser),
                         sequence: seq,
                         action: .tap(NormalizedPoint(u: 0.3, v: 0.7)),
                         enqueuedAtNanoseconds: clock.nowNanoseconds()
@@ -391,43 +419,49 @@ struct DeviceSessionAndIsolationTests {
 
         // B 的 50 次点击全部成功，且 A 收到的全部命令代次必然单调不倒退。
         #expect(staleDispatches.withLock { $0 } == 0)
-        #expect(transportB.receivedCommands.count == 50)
-        #expect(transportB.receivedCommands.allSatisfy { $0.session.deviceID == sessionB.deviceID })
+        #expect(connectionB.committedRecords.count == 50)
+        #expect(connectionB.committedRecords.allSatisfy { $0.payload.session.deviceID == sessionB.deviceID })
 
         var maxSeenGen: UInt64 = 0
-        for cmd in transportA.receivedCommands {
-            #expect(cmd.session.deviceID == sessionA.deviceID)
-            #expect(cmd.session.generation >= maxSeenGen)
-            maxSeenGen = cmd.session.generation
+        for rec in connectionA.committedRecords {
+            #expect(rec.payload.session.deviceID == sessionA.deviceID)
+            #expect(rec.payload.session.generation >= maxSeenGen)
+            maxSeenGen = rec.payload.session.generation
         }
     }
 
     @Test("人工接管撤销旧持有者并清空其排队输入后，才开放给新操作者")
     func humanTakeoverRevokesPreviousOwnerBeforeGrantingNewOwner() async {
         let clock = ManualClock()
-        let (session, transport) = await makeControllableSession(name: "接管测试", clock: clock)
+        let (session, connection) = await makeControllableSession(name: "接管测试", clock: clock)
         let automationOwner = InputOwner(label: "测试脚本", isHumanOperator: false)
         await session.claimOwnership(automationOwner, humanTakeover: false)
 
-        let key = await session.currentSessionKey()
-        let geo = await session.currentGeometryID()
+        let automationCtx = session.currentPermitSnapshot.currentInputContext(owner: automationOwner)
 
         // 人工接管。
         await session.claimOwnership(.localUser, humanTakeover: true)
 
-        // 旧持有者再发输入必须被拒绝。
+        // 旧持有者再发输入必须被拒绝（授权序号与操作者双失效）。
         let oldOwnerResult = session.inputExecutor.dispatchSynchronously(
-            InputIntent(session: key, geometryID: geo, owner: automationOwner, sequence: 1, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 1)
+            InputIntent(context: automationCtx, sequence: 1, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 1)
         )
-        #expect(oldOwnerResult == .rejected(.ownerMismatch))
-        #expect(transport.receivedCommands.isEmpty)
+        #expect(!oldOwnerResult.wasDispatched)
+        // 即使旧持有者拼装最新授权序号也必被 ownerMismatch 阻断。
+        let forgedOwnerCtx = session.currentPermitSnapshot.currentInputContext(owner: automationOwner)
+        let forgedOwnerResult = session.inputExecutor.dispatchSynchronously(
+            InputIntent(context: forgedOwnerCtx, sequence: 2, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 1)
+        )
+        #expect(forgedOwnerResult == .rejected(.ownerMismatch))
+        #expect(connection.committedRecords.isEmpty)
 
         // 新操作者发送成功。
+        let humanCtx = session.currentPermitSnapshot.currentInputContext(owner: .localUser)
         let humanResult = session.inputExecutor.dispatchSynchronously(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, sequence: 2, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 2)
+            InputIntent(context: humanCtx, sequence: 3, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 2)
         )
         #expect(humanResult.wasDispatched)
-        #expect(transport.receivedCommands.count == 1)
+        #expect(connection.committedRecords.count == 1)
     }
 
     @Test("1/2/4 秒指数退避重连，3 次失败转为手动恢复；不可恢复错误直接转手动")
@@ -457,12 +491,11 @@ struct DeviceSessionAndIsolationTests {
         let (session, _) = await makeControllableSession(name: "档位测试", clock: clock)
         _ = await session.requestQualityTier(.control)
 
-        let key = await session.currentSessionKey()
-        let geo = await session.currentGeometryID()
+        let ctx = session.currentPermitSnapshot.currentInputContext(owner: .localUser)
 
         // 执行一次点击后立即尝试降档，应被拒绝。
         _ = session.inputExecutor.dispatchSynchronously(
-            InputIntent(session: key, geometryID: geo, owner: .localUser, sequence: 1, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: clock.nowNanoseconds())
+            InputIntent(context: ctx, sequence: 1, action: .tap(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: clock.nowNanoseconds())
         )
         let immediateDowngrade = await session.requestQualityTier(.overview, idleThresholdNanoseconds: 3_000_000_000)
         #expect(immediateDowngrade == false)

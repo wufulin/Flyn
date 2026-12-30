@@ -216,7 +216,7 @@ struct ManagedDeviceEntry: Identifiable {
     let frameSlot: LatestFrameSlot
     let producer: LocalReplayProducer?
     let mirroringController: IPhoneMirroringSessionController?
-    let controlConnection: ReplayControlConnection
+    var controlConnection: ReplayControlConnection
     let nativeSize: PixelSize
     let isPermanentlyViewOnly: Bool
     var snapshot: SessionSnapshot
@@ -582,10 +582,11 @@ final class WorkspaceViewModel {
                     } else if let liveOrientation = snapshot.latestFrame?.orientation, liveOrientation.isKnown {
                         self.devices[idx].orientation = liveOrientation
                     }
-                    self.devices[idx].receivedTapCount = self.devices[idx].controlConnection.committedRecords.filter {
-                        if case .tap = $0.payload.action { return true }
-                        return false
-                    }.count
+                    self.devices[idx].receivedTapCount = self.controller.devices.first(where: { $0.id == id })?.receivedTapCount
+                        ?? self.devices[idx].controlConnection.committedRecords.filter {
+                            if case .tap = $0.payload.action { return true }
+                            return false
+                        }.count
                     let currentDisplaySize = snapshot.latestFrame?.displayContentPixelSize
                     let currentOrientation = self.devices[idx].orientation
                     if self.devices[idx].mirroringController != nil,
@@ -798,10 +799,11 @@ final class WorkspaceViewModel {
 
     private func refreshEntryCounterAndFrame(deviceID: UUID) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return }
-        devices[idx].receivedTapCount = devices[idx].controlConnection.committedRecords.filter {
-            if case .tap = $0.payload.action { return true }
-            return false
-        }.count
+        devices[idx].receivedTapCount = controller.devices.first(where: { $0.id == deviceID })?.receivedTapCount
+            ?? devices[idx].controlConnection.committedRecords.filter {
+                if case .tap = $0.payload.action { return true }
+                return false
+            }.count
         devices[idx].producer?.triggerImmediateRefresh()
     }
 
@@ -1170,6 +1172,7 @@ final class WorkspaceViewModel {
                 existing.orientation = dev.orientation
                 existing.recoveryPhase = dev.recoveryPhase
                 existing.surfaceRebindEpoch = controller.surfaceRebindEpoch(for: dev.id)
+                existing.controlConnection = dev.controlConnection
                 existing.snapshot = dev.session.currentSnapshot
                 existing.receivedTapCount = dev.receivedTapCount
                 existing.isWindowOpen = controller.isDeviceWindowOpen(dev.id)

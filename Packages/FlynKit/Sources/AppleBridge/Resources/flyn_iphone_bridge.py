@@ -453,6 +453,17 @@ class FlynCoreDeviceBridge:
             },
         )
 
+    @staticmethod
+    def _is_hevc_fu_continuation(payload: bytes) -> bool:
+        if len(payload) < 3:
+            return False
+        nal_type = (payload[0] >> 1) & 0x3F
+        if nal_type != 49:
+            return False
+        fu_header = payload[2]
+        start_bit = (fu_header & 0x80) != 0
+        return not start_bit
+
     async def _video_recv_loop(self, transport: Any, stream_id: int) -> None:
         loop = asyncio.get_running_loop()
         fu_buffer = bytearray()
@@ -460,6 +471,10 @@ class FlynCoreDeviceBridge:
         current_au: list[bytes] = []
         au_is_key = False
         au_corrupt = False
+        in_au = False
+        au_generation: Optional[int] = None
+        au_rtp_ts: Optional[int] = None
+        last_seen_generation = self.session_generation
         last_seq: Optional[int] = None
         last_pli_time = 0.0
         raw_udp_sock = getattr(transport, "_sock", None)
@@ -471,6 +486,9 @@ class FlynCoreDeviceBridge:
                 else:
                     data = await transport.recv(65535)
                     addr = None
+
+                if not self.video_active or stream_id != self.video_stream_id:
+                    break
 
                 if len(data) < 12:
                     continue
@@ -497,9 +515,52 @@ class FlynCoreDeviceBridge:
                 self.rtp_packets_received += 1
                 self.rtp_highest_seq = extend_sequence(self.rtp_highest_seq, seq)
 
+                is_fu_cont = self._is_hevc_fu_continuation(payload) if payload else False
+
+                # PR #35 Round 3 P0-1：严禁将跨代次拼接的残缺 AU/FU 分片重新标为新代次输出。
+                # 一旦检测到 session_generation 推进，立即清空未闭合的 fu_buffer 与 current_au；
+                # 若当前包仍属于跨代残缺 AU（同 RTP 时间戳或非起始 FU 续片），将整帧标记为 au_corrupt 丢弃直至新 AU。
+                pkt_gen = self.session_generation
+                if pkt_gen != last_seen_generation:
+                    had_partial_au = in_au or bool(current_au) or bool(fu_buffer)
+                    prev_au_rtp_ts = au_rtp_ts
+                    fu_buffer.clear()
+                    current_au.clear()
+                    au_is_key = False
+                    au_generation = None
+                    last_seen_generation = pkt_gen
+                    if had_partial_au and (rtp_ts == prev_au_rtp_ts or is_fu_cont):
+                        au_corrupt = True
+                        in_au = True
+                        au_rtp_ts = prev_au_rtp_ts
+                    elif is_fu_cont:
+                        au_corrupt = True
+                        in_au = True
+                        au_rtp_ts = rtp_ts
+                    else:
+                        au_corrupt = False
+                        in_au = False
+                        au_rtp_ts = None
+
+                # 若前一个损坏 AU 的 marker 丢失、本包已是新时间戳且非 FU 续片，则干净开启新 AU。
+                if au_corrupt and au_rtp_ts is not None and rtp_ts != au_rtp_ts and not is_fu_cont:
+                    fu_buffer.clear()
+                    current_au.clear()
+                    au_is_key = False
+                    au_corrupt = False
+                    in_au = False
+                    au_generation = None
+                    au_rtp_ts = None
+
                 if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
                     fu_buffer.clear()
+                    current_au.clear()
+                    au_is_key = False
                     au_corrupt = True
+                    in_au = True
+                    au_generation = None
+                    if au_rtp_ts is None:
+                        au_rtp_ts = rtp_ts
                     now_t = time.monotonic()
                     if self.sender_ip and self.sender_port and self.local_ssrc and self.remote_ssrc and (now_t - last_pli_time) > 0.3:
                         last_pli_time = now_t
@@ -509,26 +570,51 @@ class FlynCoreDeviceBridge:
                     last_seq = seq
 
                 if not payload:
+                    if marker:
+                        current_au.clear()
+                        fu_buffer.clear()
+                        au_is_key = False
+                        au_corrupt = False
+                        au_generation = None
+                        au_rtp_ts = None
+                        in_au = False
                     continue
 
-                nals.clear()
-                depacketize_hevc(payload, fu_buffer, nals)
-                for nal in nals:
-                    if not nal:
-                        continue
-                    nt = (nal[0] >> 1) & 0x3F
-                    if nt == HEVC_NAL_VPS:
-                        self.cached_vps = nal
-                    elif nt == HEVC_NAL_SPS:
-                        self.cached_sps = nal
-                    elif nt == HEVC_NAL_PPS:
-                        self.cached_pps = nal
-                    if nt in HEVC_KEY_NALS:
-                        au_is_key = True
-                    current_au.append(nal)
+                if not in_au:
+                    if is_fu_cont:
+                        au_corrupt = True
+                        in_au = True
+                        au_generation = None
+                        au_rtp_ts = rtp_ts
+                    else:
+                        in_au = True
+                        au_generation = pkt_gen
+                        au_rtp_ts = rtp_ts
+
+                if not au_corrupt:
+                    nals.clear()
+                    depacketize_hevc(payload, fu_buffer, nals)
+                    for nal in nals:
+                        if not nal:
+                            continue
+                        nt = (nal[0] >> 1) & 0x3F
+                        if nt == HEVC_NAL_VPS:
+                            self.cached_vps = nal
+                        elif nt == HEVC_NAL_SPS:
+                            self.cached_sps = nal
+                        elif nt == HEVC_NAL_PPS:
+                            self.cached_pps = nal
+                        if nt in HEVC_KEY_NALS:
+                            au_is_key = True
+                        current_au.append(nal)
 
                 if marker:
-                    if current_au and not au_corrupt:
+                    if (
+                        current_au
+                        and not au_corrupt
+                        and au_generation is not None
+                        and au_generation == self.session_generation
+                    ):
                         out_nals = self._prepare_au_nals(current_au, au_is_key)
                         if out_nals:
                             payload_bytes = b"".join(len(n).to_bytes(4, "big") + n for n in out_nals)
@@ -539,7 +625,7 @@ class FlynCoreDeviceBridge:
                             header = struct.pack(
                                 ">IQQIiI",
                                 FLNV_MAGIC,
-                                self.session_generation,
+                                au_generation,
                                 pts_ns,
                                 flags,
                                 self.orientation_degrees,
@@ -549,8 +635,12 @@ class FlynCoreDeviceBridge:
                                 await loop.sock_sendall(self.video_unix_sock, header + payload_bytes)
                                 self.aus_sent += 1
                     current_au.clear()
+                    fu_buffer.clear()
                     au_is_key = False
                     au_corrupt = False
+                    au_generation = None
+                    au_rtp_ts = None
+                    in_au = False
         except asyncio.CancelledError:
             pass
         except BrokenPipeError:

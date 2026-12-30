@@ -128,10 +128,10 @@ struct FLYN007Round3RegressionTests {
         // 4) 撤权后首击 A 仅重选（0 发），下一独立点击恰 +1。
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(ctrl.deviceA.committedRecords.count == 0)
 
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
 
         // 5) 主窗列表切 B（sourceWindow=.main, deviceWindow=.main）与副窗激活严格分离；切 B 后正常点 B +1。
         coord.dispatchSelectDevice(devB.id, in: .main, from: .main)
@@ -140,7 +140,7 @@ struct FLYN007Round3RegressionTests {
         #expect(ctrl.globalInputTargetID == devB.id)
         #expect(devA.session.currentSnapshot.isInputAuthorized == false)
         await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
-        #expect(devB.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceB.committedRecords.count == 1)
 
         // 6) 失效/非活动来源窗发出的选择绝不能污染当前活动目标 B！
         coord.dispatchSelectDevice(devA.id, in: .main, from: .secondary)
@@ -174,7 +174,7 @@ struct FLYN007Round3RegressionTests {
         coord.dispatchPointerUp(payloadA)
         await coord.drainPendingEvents()
         #expect(ctrl.globalInputTargetID == nil)
-        #expect(devA.transport.receivedCommands.isEmpty, "A 按住期间主窗列表点 C，抬起必须收 0")
+        #expect(ctrl.deviceA.committedRecords.isEmpty, "A 按住期间主窗列表点 C，抬起必须收 0")
 
         // 2) A 挂起在 onBeforeAuthorizationAwait + 滞留排队点击 A，期间主窗列表点副窗 C -> 0 授权 0 收包！
         var releaseGate1: CheckedContinuation<Void, Never>?
@@ -195,7 +195,7 @@ struct FLYN007Round3RegressionTests {
 
         #expect(ctrl.globalInputTargetID == nil)
         #expect(devA.session.currentSnapshot.isInputAuthorized == false)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 3) 关副窗 C 迁回主窗后，同样测试挂起授权 + 主窗列表点 C（deviceWindow=.main, sourceWindow=.main）-> 0 授权 0 收包！
         coord.dispatchCloseSecondaryWindow()
@@ -220,14 +220,14 @@ struct FLYN007Round3RegressionTests {
 
         #expect(ctrl.globalInputTargetID == nil)
         #expect(devA.session.currentSnapshot.isInputAuthorized == false)
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 4) 恢复后的合法新输入不被吞：首击选 A（0），再击恰 +1。
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(ctrl.deviceA.committedRecords.count == 0)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
     }
 
     // MARK: - ② 按窗 + 按本次呈现标识（ID）匹配的内存截图、关闭操作与弹层阻断（生产代码直测）
@@ -277,7 +277,7 @@ struct FLYN007Round3RegressionTests {
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
         #expect(ctrl.globalInputTargetID == devA.id)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
 
         // 4) 同窗同时存在截图与 offlineBoundary 弹层：先关一项绝不误清另一项阻断，全关后才解除阻断。
         let pA3 = try #require(coord.dispatchPresentScreenshot(of: devA.id, snapshot: snapA, in: .main))
@@ -378,7 +378,7 @@ struct FLYN007Round3RegressionTests {
         #expect(ctrl.globalInputTargetID == nil, "App 保持激活态进入应用级模态必须立即全局撤权")
         #expect(devA.session.currentSnapshot.isInputAuthorized == false)
         await coord.drainPendingEvents()
-        #expect(devA.transport.receivedCommands.isEmpty, "进入应用级模态前排队的点击必须 0 发送")
+        #expect(ctrl.deviceA.committedRecords.isEmpty, "进入应用级模态前排队的点击必须 0 发送")
 
         // 应用级模态期间快捷键与点击在全窗被阻断。
         var shortcutOutcome: ShortcutDispatchOutcome?
@@ -405,7 +405,7 @@ struct FLYN007Round3RegressionTests {
         releaseGate?.resume()
         await coord.drainPendingEvents()
         #expect(ctrl.globalInputTargetID == nil, "挂起中的 A 授权跨越应用级模态严禁复活")
-        #expect(devA.transport.receivedCommands.isEmpty)
+        #expect(ctrl.deviceA.committedRecords.isEmpty)
 
         // 2) 退出应用级模态：清除标志但绝不自动重授权！需首击重选（0 发）、再独立点击恰 +1。
         coord.dispatchApplicationModalChanged(false)
@@ -415,9 +415,9 @@ struct FLYN007Round3RegressionTests {
 
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
         #expect(ctrl.globalInputTargetID == devA.id)
-        #expect(devA.transport.receivedCommands.count == 0)
+        #expect(ctrl.deviceA.committedRecords.count == 0)
         await rig.click(window: .main, surface: rig.surfaceA, deviceID: devA.id, at: center)
-        #expect(devA.transport.receivedCommands.count == 1)
+        #expect(ctrl.deviceA.committedRecords.count == 1)
 
         // 3) 对照普通单窗 Sheet：副窗打开离线边界弹窗仅阻断副窗，绝不阻断主窗操作与快捷键！
         coord.dispatchPresentOfflineBoundaryInfo(in: .secondary)
