@@ -1246,6 +1246,62 @@ struct ReferencePermitModelTests {
             #expect(model.apply(.consumeToken(tokUp1b)) == .dispatch(.rejected(.gestureMismatch)))
             #expect(model.snapshot.activeGesture?.gestureID == freshGestureID)
         }
+
+        // (34) R4 P0-3：写入 .notSent / .deliveryUnknown 与未可信取消活跃手势统一故障收口（撤权、停控、要求新帧），由 StandaloneInvariantTracker 全程核验。
+        do {
+            for mode in ["notSent", "deliveryUnknown", "untrustedCancel"] {
+                var (model, _) = makeReadyModel(policy: .authorizedUntilRevoked)
+                var tracker = StandaloneInvariantTracker(initialSnapshot: model.snapshot)
+                var step = 0
+                if mode == "untrustedCancel" {
+                    let down = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: UUID(), sequence: 1, action: .touchDown(u: 0.4, v: 0.4), enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+                    let outIssue = model.apply(.issueToken(down))
+                    #expect(tracker.observeStep(subject: model, action: .issueToken(down), outcome: outIssue, stepIndex: step) == nil); step += 1
+                    guard case .issuedToken(.success(let tok)) = outIssue else { Issue.record("签发失败"); return }
+                    let outDown = model.apply(.consumeToken(tok))
+                    #expect(tracker.observeStep(subject: model, action: .consumeToken(tok), outcome: outDown, stepIndex: step) == nil); step += 1
+                    let outCancel = model.apply(.cancelActiveGesture(channelTrusted: false))
+                    #expect(tracker.observeStep(subject: model, action: .cancelActiveGesture(channelTrusted: false), outcome: outCancel, stepIndex: step) == nil)
+                } else {
+                    let homeIntent = RefInputIntent(intentID: UUID(), context: model.snapshot.currentInputContext(), gestureID: nil, sequence: 1, action: .home, enqueuedAtNanoseconds: model.snapshot.nowNanoseconds)
+                    let outIssue = model.apply(.issueToken(homeIntent))
+                    #expect(tracker.observeStep(subject: model, action: .issueToken(homeIntent), outcome: outIssue, stepIndex: step) == nil); step += 1
+                    guard case .issuedToken(.success(let tok)) = outIssue else { Issue.record("签发失败"); return }
+                    let writeOutcome: RefWriteOutcome = (mode == "notSent") ? .notSent(reason: "broken") : .deliveryUnknown(reason: "timeout")
+                    _ = model.apply(.setNextWriteOutcome(writeOutcome))
+                    let outCommit = model.apply(.consumeToken(tok))
+                    #expect(tracker.observeStep(subject: model, action: .consumeToken(tok), outcome: outCommit, stepIndex: step) == nil)
+                }
+                #expect(model.snapshot.activeConnectionID == nil, "\(mode): 故障必须关闭连接")
+                #expect(model.snapshot.controlReady == false, "\(mode): 故障必须停控")
+                #expect(model.snapshot.authorizationState.isAuthorized == false, "\(mode): 故障必须同步撤权")
+                #expect(model.snapshot.requiresFreshFrameForControl == true, "\(mode): 故障必须要求核对新帧")
+            }
+        }
+
+        // (35) R4 P1-3：重连与旋转冻结建立的生产时间下界在首个新帧之后持久有效，拒绝早于下界的迟到旧帧。
+        do {
+            var (model, _) = makeReadyModel()
+            var tracker = StandaloneInvariantTracker(initialSnapshot: model.snapshot)
+            var step = 0
+            let adv1 = RefPermitAction.advanceClock(nanoseconds: 100)
+            let o1 = model.apply(adv1); #expect(tracker.observeStep(subject: model, action: adv1, outcome: o1, stepIndex: step) == nil); step += 1
+            let reconnectTime = model.snapshot.nowNanoseconds
+            let reattach = RefPermitAction.attachNewConnection(connectionID: UUID())
+            let o2 = model.apply(reattach); #expect(tracker.observeStep(subject: model, action: reattach, outcome: o2, stepIndex: step) == nil); step += 1
+            let adv2 = RefPermitAction.advanceClock(nanoseconds: 100)
+            let o3 = model.apply(adv2); #expect(tracker.observeStep(subject: model, action: adv2, outcome: o3, stepIndex: step) == nil); step += 1
+
+            let fresh = RefPermitAction.acceptFrameWithGuards(sessionGeneration: 1, frameID: 2, orientation: .portrait0, sourceSize: PixelSize(width: 1080, height: 2340), expectedGeometryID: nil, expectedFreezeEpoch: 0, receivedAtNanoseconds: reconnectTime + 20)
+            let o4 = model.apply(fresh)
+            #expect(o4 == .boolResult(true))
+            #expect(tracker.observeStep(subject: model, action: fresh, outcome: o4, stepIndex: step) == nil); step += 1
+
+            let lateOld = RefPermitAction.acceptFrameWithGuards(sessionGeneration: 1, frameID: 3, orientation: .landscape90, sourceSize: PixelSize(width: 2340, height: 1080), expectedGeometryID: nil, expectedFreezeEpoch: 0, receivedAtNanoseconds: reconnectTime - 50)
+            let o5 = model.apply(lateOld)
+            #expect(o5 == .boolResult(false), "首个新帧之后到达的早于重连下界的迟到旧帧必须被拒")
+            #expect(tracker.observeStep(subject: model, action: lateOld, outcome: o5, stepIndex: step) == nil)
+        }
     }
 
     // MARK: - 2. 64 种子 + seed=1310 永久回归随机交错差分对账（无缺陷主体 0 误报）

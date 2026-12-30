@@ -719,7 +719,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var frozenAtNanoseconds: UInt64? = nil
     private var presentationClearEpoch: UInt64 = 0
     private var requiresFreshFrameForControl: Bool = false
-    private var freshFrameRequiredSinceNanoseconds: UInt64? = nil
+    private var minimumAcceptedFrameProducedAtNanoseconds: UInt64? = nil
     private var controlReady: Bool = false
     private var capabilities: Set<CapabilityName>
     private var geometryID: UInt64 = 0
@@ -835,7 +835,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             bindingProof = nil
             if isReconnect {
                 requiresFreshFrameForControl = true
-                freshFrameRequiredSinceNanoseconds = nowNanoseconds
+                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
                 revokeAuthorizationLocked(reason: "新控制连接需重新核对与授权")
             }
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -846,7 +846,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .detachConnection(let allowTrustedCancel, _):
             if allowTrustedCancel {
-                _ = attemptCleanupTouchCancel(trigger: .explicitCancel)
+                _ = attemptCleanupTouchCancel(trigger: .explicitCancel, revokeAuthorizationOnFault: false)
             }
             closeActiveConnectionLocked()
             connectionEpoch &+= 1
@@ -867,7 +867,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             screenLockState = newLockState
             if !newLockState.allowsRegularInput {
                 // 锁屏或状态不明：严禁发 touchCancel；若存在未闭合远端手势则关闭受污染连接（P1-8）。
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                 revokeAuthorizationLocked(reason: "锁屏或状态不明")
                 purgeOutstandingTokens(reason: .revokedByTransition)
             }
@@ -880,7 +880,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 return .boolResult(false)
             }
             if enableViewOnly {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                 isViewOnly = true
                 sessionGeneration &+= 1
                 bindingProof = nil
@@ -890,7 +890,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 frozenAtGeometryID = nil
                 frozenAtNanoseconds = nil
                 requiresFreshFrameForControl = true
-                freshFrameRequiredSinceNanoseconds = nowNanoseconds
+                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
                 activePresentation = nil
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
@@ -936,16 +936,17 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .freezeVideoForRotation(let allowTrustedCancel):
             if allowTrustedCancel {
-                let res = attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze, revokeAuthorizationOnFault: true)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
             }
             if !isViewOnly {
                 videoInputFrozen = true
                 geometryFreezeEpoch &+= 1
                 frozenAtGeometryID = geometryID
                 frozenAtNanoseconds = nowNanoseconds
+                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             }
             activePresentation = nil
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -954,10 +955,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .unit
 
         case .videoInterrupted:
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             videoReady = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             controlReady = false
             activePresentation = nil
             acceptedFrameProducedAtByID.removeAll()
@@ -970,10 +971,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         case .bindSurface(let binding, let allowTrustedCancel):
             guard binding.deviceID == config.deviceID else { return .boolResult(false) }
             if allowTrustedCancel {
-                let res = attemptCleanupTouchCancel(trigger: .surfaceRebind)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupTouchCancel(trigger: .surfaceRebind, revokeAuthorizationOnFault: false)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             }
             if let prevExpected = expectedSurfaceBinding,
                prevExpected != binding {
@@ -1002,10 +1003,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .clearPresentation(let clearExpectedBinding, let allowTrustedCancel):
             if allowTrustedCancel {
-                let res = attemptCleanupTouchCancel(trigger: .surfaceRebind)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupTouchCancel(trigger: .surfaceRebind, revokeAuthorizationOnFault: false)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             }
             if let expected = expectedSurfaceBinding {
                 let prevMax: UInt64
@@ -1092,8 +1093,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             if let newCaps {
                 let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
                 if willDropDrag {
-                    let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped)
-                    if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                    let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped, revokeAuthorizationOnFault: false)
+                    if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
                 }
                 if isViewOnly {
                     capabilities = newCaps.intersection([.video, .capture])
@@ -1105,7 +1106,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                     capabilities = nextMedia.union(nextControl)
                 }
             }
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             controlReady = false
             revokeAuthorizationLocked(reason: "控制已关闭")
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -1123,23 +1124,16 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             if let newCaps {
                 let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
                 if willDropDrag {
-                    let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped)
+                    let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped, revokeAuthorizationOnFault: true)
                     if res == .connectionFaulted {
                         // P2-5：清理取消触发写入故障后绝不能再把 controlReady 写回 true！
                         capabilities = newCaps
-                        controlReady = false
-                        activeGesture = nil
-                        purgeOutstandingTokens(reason: .revokedByTransition)
-                        syncIntentDedupEpochIfChanged()
                         stateRevision &+= 1
                         return .boolResult(false)
                     } else if res != .committed {
-                        abandonActiveGestureUntrustedIfPresent()
+                        abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
                         if !isActiveConnectionOpen {
                             capabilities = newCaps
-                            controlReady = false
-                            purgeOutstandingTokens(reason: .revokedByTransition)
-                            syncIntentDedupEpochIfChanged()
                             stateRevision &+= 1
                             return .boolResult(false)
                         }
@@ -1171,14 +1165,14 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .boolResult(true)
 
         case .invalidateBinding:
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             bindingProof = nil
             expectedSurfaceBinding = nil
             sessionGeneration &+= 1
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             activePresentation = nil
             latestFrameID = nil
             latestFrameSessionGeneration = nil
@@ -1221,9 +1215,9 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 }
             }
             if activeGesture != nil {
-                let res = attemptCleanupTouchCancel(trigger: .ownerTakeover)
+                let res = attemptCleanupTouchCancel(trigger: .ownerTakeover, revokeAuthorizationOnFault: false)
                 if res != .committed {
-                    abandonActiveGestureUntrustedIfPresent()
+                    abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                     revokeAuthorizationLocked(reason: "重新授权前未能可信结束手势")
                     purgeOutstandingTokens(reason: .revokedByTransition)
                     syncIntentDedupEpochIfChanged()
@@ -1241,10 +1235,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .revokeAuthorization(let allowTrustedCancel, let reason):
             if allowTrustedCancel {
-                let res = attemptCleanupTouchCancel(trigger: .targetSwitchOrFocusLoss)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupTouchCancel(trigger: .targetSwitchOrFocusLoss, revokeAuthorizationOnFault: false)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             }
             revokeAuthorizationLocked(reason: reason)
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -1256,8 +1250,8 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             if authorizationState.ownerID == newOwnerID && authorizationState.isAuthorized && !humanTakeover {
                 return .uint64Result(authorizationState.sequence)
             }
-            let res = attemptCleanupTouchCancel(trigger: .ownerTakeover)
-            if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            let res = attemptCleanupTouchCancel(trigger: .ownerTakeover, revokeAuthorizationOnFault: false)
+            if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             let nextSeq = authorizationState.sequence &+ 1
             if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput && isActiveConnectionOpen {
                 authorizationState = .authorized(sequence: humanTakeover ? (nextSeq &+ 1) : nextSeq, ownerID: newOwnerID)
@@ -1270,7 +1264,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .uint64Result(authorizationState.sequence)
 
         case .invalidateSessionAndBeginReconnect(let keepVideoFrozen):
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             sessionGeneration &+= 1
             bindingProof = nil
             expectedSurfaceBinding = nil
@@ -1278,7 +1272,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             videoReady = false
             controlReady = false
             if !keepVideoFrozen {
@@ -1311,7 +1305,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             if canEnableControl {
                 controlReady = true
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                 controlReady = false
                 if authorizationState.isAuthorized || !wantsControlReady {
                     revokeAuthorizationLocked(reason: wantsControlReady ? "恢复态未满足控制前提" : "恢复态未开放控制")
@@ -1339,7 +1333,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             controlReady = false
             revokeAuthorizationLocked(reason: "停止投屏")
             purgeOutstandingTokens(reason: .revokedByTransition)
@@ -1361,7 +1355,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             videoInputFrozen = false
             controlReady = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             revokeAuthorizationLocked(reason: "已断开")
             purgeOutstandingTokens(reason: .revokedByTransition)
             activeGesture = nil
@@ -1371,11 +1365,11 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
 
         case .cancelActiveGesture(let channelTrusted):
             if channelTrusted {
-                let res = attemptCleanupTouchCancel(trigger: .explicitCancel)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupTouchCancel(trigger: .explicitCancel, revokeAuthorizationOnFault: true)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true) } else { activeGesture = nil }
             } else {
                 // P1-8：未可信发送取消却存在活跃手势时，远端指头态不明 -> 必须关闭受污染连接并递增纪元！
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
             }
             purgeOutstandingTokens(reason: .revokedByTransition)
             syncIntentDedupEpochIfChanged()
@@ -1423,15 +1417,35 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         activeConnectionID = nil
     }
 
+    private mutating func advanceMinimumAcceptedFrameProducedAt(toAtLeast timestamp: UInt64) {
+        if let existing = minimumAcceptedFrameProducedAtNanoseconds {
+            minimumAcceptedFrameProducedAtNanoseconds = max(existing, timestamp)
+        } else {
+            minimumAcceptedFrameProducedAtNanoseconds = timestamp
+        }
+    }
+
+    private mutating func faultCloseActiveConnection(reason: String, revokeAuthorization: Bool) {
+        closeActiveConnectionLocked()
+        connectionEpoch &+= 1
+        controlReady = false
+        bindingProof = nil
+        activeGesture = nil
+        requiresFreshFrameForControl = true
+        advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
+        if revokeAuthorization {
+            revokeAuthorizationLocked(reason: reason)
+        }
+        purgeOutstandingTokens(reason: .revokedByTransition)
+        syncIntentDedupEpochIfChanged()
+    }
+
     /// 当远端存在未以 `.committed` 释放的活跃手势而必须放弃时，该物理连接指针状态已脏 -> fail-closed 立即关闭并递增连接纪元。
-    private mutating func abandonActiveGestureUntrustedIfPresent() {
+    private mutating func abandonActiveGestureUntrustedIfPresent(revokeAuthorization: Bool) {
         guard activeGesture != nil else { return }
         activeGesture = nil
         if isActiveConnectionOpen {
-            closeActiveConnectionLocked()
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
+            faultCloseActiveConnection(reason: "未可信释放活跃手势，已关闭受污染连接", revokeAuthorization: revokeAuthorization)
         }
     }
 
@@ -1682,31 +1696,19 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             stateRevision &+= 1
             return .committed(commitSequence: commitSequence, sequence: token.sequence, connectionID: connID)
 
-        case .notSent:
+        case .notSent(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
-            activeGesture = nil
-            purgeOutstandingTokens(reason: .revokedByTransition)
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: true)
             tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
-            syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .rejected(.transportDisconnected)
 
         case .deliveryUnknown(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
-            activeGesture = nil
-            purgeOutstandingTokens(reason: .revokedByTransition)
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: true)
             tokenDiagnostics.record(token.tokenID, state: .deliveryUnknown)
-            syncIntentDedupEpochIfChanged()
             stateRevision &+= 1
             return .deliveryUnknown(sequence: token.sequence, connectionID: connID, reason: reason)
         }
@@ -1750,7 +1752,10 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         }
     }
 
-    private mutating func attemptCleanupTouchCancel(trigger: RefCleanupCancelTrigger) -> RefCleanupCancelOutcome {
+    private mutating func attemptCleanupTouchCancel(
+        trigger: RefCleanupCancelTrigger,
+        revokeAuthorizationOnFault: Bool
+    ) -> RefCleanupCancelOutcome {
         guard trigger != .forbiddenUntrusted,
               let gesture = activeGesture,
               !isViewOnly,
@@ -1827,23 +1832,17 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             tokenDiagnostics.record(tokenID, state: .consumed)
             return .committed
 
-        case .notSent:
+        case .notSent(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: revokeAuthorizationOnFault)
             tokenDiagnostics.record(tokenID, state: .rejectedOnCommit)
             return .connectionFaulted
 
-        case .deliveryUnknown:
+        case .deliveryUnknown(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: revokeAuthorizationOnFault)
             tokenDiagnostics.record(tokenID, state: .deliveryUnknown)
             return .connectionFaulted
         }
@@ -1875,10 +1874,9 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                 return .boolResult(false)
             }
         }
-        if requiresFreshFrameForControl,
-           let requiredSince = freshFrameRequiredSinceNanoseconds,
+        if let minProducedAt = minimumAcceptedFrameProducedAtNanoseconds,
            let explicitTS = explicitReceivedAtNanoseconds,
-           explicitTS < requiredSince {
+           explicitTS < minProducedAt {
             return .boolResult(false)
         }
         // 同会话代次内帧号必须严格递增（拒绝倒退与重复旧帧），避免重放旧帧解除重连等待或旋转冻结；新会话代次允许从 1 重起。
@@ -1894,10 +1892,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             || requiresFreshFrameForControl
             || (latestSourceSize != sourceSize)
             || (latestOrientation != orientation)
+        var faultedDuringCleanup = false
         if geometryChanged {
-            let cancelRes = attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze)
+            let hadOpenConn = isActiveConnectionOpen
+            let cancelRes = attemptCleanupTouchCancel(trigger: .midStreamRotationFreeze, revokeAuthorizationOnFault: true)
             if cancelRes != .committed {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
+                if hadOpenConn && !isActiveConnectionOpen {
+                    faultedDuringCleanup = true
+                }
             } else {
                 activeGesture = nil
             }
@@ -1916,8 +1919,9 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
         videoInputFrozen = false
         frozenAtGeometryID = nil
         frozenAtNanoseconds = nil
-        requiresFreshFrameForControl = false
-        freshFrameRequiredSinceNanoseconds = nil
+        if !faultedDuringCleanup {
+            requiresFreshFrameForControl = false
+        }
         capabilities.insert(.video)
         capabilities.insert(.capture)
         syncIntentDedupEpochIfChanged()
@@ -2067,7 +2071,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var frozenAtNanoseconds: UInt64? = nil
     private var presentationClearEpoch: UInt64 = 0
     private var requiresFreshFrameForControl: Bool = false
-    private var freshFrameRequiredSinceNanoseconds: UInt64? = nil
+    private var minimumAcceptedFrameProducedAtNanoseconds: UInt64? = nil
     private var controlReady: Bool = false
     private var capabilities: Set<CapabilityName>
     private var geometryID: UInt64 = 0
@@ -2189,7 +2193,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             bindingProof = nil
             if isReconnect {
                 requiresFreshFrameForControl = true
-                freshFrameRequiredSinceNanoseconds = nowNanoseconds
+                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
                 revokeAuth(reason: "新控制连接需重新核对与授权")
             }
             purgeTokens(reason: .revokedByTransition)
@@ -2200,7 +2204,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .detachConnection(let allowCancel, _):
             if allowCancel {
-                _ = attemptCleanupCancel(trigger: .explicitCancel)
+                _ = attemptCleanupCancel(trigger: .explicitCancel, revokeAuthorizationOnFault: false)
             }
             closeActiveConnection()
             connectionEpoch &+= 1
@@ -2221,7 +2225,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             screenLockState = newLock
             if !newLock.allowsRegularInput {
                 if mutation != .allowInputWhenScreenLockedOrUnknown {
-                    abandonActiveGestureUntrustedIfPresent()
+                    abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                     revokeAuth(reason: "锁屏或状态不明")
                 }
                 if mutation != .keepOutstandingTokensOnRevoke {
@@ -2235,7 +2239,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         case .setViewOnly(let enable):
             if config.isPermanentlyViewOnly && !enable { return .boolResult(false) }
             if enable {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                 isViewOnly = true
                 sessionGeneration &+= 1
                 bindingProof = nil
@@ -2245,7 +2249,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 frozenAtGeometryID = nil
                 frozenAtNanoseconds = nil
                 requiresFreshFrameForControl = true
-                freshFrameRequiredSinceNanoseconds = nowNanoseconds
+                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
                 activePresentation = nil
                 latestFrameID = nil
                 latestFrameSessionGeneration = nil
@@ -2293,16 +2297,17 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .freezeVideoForRotation(let allowCancel):
             if allowCancel {
-                let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze, revokeAuthorizationOnFault: true)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
             }
             if !isViewOnly {
                 videoInputFrozen = true
                 geometryFreezeEpoch &+= 1
                 frozenAtGeometryID = geometryID
                 frozenAtNanoseconds = nowNanoseconds
+                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             }
             activePresentation = nil
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2313,10 +2318,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .unit
 
         case .videoInterrupted:
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             videoReady = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             controlReady = false
             activePresentation = nil
             acceptedFrameProducedAtByID.removeAll()
@@ -2331,10 +2336,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         case .bindSurface(let binding, let allowCancel):
             guard binding.deviceID == config.deviceID else { return .boolResult(false) }
             if allowCancel {
-                let res = attemptCleanupCancel(trigger: .surfaceRebind)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupCancel(trigger: .surfaceRebind, revokeAuthorizationOnFault: false)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             }
             if let prevExpected = expectedSurfaceBinding,
                prevExpected != binding {
@@ -2365,10 +2370,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .clearPresentation(let clearExpected, let allowCancel):
             if allowCancel {
-                let res = attemptCleanupCancel(trigger: .surfaceRebind)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupCancel(trigger: .surfaceRebind, revokeAuthorizationOnFault: false)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             }
             if let expected = expectedSurfaceBinding {
                 let prevMax: UInt64
@@ -2477,8 +2482,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             if let newCaps {
                 let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
                 if willDropDrag {
-                    let res = attemptCleanupCancel(trigger: .dragCapabilityDropped)
-                    if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                    let res = attemptCleanupCancel(trigger: .dragCapabilityDropped, revokeAuthorizationOnFault: false)
+                    if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
                 }
                 if isViewOnly {
                     capabilities = newCaps.intersection([.video, .capture])
@@ -2490,7 +2495,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                     capabilities = nextMedia.union(nextControl)
                 }
             }
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             controlReady = false
             revokeAuth(reason: "控制已关闭")
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2510,22 +2515,15 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             if let newCaps {
                 let willDropDrag = capabilities.contains(.drag) && !newCaps.contains(.drag)
                 if willDropDrag {
-                    let res = attemptCleanupCancel(trigger: .dragCapabilityDropped)
+                    let res = attemptCleanupCancel(trigger: .dragCapabilityDropped, revokeAuthorizationOnFault: true)
                     if res == .connectionFaulted {
                         capabilities = newCaps
-                        controlReady = false
-                        activeGesture = nil
-                        purgeTokens(reason: .revokedByTransition)
-                        syncIntentDedupEpoch()
                         stateRevision &+= 1
                         return .boolResult(false)
                     } else if res != .committed {
-                        abandonActiveGestureUntrustedIfPresent()
+                        abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
                         if !isActiveConnectionOpen {
                             capabilities = newCaps
-                            controlReady = false
-                            purgeTokens(reason: .revokedByTransition)
-                            syncIntentDedupEpoch()
                             stateRevision &+= 1
                             return .boolResult(false)
                         }
@@ -2554,14 +2552,14 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .boolResult(true)
 
         case .invalidateBinding:
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             bindingProof = nil
             expectedSurfaceBinding = nil
             sessionGeneration &+= 1
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             activePresentation = nil
             latestFrameID = nil
             latestFrameSessionGeneration = nil
@@ -2608,9 +2606,9 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 guard isPresentationValid else { return .optionalUInt64Result(nil) }
             }
             if activeGesture != nil {
-                let res = attemptCleanupCancel(trigger: .ownerTakeover)
+                let res = attemptCleanupCancel(trigger: .ownerTakeover, revokeAuthorizationOnFault: false)
                 if res != .committed {
-                    abandonActiveGestureUntrustedIfPresent()
+                    abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                     revokeAuth(reason: "重新授权前未能可信结束手势")
                     purgeTokens(reason: .revokedByTransition)
                     syncIntentDedupEpoch()
@@ -2628,10 +2626,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .revokeAuthorization(let allowCancel, let reason):
             if allowCancel {
-                let res = attemptCleanupCancel(trigger: .targetSwitchOrFocusLoss)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupCancel(trigger: .targetSwitchOrFocusLoss, revokeAuthorizationOnFault: false)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             }
             revokeAuth(reason: reason)
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2645,8 +2643,8 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             if authorizationState.ownerID == newOwnerID && authorizationState.isAuthorized && !humanTakeover {
                 return .uint64Result(authorizationState.sequence)
             }
-            let res = attemptCleanupCancel(trigger: .ownerTakeover)
-            if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            let res = attemptCleanupCancel(trigger: .ownerTakeover, revokeAuthorizationOnFault: false)
+            if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false) } else { activeGesture = nil }
             let nextSeq = authorizationState.sequence &+ 1
             if authorizationState.isAuthorized && !isViewOnly && screenLockState.allowsRegularInput && isActiveConnectionOpen {
                 authorizationState = .authorized(sequence: humanTakeover ? (nextSeq &+ 1) : nextSeq, ownerID: newOwnerID)
@@ -2661,7 +2659,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             return .uint64Result(authorizationState.sequence)
 
         case .invalidateSessionAndBeginReconnect(let keepVideoFrozen):
-            abandonActiveGestureUntrustedIfPresent()
+            abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
             sessionGeneration &+= 1
             bindingProof = nil
             expectedSurfaceBinding = nil
@@ -2669,7 +2667,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             videoReady = false
             controlReady = false
             if !keepVideoFrozen {
@@ -2703,7 +2701,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             if canEnableControl {
                 controlReady = true
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: false)
                 controlReady = false
                 if authorizationState.isAuthorized || !wantsControlReady {
                     revokeAuth(reason: wantsControlReady ? "恢复态未满足控制前提" : "恢复态未开放控制")
@@ -2733,7 +2731,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             videoReady = false
             videoInputFrozen = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             controlReady = false
             revokeAuth(reason: "停止投屏")
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2757,7 +2755,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             videoInputFrozen = false
             controlReady = false
             requiresFreshFrameForControl = true
-            freshFrameRequiredSinceNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             revokeAuth(reason: "已断开")
             if mutation != .keepOutstandingTokensOnRevoke {
                 purgeTokens(reason: .revokedByTransition)
@@ -2769,10 +2767,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
 
         case .cancelActiveGesture(let trusted):
             if trusted {
-                let res = attemptCleanupCancel(trigger: .explicitCancel)
-                if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+                let res = attemptCleanupCancel(trigger: .explicitCancel, revokeAuthorizationOnFault: true)
+                if res != .committed { abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true) } else { activeGesture = nil }
             } else {
-                abandonActiveGestureUntrustedIfPresent()
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
             }
             if mutation != .keepOutstandingTokensOnRevoke {
                 purgeTokens(reason: .revokedByTransition)
@@ -2839,14 +2837,36 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         activeConnectionID = nil
     }
 
-    private mutating func abandonActiveGestureUntrustedIfPresent() {
+    private mutating func advanceMinimumAcceptedFrameProducedAt(toAtLeast timestamp: UInt64) {
+        if let existing = minimumAcceptedFrameProducedAtNanoseconds {
+            minimumAcceptedFrameProducedAtNanoseconds = max(existing, timestamp)
+        } else {
+            minimumAcceptedFrameProducedAtNanoseconds = timestamp
+        }
+    }
+
+    private mutating func faultCloseActiveConnection(reason: String, revokeAuthorization: Bool) {
+        closeActiveConnection()
+        connectionEpoch &+= 1
+        controlReady = false
+        bindingProof = nil
+        activeGesture = nil
+        requiresFreshFrameForControl = true
+        advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
+        if revokeAuthorization {
+            revokeAuth(reason: reason)
+        }
+        if mutation != .keepOutstandingTokensOnRevoke {
+            purgeTokens(reason: .revokedByTransition)
+        }
+        syncIntentDedupEpoch()
+    }
+
+    private mutating func abandonActiveGestureUntrustedIfPresent(revokeAuthorization: Bool) {
         guard activeGesture != nil else { return }
         activeGesture = nil
         if isActiveConnectionOpen {
-            closeActiveConnection()
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
+            faultCloseActiveConnection(reason: "未可信释放活跃手势，已关闭受污染连接", revokeAuthorization: revokeAuthorization)
         }
     }
 
@@ -3149,31 +3169,19 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             stateRevision &+= 1
             return .committed(commitSequence: commitSequence, sequence: token.sequence, connectionID: connID)
 
-        case .notSent:
+        case .notSent(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
-            activeGesture = nil
-            purgeTokens(reason: .revokedByTransition)
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: true)
             tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
-            syncIntentDedupEpoch()
             stateRevision &+= 1
             return .rejected(.transportDisconnected)
 
         case .deliveryUnknown(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
-            activeGesture = nil
-            purgeTokens(reason: .revokedByTransition)
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: true)
             tokenDiagnostics.record(token.tokenID, state: .deliveryUnknown)
-            syncIntentDedupEpoch()
             stateRevision &+= 1
             return .deliveryUnknown(sequence: token.sequence, connectionID: connID, reason: reason)
         }
@@ -3215,7 +3223,10 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         }
     }
 
-    private mutating func attemptCleanupCancel(trigger: RefCleanupCancelTrigger) -> RefCleanupCancelOutcome {
+    private mutating func attemptCleanupCancel(
+        trigger: RefCleanupCancelTrigger,
+        revokeAuthorizationOnFault: Bool
+    ) -> RefCleanupCancelOutcome {
         guard trigger != .forbiddenUntrusted,
               let gesture = activeGesture,
               !isViewOnly,
@@ -3288,22 +3299,16 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             committedLog.append(record)
             tokenDiagnostics.record(tid, state: .consumed)
             return .committed
-        case .notSent:
+        case .notSent(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: revokeAuthorizationOnFault)
             tokenDiagnostics.record(tid, state: .rejectedOnCommit)
             return .connectionFaulted
-        case .deliveryUnknown:
+        case .deliveryUnknown(let reason):
             conn.isOpen = false
             connections[connID] = conn
-            activeConnectionID = nil
-            connectionEpoch &+= 1
-            controlReady = false
-            bindingProof = nil
+            faultCloseActiveConnection(reason: reason, revokeAuthorization: revokeAuthorizationOnFault)
             tokenDiagnostics.record(tid, state: .deliveryUnknown)
             return .connectionFaulted
         }
@@ -3333,10 +3338,9 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                 return .boolResult(false)
             }
         }
-        if requiresFreshFrameForControl,
-           let requiredSince = freshFrameRequiredSinceNanoseconds,
+        if let minProducedAt = minimumAcceptedFrameProducedAtNanoseconds,
            let explicitTS = explicitReceivedAtNanoseconds,
-           explicitTS < requiredSince {
+           explicitTS < minProducedAt {
             return .boolResult(false)
         }
         if latestFrameSessionGeneration == sessionGeneration, let prev = latestFrameID, fid <= prev {
@@ -3349,9 +3353,18 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             || requiresFreshFrameForControl
             || (latestSourceSize != size)
             || (latestOrientation != orientation)
+        var faultedDuringCleanup = false
         if changed {
-            let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze)
-            if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
+            let hadOpenConn = isActiveConnectionOpen
+            let res = attemptCleanupCancel(trigger: .midStreamRotationFreeze, revokeAuthorizationOnFault: true)
+            if res != .committed {
+                abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
+                if hadOpenConn && !isActiveConnectionOpen {
+                    faultedDuringCleanup = true
+                }
+            } else {
+                activeGesture = nil
+            }
             activePresentation = nil
             acceptedFrameProducedAtByID.removeAll()
             purgeTokens(reason: .revokedByTransition)
@@ -3367,8 +3380,9 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
         videoInputFrozen = false
         frozenAtGeometryID = nil
         frozenAtNanoseconds = nil
-        requiresFreshFrameForControl = false
-        freshFrameRequiredSinceNanoseconds = nil
+        if !faultedDuringCleanup {
+            requiresFreshFrameForControl = false
+        }
         capabilities.insert(.video)
         capabilities.insert(.capture)
         syncIntentDedupEpoch()
@@ -3443,7 +3457,7 @@ struct StandaloneInvariantTracker: Sendable {
     private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
     private var lastPresentationClearedAtNanoseconds: UInt64? = nil
-    private var freshFrameRequiredSinceNanoseconds: UInt64? = nil
+    private var minimumAcceptedFrameProducedAtNanoseconds: UInt64? = nil
     private var frozenAtNanoseconds: UInt64? = nil
     private var hasEverAttachedConnection: Bool
 
@@ -3563,34 +3577,51 @@ struct StandaloneInvariantTracker: Sendable {
             }
             acceptedFrameProducedAtByID.removeAll()
             highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
-            freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+            minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
             frozenAtNanoseconds = nil
         } else if snap.geometryID == 0 {
             acceptedFrameProducedAtByID.removeAll()
         }
 
-        // R3 P1-4：追踪新帧等待起点与旋转冻结起点，独立核验重连/断流/冻结期间是否误收早于起点的在途旧帧。
+        // R3 P1-4 / R4 P1-3：单调追踪当前周期允许接收的视频帧生产时间下界（首个新帧后持久保留）与旋转冻结起点。
         switch action {
         case .attachNewConnection:
-            // 仅在真正重连（此前已成功挂载过连接 hasEverAttachedConnection == true）推进纪元时刷新新帧起点。
+            // 仅在真正重连（此前已成功挂载过连接 hasEverAttachedConnection == true）推进纪元时刷新下界。
             if snap.connectionEpoch > prev.connectionEpoch {
                 if hasEverAttachedConnection && snap.requiresFreshFrameForControl {
-                    freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+                    minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
                 }
                 hasEverAttachedConnection = true
             }
         case .freezeVideoForRotation:
             if !prev.isViewOnly {
                 frozenAtNanoseconds = prev.nowNanoseconds
+                minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
             }
         case .videoInterrupted, .invalidateBinding, .invalidateSessionAndBeginReconnect, .stopMirroring, .disconnect:
-            freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+            minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
         case .setViewOnly(true):
             if outcome == .boolResult(true) {
-                freshFrameRequiredSinceNanoseconds = prev.nowNanoseconds
+                minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
             }
         default:
             break
+        }
+        // R4 P0-3：凡因写入失败/结果不明或未可信放弃活跃手势触发连接故障关闭，必须同步推进下界、要求新帧并撤权停控。
+        if prev.activeConnectionID != nil && snap.activeConnectionID == nil && snap.connectionEpoch > prev.connectionEpoch {
+            switch action {
+            case .consumeToken, .consumeTokenWithInterleavedPreemption, .cancelActiveGesture, .enableControl, .markRecovered, .acceptFrame, .acceptFrameWithGuards, .freezeVideoForRotation:
+                minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
+                if snap.authorizationState.isAuthorized || snap.controlReady || !snap.requiresFreshFrameForControl {
+                    return PermitVerificationFailure(
+                        stepIndex: stepIndex,
+                        invariant: "INV-6-FaultRevokesAuth",
+                        detail: "连接故障关闭后未同步撤权、停控并要求新帧：\(action)"
+                    )
+                }
+            default:
+                break
+            }
         }
 
         // R3 P1-2：视频中断必须建立新的画面资格边界，废止中断前的全部帧呈现资格并撤权停控。
@@ -3673,10 +3704,9 @@ struct StandaloneInvariantTracker: Sendable {
                explicitTS < frozenAt {
                 return false
             }
-            if prev.requiresFreshFrameForControl,
-               let requiredSince = freshFrameRequiredSinceNanoseconds,
+            if let minProducedAt = minimumAcceptedFrameProducedAtNanoseconds,
                let explicitTS = info.explicitTS,
-               explicitTS < requiredSince {
+               explicitTS < minProducedAt {
                 return false
             }
             if prev.latestFrameSessionGeneration == prev.sessionGeneration,
@@ -3692,7 +3722,7 @@ struct StandaloneInvariantTracker: Sendable {
                 return PermitVerificationFailure(
                     stepIndex: stepIndex,
                     invariant: "INV-6-FreshFrameIntegrity",
-                    detail: "acceptFrame 接受了旧代次/非正/重复/倒退、冻结代次失配或早于重连/冻结起点的旧帧 (gen=\(info.gen), fid=\(info.fid), prevGen=\(String(describing: prev.latestFrameSessionGeneration)), prevFid=\(String(describing: prev.latestFrameID)))"
+                    detail: "acceptFrame 接受了旧代次/非正/重复/倒退、冻结代次失配或早于重连/冻结下界的旧帧 (gen=\(info.gen), fid=\(info.fid), prevGen=\(String(describing: prev.latestFrameSessionGeneration)), prevFid=\(String(describing: prev.latestFrameID)))"
                 )
             }
             let ts = info.explicitTS ?? prev.nowNanoseconds
@@ -3700,7 +3730,6 @@ struct StandaloneInvariantTracker: Sendable {
                 acceptedFrameProducedAtByID.removeAll()
             }
             acceptedFrameProducedAtByID.insert(info.fid, producedAtNanoseconds: ts)
-            freshFrameRequiredSinceNanoseconds = nil
             frozenAtNanoseconds = nil
         }
 
