@@ -507,11 +507,12 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         var next = before
         permitTransform(&next)
 
-        if !before.isViewOnly && before.videoReady && !next.videoReady && next.session == before.session {
+        if !before.isViewOnly && !next.videoReady && next.session == before.session
+            && (before.videoReady || permitStateMachine.hasPendingLegacyViewOnlyRotationFrames) {
             permitStateMachine.freezeVideoInputForGeometryTransition(allowTrustedCancel: endActiveGestureIfTrusted)
         } else if before.isViewOnly && next.session == before.session {
-            // R6 P0-5：兼容 `ScrcpySessionDriver` 在仅投屏期间收到流中旋转时同步失效旧几何，
-            // 严禁退出仅投屏后在真实旋转帧到达前借旧竖屏几何合成伪帧发送错坐标点击。
+            // R6 P0-5 / R7 P0-1：兼容 `ScrcpySessionDriver` 在仅投屏期间收到流中旋转时累计待到达旋转帧数并失效旧几何，
+            // 严禁退出仅投屏后在最新旋转帧到达前借旧竖屏伪帧或中间旋转帧发送错坐标点击。
             permitStateMachine.markLegacyViewOnlyGeometryInvalidated()
         } else if next.session.generation > before.session.generation {
             permitStateMachine.cancelActiveGesture(channelTrusted: endActiveGestureIfTrusted, sequence: sequence)

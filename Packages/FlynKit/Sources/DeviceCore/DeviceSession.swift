@@ -425,22 +425,31 @@ public actor DeviceSession {
         return granted
     }
 
-    /// PR 2 过渡期兼容入口（仅限废弃旧兼容构造器会话使用，规范会话恒拒绝；PR 3b 移除）。
+    /// PR 2 过渡期兼容入口（仅限废弃旧兼容构造器会话且尚未挂载规范连接时使用，规范会话或已升格规范连接域恒拒绝；PR 3b 移除）。
     @available(*, deprecated, message: "PR 3b 将移除；请使用携带非可选 expectedSession / expectedConnectionEpoch / expectedAuthorizationSequence 的规范入口")
     @discardableResult
     public func grantInputAuthorization(
         owner: InputOwner = .localUser,
         expectedPermitSequence: UInt64? = nil
     ) -> UInt64? {
-        guard !isCanonicalSession else { return nil }
+        guard !isCanonicalSession, !permitStateMachine.hasEverAttachedCanonicalConnection else { return nil }
         let snap = permitStateMachine.snapshot()
+        let revBefore = snap.stateRevision
         let expectedAuth = expectedPermitSequence ?? snap.authorizationSequence
-        return grantInputAuthorization(
+        let granted = permitStateMachine.grantAuthorizationForLegacyCompat(
             owner: owner,
             expectedSession: snap.session,
             expectedConnectionEpoch: snap.connectionEpoch,
             expectedAuthorizationSequence: expectedAuth
         )
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        if granted == nil && mutated {
+            inputExecutor.drainPendingQueue()
+        }
+        if granted != nil || mutated {
+            publishSnapshot()
+        }
+        return granted
     }
 
     @discardableResult
@@ -702,15 +711,23 @@ public actor DeviceSession {
 
     @available(*, deprecated, message: "PR 3b 将移除；请改用受护栏保护的 setBindingProof(_:expectedSession:expectedConnectionEpoch:)")
     public func setBindingProof(_ proof: BindingProof) {
-        guard !isCanonicalSession else { return }
+        guard !isCanonicalSession, !permitStateMachine.hasEverAttachedCanonicalConnection else { return }
         guard let guardTarget = resolveLegacyElevationGuard(preserveFreshFrame: true) else {
             return
         }
-        _ = setBindingProof(
+        let revBefore = permitStateMachine.snapshot().stateRevision
+        let applied = permitStateMachine.setBindingProofForLegacyCompat(
             proof,
             expectedSession: guardTarget.session,
             expectedConnectionEpoch: guardTarget.connectionEpoch
         )
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        if !applied && mutated {
+            inputExecutor.drainPendingQueue()
+        }
+        if applied || mutated {
+            publishSnapshot()
+        }
     }
 
     public func invalidateBinding(reason: String) {
@@ -811,7 +828,7 @@ public actor DeviceSession {
         controlReady: Bool,
         capabilities updatedCapabilities: Capabilities? = nil
     ) {
-        guard !isCanonicalSession else { return }
+        guard !isCanonicalSession, !permitStateMachine.hasEverAttachedCanonicalConnection else { return }
         let guardTarget: (session: SessionKey, connectionEpoch: UInt64)
         if controlReady {
             guard let resolved = resolveLegacyElevationGuard(preserveFreshFrame: true) else {
@@ -822,21 +839,33 @@ public actor DeviceSession {
             let entrySnap = permitStateMachine.snapshot()
             guardTarget = (entrySnap.session, entrySnap.connectionEpoch)
         }
-        let applied = markRecovered(
-            verifiedIdentity: verifiedIdentity,
-            bindingProof: bindingProof,
+        let revBefore = permitStateMachine.snapshot().stateRevision
+        let applied = permitStateMachine.markRecoveredForLegacyCompat(
             controlReady: controlReady,
+            bindingProof: bindingProof,
             capabilities: updatedCapabilities,
             expectedSession: guardTarget.session,
             expectedConnectionEpoch: guardTarget.connectionEpoch
         )
-        if applied && controlReady {
+        let mutated = permitStateMachine.snapshot().stateRevision != revBefore
+        guard applied else {
+            if mutated {
+                inputExecutor.drainPendingQueue()
+                publishSnapshot()
+            }
+            return
+        }
+        orchestrationStore.markRecovered(verifiedIdentity: verifiedIdentity)
+        if !controlReady || !permitStateMachine.snapshot().controlState.isReady {
+            inputExecutor.drainPendingQueue()
+        }
+        if controlReady {
             permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(
                 expectedSession: guardTarget.session,
                 expectedConnectionEpoch: guardTarget.connectionEpoch
             )
-            publishSnapshot()
         }
+        publishSnapshot()
     }
 
     @discardableResult
@@ -942,13 +971,15 @@ public actor DeviceSession {
         }
     }
 
-    /// 为旧版提权入口在探测前一次性固定归属 `(session, connectionEpoch)`，绝不在阻塞探测后重新采样新连接的纪元（R4 P0-2）。
-    /// 若探测期间发生并发换连接、显式替换/断开或会话换代，返回 `nil` 立即中止整个旧调用。
+    /// 为旧版提权入口在探测前一次性固定归属 `(session, connectionEpoch)`，绝不在阻塞探测后重新采样新连接的纪元（R4 P0-2 / R7 P0-3）。
+    /// 一旦会话挂载过规范连接 B（`hasEverAttachedCanonicalConnection`）或探测期间发生并发换连接/显式替换/换代，立即返回 `nil` 中止旧调用。
     private func resolveLegacyElevationGuard(
         preserveFreshFrame: Bool
     ) -> (session: SessionKey, connectionEpoch: UInt64)? {
+        guard !permitStateMachine.hasEverAttachedCanonicalConnection else { return nil }
         let entrySnap = permitStateMachine.snapshot()
         if entrySnap.activeConnectionID != nil {
+            guard !permitStateMachine.hasEverAttachedCanonicalConnection else { return nil }
             return (entrySnap.session, entrySnap.connectionEpoch)
         }
         let observedEpoch = entrySnap.connectionEpoch

@@ -941,13 +941,12 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             } else {
                 abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
             }
-            if !isViewOnly {
-                videoInputFrozen = true
-                geometryFreezeEpoch &+= 1
-                frozenAtGeometryID = geometryID
-                frozenAtNanoseconds = nowNanoseconds
-                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
-            }
+            // R7 P0-2：无论是否处于仅投屏模式，流中旋转冻结均须立即建立冻结状态、冻结代次与生产时间下界。
+            videoInputFrozen = true
+            geometryFreezeEpoch &+= 1
+            frozenAtGeometryID = geometryID
+            frozenAtNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             activePresentation = nil
             purgeOutstandingTokens(reason: .revokedByTransition)
             syncIntentDedupEpochIfChanged()
@@ -2302,13 +2301,11 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             } else {
                 abandonActiveGestureUntrustedIfPresent(revokeAuthorization: true)
             }
-            if !isViewOnly {
-                videoInputFrozen = true
-                geometryFreezeEpoch &+= 1
-                frozenAtGeometryID = geometryID
-                frozenAtNanoseconds = nowNanoseconds
-                advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
-            }
+            videoInputFrozen = true
+            geometryFreezeEpoch &+= 1
+            frozenAtGeometryID = geometryID
+            frozenAtNanoseconds = nowNanoseconds
+            advanceMinimumAcceptedFrameProducedAt(toAtLeast: nowNanoseconds)
             activePresentation = nil
             if mutation != .keepOutstandingTokensOnRevoke {
                 purgeTokens(reason: .revokedByTransition)
@@ -3594,10 +3591,8 @@ struct StandaloneInvariantTracker: Sendable {
                 hasEverAttachedConnection = true
             }
         case .freezeVideoForRotation:
-            if !prev.isViewOnly {
-                frozenAtNanoseconds = prev.nowNanoseconds
-                minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
-            }
+            frozenAtNanoseconds = prev.nowNanoseconds
+            minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
         case .videoInterrupted, .invalidateBinding, .invalidateSessionAndBeginReconnect, .stopMirroring, .disconnect:
             minimumAcceptedFrameProducedAtNanoseconds = max(minimumAcceptedFrameProducedAtNanoseconds ?? 0, prev.nowNanoseconds)
         case .setViewOnly(true):
