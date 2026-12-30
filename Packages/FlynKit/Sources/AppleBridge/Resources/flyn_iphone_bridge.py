@@ -139,6 +139,9 @@ class FlynCoreDeviceBridge:
         self._video_max_seen_rtp_ts: Optional[int] = None
         self._video_barrier_floor_rtp_ts: Optional[int] = None
         self._video_barrier_last_seq: Optional[int] = None
+        self._video_barrier_drained_packets: int = 0
+        self._video_barrier_drain_pending: bool = False
+        self._video_barrier_sync_drain_limit: int = 65536
         self._video_barrier_dropped_timestamps: set[int] = set()
 
         self.shutdown_event = asyncio.Event()
@@ -443,6 +446,8 @@ class FlynCoreDeviceBridge:
             self._video_max_seen_rtp_ts = None
             self._video_barrier_floor_rtp_ts = None
             self._video_barrier_last_seq = None
+            self._video_barrier_drained_packets = 0
+            self._video_barrier_drain_pending = False
             self._video_barrier_dropped_timestamps.clear()
             self.video_stream_id += 1
             stream_id = self.video_stream_id
@@ -497,35 +502,52 @@ class FlynCoreDeviceBridge:
         if self._video_barrier_floor_rtp_ts is None or _rtp_ts_is_newer(rtp_ts, self._video_barrier_floor_rtp_ts):
             self._video_barrier_floor_rtp_ts = rtp_ts
 
+    def _account_drained_rtp_packet(self, data: bytes, addr: Any) -> None:
+        if len(data) < 12 or (data[0] >> 6) != 2:
+            return
+        if self.sender_port and addr and len(addr) >= 2 and addr[1] != self.sender_port:
+            return
+        if rtp_payload(data) is None:
+            return
+        pkt_ssrc = int.from_bytes(data[8:12], "big")
+        if self.remote_ssrc and pkt_ssrc != self.remote_ssrc:
+            return
+        seq = int.from_bytes(data[2:4], "big")
+        rtp_ts = int.from_bytes(data[4:8], "big")
+        self.rtp_packets_received += 1
+        self.rtp_highest_seq = extend_sequence(self.rtp_highest_seq, seq)
+        self._record_seen_rtp_ts(rtp_ts)
+        if len(self._video_barrier_dropped_timestamps) < 512:
+            self._video_barrier_dropped_timestamps.add(rtp_ts)
+        if self._video_barrier_last_seq is None or ((seq - self._video_barrier_last_seq) & 0xFFFF) < 0x8000:
+            self._video_barrier_last_seq = seq
+        self._video_barrier_drained_packets += 1
+
+    def _drain_udp_socket_nonblocking(self, sock: socket.socket, max_packets: int = 65536) -> bool:
+        """非阻塞排空 UDP 接收队列；仅当实际观测到 BlockingIOError（队列已空）或套接字已关闭时返回 True。"""
+        for _ in range(max_packets):
+            try:
+                data, addr = sock.recvfrom(65535)
+            except BlockingIOError:
+                return True
+            except InterruptedError:
+                continue
+            except OSError:
+                return True
+            self._account_drained_rtp_packet(data, addr)
+        return False
+
     def _advance_video_generation_barrier(self) -> None:
-        """建立同步视频换代屏障：立即排空换代前已入内核 UDP 缓冲区的旧包并锁定 RTP 时间戳下界。"""
+        """建立同步视频换代屏障：排空换代前已入内核 UDP 缓冲区的旧包并锁定 RTP 时间戳下界；若达到单次排空上限则保持阻断直至实际观测到队列已空。"""
         self._video_barrier_seq += 1
         sock = self._active_video_udp_sock
         if sock is None and self.video_udp_transport is not None:
             sock = getattr(self.video_udp_transport, "_sock", None)
         if sock is not None:
-            for _ in range(4096):
-                try:
-                    data, addr = sock.recvfrom(65535)
-                except (BlockingIOError, InterruptedError, OSError):
-                    break
-                if len(data) < 12 or (data[0] >> 6) != 2:
-                    continue
-                if self.sender_port and addr and len(addr) >= 2 and addr[1] != self.sender_port:
-                    continue
-                if rtp_payload(data) is None:
-                    continue
-                pkt_ssrc = int.from_bytes(data[8:12], "big")
-                if self.remote_ssrc and pkt_ssrc != self.remote_ssrc:
-                    continue
-                seq = int.from_bytes(data[2:4], "big")
-                rtp_ts = int.from_bytes(data[4:8], "big")
-                self.rtp_packets_received += 1
-                self.rtp_highest_seq = extend_sequence(self.rtp_highest_seq, seq)
-                self._record_seen_rtp_ts(rtp_ts)
-                self._video_barrier_dropped_timestamps.add(rtp_ts)
-                if self._video_barrier_last_seq is None or ((seq - self._video_barrier_last_seq) & 0xFFFF) < 0x8000:
-                    self._video_barrier_last_seq = seq
+            drained_empty = self._drain_udp_socket_nonblocking(sock, max_packets=self._video_barrier_sync_drain_limit)
+            self._video_barrier_drain_pending = not drained_empty
+        else:
+            self._video_barrier_drain_pending = False
         if self._video_max_seen_rtp_ts is not None:
             self._bump_video_barrier_floor_rtp_ts(self._video_max_seen_rtp_ts)
 
@@ -581,6 +603,7 @@ class FlynCoreDeviceBridge:
         au_rtp_ts: Optional[int] = None
         last_seen_generation = self.session_generation
         last_seen_barrier = self._video_barrier_seq
+        post_barrier_emitted_aus = 0
         last_seq: Optional[int] = None
         last_pli_time = 0.0
         raw_udp_sock = getattr(transport, "_sock", None)
@@ -588,6 +611,17 @@ class FlynCoreDeviceBridge:
 
         try:
             while self.video_active and stream_id == self.video_stream_id:
+                if raw_udp_sock is not None and self._video_barrier_drain_pending:
+                    # 单次同步排空触及上限时保持 fail-closed，持续排空直到真实观测到 BlockingIOError（队列已空）。
+                    drained_empty = self._drain_udp_socket_nonblocking(raw_udp_sock, max_packets=4096)
+                    if self._video_max_seen_rtp_ts is not None:
+                        self._bump_video_barrier_floor_rtp_ts(self._video_max_seen_rtp_ts)
+                    if drained_empty:
+                        self._video_barrier_drain_pending = False
+                    else:
+                        await asyncio.sleep(0)
+                    continue
+
                 if raw_udp_sock is not None:
                     data, addr, recv_gen, recv_barrier = await self._recv_udp_with_generation(loop, raw_udp_sock)
                 else:
@@ -598,6 +632,18 @@ class FlynCoreDeviceBridge:
 
                 if not self.video_active or stream_id != self.video_stream_id:
                     break
+
+                if raw_udp_sock is not None and self._video_barrier_drain_pending:
+                    # 唤醒读出的首包亦属于未排空积压，立即丢弃并续排直至真实观测到 BlockingIOError。
+                    self._account_drained_rtp_packet(data, addr)
+                    drained_empty = self._drain_udp_socket_nonblocking(raw_udp_sock, max_packets=4096)
+                    if self._video_max_seen_rtp_ts is not None:
+                        self._bump_video_barrier_floor_rtp_ts(self._video_max_seen_rtp_ts)
+                    if drained_empty:
+                        self._video_barrier_drain_pending = False
+                    else:
+                        await asyncio.sleep(0)
+                    continue
 
                 if len(data) < 12:
                     continue
@@ -646,7 +692,7 @@ class FlynCoreDeviceBridge:
                         last_seq = seq
                     continue
 
-                # 检测换代或换代屏障推进：先以旧代次已观测最大时间戳锁定下界，再同步已排空序号并清空未闭合 AU。
+                # 检测换代或换代屏障推进：先以旧代次已观测最大时间戳锁定下界，再同步本轮已排空序号（消费即清零，防止 16 位序号回绕冻屏）并清空未闭合 AU。
                 pkt_gen = recv_gen
                 cur_barrier = recv_barrier
                 if pkt_gen != last_seen_generation or cur_barrier != last_seen_barrier:
@@ -654,10 +700,15 @@ class FlynCoreDeviceBridge:
                         self._bump_video_barrier_floor_rtp_ts(self._video_max_seen_rtp_ts)
                     if au_rtp_ts is not None:
                         self._bump_video_barrier_floor_rtp_ts(au_rtp_ts)
-                        self._video_barrier_dropped_timestamps.add(au_rtp_ts)
+                        if len(self._video_barrier_dropped_timestamps) < 512:
+                            self._video_barrier_dropped_timestamps.add(au_rtp_ts)
                     if self._video_barrier_last_seq is not None:
-                        if last_seq is None or ((self._video_barrier_last_seq - last_seq) & 0xFFFF) < 0x8000:
-                            last_seq = self._video_barrier_last_seq
+                        drained_seq = self._video_barrier_last_seq
+                        drained_count = self._video_barrier_drained_packets
+                        self._video_barrier_last_seq = None
+                        self._video_barrier_drained_packets = 0
+                        if last_seq is None or drained_count >= 0x8000 or ((drained_seq - last_seq) & 0xFFFF) < 0x8000:
+                            last_seq = drained_seq
                     fu_buffer.clear()
                     current_au.clear()
                     au_vps = au_sps = au_pps = None
@@ -667,6 +718,7 @@ class FlynCoreDeviceBridge:
                     au_generation = None
                     au_barrier = None
                     au_rtp_ts = None
+                    post_barrier_emitted_aus = 0
                     last_seen_generation = pkt_gen
                     last_seen_barrier = cur_barrier
 
@@ -804,6 +856,9 @@ class FlynCoreDeviceBridge:
                             if self.video_unix_sock is not None:
                                 await loop.sock_sendall(self.video_unix_sock, header + payload_bytes)
                                 self.aus_sent += 1
+                                post_barrier_emitted_aus += 1
+                                if post_barrier_emitted_aus >= 120 and self._video_barrier_floor_rtp_ts is not None:
+                                    self._video_barrier_floor_rtp_ts = None
                     current_au.clear()
                     fu_buffer.clear()
                     au_vps = au_sps = au_pps = None

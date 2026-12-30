@@ -778,7 +778,7 @@ struct AndroidControlledInputOfflineTests {
 
         // 1. 竖屏开启拖动（保持按下），先仅注入 12 字节横屏旋转会话包（尚未发送横屏 IDR），
         // 验证：a) 进行中的竖屏手势立即收到原尺寸 496×1080 的 ACTION_CANCEL；
-        //      b) 过渡窗口内新点按立即被 permitBox 同步冻结（.videoNotReady），绝不以旧方向坐标误发。
+        //      b) 过渡窗口内新点按立即被 permitStateMachine 同步冻结（.videoNotReady），绝不以旧方向坐标误发。
         let (pinnedGestureID, downRes) = router.beginGesture(
             on: record.id,
             viewPoint: CGPoint(x: 248, y: 540),

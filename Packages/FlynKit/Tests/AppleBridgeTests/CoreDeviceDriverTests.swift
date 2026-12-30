@@ -1380,6 +1380,173 @@ async def main():
     assert bridge_g.aus_sent == 0
     assert bridge_g.cached_vps is None and bridge_g.cached_sps is None and bridge_g.cached_pps is None
 
+    # PR #36 Round 2 P0-1：8 MiB 接收缓冲区预排入 4,200 个旧代次包（超过 4,096）后触发换代屏障，
+    # 必须完整排空且 0 旧帧泄漏，随后新代次完整帧可正常输出为 gen=2。
+    bridge_ov = mod.FlynCoreDeviceBridge()
+    bridge_ov.video_active = True
+    bridge_ov.video_stream_id = 1
+    bridge_ov.session_generation = 1
+    bridge_ov.remote_ssrc = 0x11223344
+    tx_ov, rx_ov = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    tx_ov.setblocking(False)
+    rx_ov.setblocking(False)
+    bridge_ov.video_unix_sock = tx_ov
+    udp_ov = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for rcvbuf in (8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024):
+        try:
+            udp_ov.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            break
+        except OSError:
+            continue
+    udp_ov.bind(("127.0.0.1", 0))
+    udp_ov.setblocking(False)
+    src_ov = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    recv_task_ov = asyncio.create_task(bridge_ov._video_recv_loop(types.SimpleNamespace(_sock=udp_ov), stream_id=1))
+    await asyncio.sleep(0)
+    ov_seq = 0
+    for fidx in range(210):
+        ts = 1000 + fidx * 400
+        for pidx in range(19):
+            ov_seq += 1
+            src_ov.sendto(make_rtp(ov_seq, ts, False, vps if pidx == 0 else (sps if pidx == 1 else pps)), udp_ov.getsockname())
+        ov_seq += 1
+        src_ov.sendto(make_rtp(ov_seq, ts, True, hevc_nal(19, b"\\xaa\\xbb\\xcc\\xdd")), udp_ov.getsockname())
+    assert ov_seq == 4200
+    peek_ov = udp_ov.recv(65535, socket.MSG_PEEK)
+    assert int.from_bytes(peek_ov[2:4], "big") == 1
+    await bridge_ov.handle_request('{"version":1,"requestID":"ov1","deviceID":"d","sessionGeneration":2,"method":"set_view_only","parameters":{"viewOnly":"true"}}')
+    await asyncio.sleep(0.05)
+    assert bridge_ov.aus_sent == 0, f"4200 queued old packets must emit 0 AUs, got {bridge_ov.aus_sent}"
+    # 验证内核队列已彻底排空
+    still_queued = False
+    try:
+        udp_ov.recv(65535, socket.MSG_PEEK)
+        still_queued = True
+    except BlockingIOError:
+        pass
+    assert not still_queued, "UDP receive queue must be fully drained after barrier"
+    # 送入严格递增时间戳的新 gen=2 完整关键帧必须正常输出。
+    fresh_ts_ov = 1000 + 210 * 400 + 400
+    ov_seq += 1; src_ov.sendto(make_rtp(ov_seq, fresh_ts_ov, False, vps), udp_ov.getsockname())
+    ov_seq += 1; src_ov.sendto(make_rtp(ov_seq, fresh_ts_ov, False, sps), udp_ov.getsockname())
+    ov_seq += 1; src_ov.sendto(make_rtp(ov_seq, fresh_ts_ov, False, pps), udp_ov.getsockname())
+    ov_seq += 1; src_ov.sendto(make_rtp(ov_seq, fresh_ts_ov, True, hevc_nal(19, b"\\x12\\x34\\x56\\x78")), udp_ov.getsockname())
+    hdr_ov = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(rx_ov, 65535), 1.0)
+    recv_task_ov.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await recv_task_ov
+    tx_ov.close(); rx_ov.close(); udp_ov.close(); src_ov.close()
+    magic_ov, gen_ov, pts_ov, _, _, _ = struct.unpack(">IQQIiI", hdr_ov[:32])
+    assert magic_ov == mod.FLNV_MAGIC and gen_ov == 2
+    assert pts_ov == int((fresh_ts_ov * 1_000_000_000) // 24_000)
+    assert bridge_ov.aus_sent == 1
+
+    # PR #36 Round 2 P0-1（触及同步排空上限的 fail-closed 续排分支）：
+    # 令单次同步排空上限低于预排入包数，验证 _video_barrier_drain_pending=True 并在排空完毕前 0 泄漏，随后新帧正常通过。
+    bridge_cap = mod.FlynCoreDeviceBridge()
+    bridge_cap.video_active = True
+    bridge_cap.video_stream_id = 1
+    bridge_cap.session_generation = 1
+    bridge_cap.remote_ssrc = 0x11223344
+    bridge_cap._video_barrier_sync_drain_limit = 64
+    tx_c, rx_c = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    tx_c.setblocking(False)
+    rx_c.setblocking(False)
+    bridge_cap.video_unix_sock = tx_c
+    udp_c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_c.bind(("127.0.0.1", 0))
+    udp_c.setblocking(False)
+    src_c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    recv_task_c = asyncio.create_task(bridge_cap._video_recv_loop(types.SimpleNamespace(_sock=udp_c), stream_id=1))
+    await asyncio.sleep(0)
+    c_seq = 0
+    for fidx in range(200):
+        ts = 1000 + fidx * 400
+        # 单包完整关键帧（marker=True），故意测试第 65 包（紧接同步排空上限 64 之后）绝不会从 awaiting 唤醒旁路泄漏。
+        c_seq += 1
+        src_c.sendto(make_rtp(c_seq, ts, True, hevc_nal(19, b"\\xaa\\xbb")), udp_c.getsockname())
+    assert c_seq == 200
+    await bridge_cap.handle_request('{"version":1,"requestID":"c1","deviceID":"d","sessionGeneration":2,"method":"set_view_only","parameters":{"viewOnly":"true"}}')
+    assert bridge_cap._video_barrier_drain_pending is True
+    await asyncio.sleep(0.05)
+    assert bridge_cap._video_barrier_drain_pending is False
+    assert bridge_cap.aus_sent == 0
+    fresh_ts_c = 1000 + 200 * 400 + 400
+    c_seq += 1; src_c.sendto(make_rtp(c_seq, fresh_ts_c, False, vps), udp_c.getsockname())
+    c_seq += 1; src_c.sendto(make_rtp(c_seq, fresh_ts_c, False, sps), udp_c.getsockname())
+    c_seq += 1; src_c.sendto(make_rtp(c_seq, fresh_ts_c, False, pps), udp_c.getsockname())
+    c_seq += 1; src_c.sendto(make_rtp(c_seq, fresh_ts_c, True, hevc_nal(19, b"\\xde\\xad")), udp_c.getsockname())
+    hdr_c = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(rx_c, 65535), 1.0)
+    recv_task_c.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await recv_task_c
+    tx_c.close(); rx_c.close(); udp_c.close(); src_c.close()
+    magic_c, gen_c, pts_c, _, _, _ = struct.unpack(">IQQIiI", hdr_c[:32])
+    assert magic_c == mod.FLNV_MAGIC and gen_c == 2
+    assert pts_c == int((fresh_ts_c * 1_000_000_000) // 24_000)
+    assert bridge_cap.aus_sent == 1
+
+    # PR #36 Round 2 P1：首次屏障排空到序号 21，随后正常推流推进序号至 33,700（跨越 16 位半程 0x8000），
+    # 触发第二次屏障（空队列）后，后续 4 个完整新代次关键帧必须全部正常输出、绝不冻屏。
+    bridge_w = mod.FlynCoreDeviceBridge()
+    bridge_w.video_active = True
+    bridge_w.video_stream_id = 1
+    bridge_w.session_generation = 1
+    bridge_w.remote_ssrc = 0x11223344
+    tx_w, rx_w = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    tx_w.setblocking(False)
+    rx_w.setblocking(False)
+    bridge_w.video_unix_sock = tx_w
+    udp_w = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_w.bind(("127.0.0.1", 0))
+    udp_w.setblocking(False)
+    src_w = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    recv_task_w = asyncio.create_task(bridge_w._video_recv_loop(types.SimpleNamespace(_sock=udp_w), stream_id=1))
+    await asyncio.sleep(0)
+    # 屏障 1 排空 seq 1..21
+    for s in range(1, 22):
+        src_w.sendto(make_rtp(s, 1000, s == 21, hevc_nal(19, b"\\x01\\x02")), udp_w.getsockname())
+    await bridge_w.handle_request('{"version":1,"requestID":"w1","deviceID":"d","sessionGeneration":2,"method":"set_view_only","parameters":{"viewOnly":"true"}}')
+    assert bridge_w.aus_sent == 0
+    # 正常推进至 seq=33,700（采用轻量化单包 AU 推进序列号超过 0x8000），同步排空 unix 读取端防背压
+    w_seq = 21
+    w_ts = 2000
+    for batch in range(337):
+        for _ in range(100):
+            w_seq += 1
+            w_ts += 10
+            src_w.sendto(make_rtp(w_seq, w_ts, True, hevc_nal(19, b"\\x55\\x66")), udp_w.getsockname())
+        while bridge_w.rtp_packets_received < w_seq:
+            await asyncio.sleep(0.001)
+            while True:
+                try:
+                    if not rx_w.recv(65536): break
+                except BlockingIOError:
+                    break
+    while True:
+        try:
+            if not rx_w.recv(65536): break
+        except BlockingIOError:
+            break
+    assert w_seq == 33721
+    # 屏障 2（空队列推进至 gen=3）
+    await bridge_w.handle_request('{"version":1,"requestID":"w2","deviceID":"d","sessionGeneration":3,"method":"set_view_only","parameters":{"viewOnly":"true"}}')
+    aus_before_post = bridge_w.aus_sent
+    for k in range(4):
+        w_ts += 400
+        w_seq += 1; src_w.sendto(make_rtp(w_seq, w_ts, False, vps), udp_w.getsockname())
+        w_seq += 1; src_w.sendto(make_rtp(w_seq, w_ts, False, sps), udp_w.getsockname())
+        w_seq += 1; src_w.sendto(make_rtp(w_seq, w_ts, False, pps), udp_w.getsockname())
+        w_seq += 1; src_w.sendto(make_rtp(w_seq, w_ts, True, hevc_nal(19, b"\\x77\\x88\\x99\\xaa")), udp_w.getsockname())
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while bridge_w.aus_sent < aus_before_post + 4 and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.005)
+    recv_task_w.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await recv_task_w
+    tx_w.close(); rx_w.close(); udp_w.close(); src_w.close()
+    assert bridge_w.aus_sent == aus_before_post + 4, f"expected 4 post-wraparound AUs, got {bridge_w.aus_sent - aus_before_post}"
+
 asyncio.run(main())
 """
         let proc = Process()

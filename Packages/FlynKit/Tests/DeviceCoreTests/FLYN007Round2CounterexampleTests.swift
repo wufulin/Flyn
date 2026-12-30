@@ -616,7 +616,7 @@ struct FLYN007Round2CounterexampleTests {
         await rig.bindAndPresentAll()
         let devA = rig.controller.deviceA
 
-        // 确定性注入：在 grantInputAuthorization 释放 permitBox 锁之后、写 snapshotLock 之前，
+        // 确定性注入：在 grantInputAuthorization 释放 permitStateMachine 锁之后、写 snapshotLock 之前，
         // 同步执行 revokeAuthorizationSynchronously（推进 authorizationSequence 且置 isInputAuthorized = false）。
         let hookState = OSAllocatedUnfairLock(initialState: (didInject: false, revokedSeq: UInt64(0)))
         devA.session.setBeforePublishSnapshotHook {
