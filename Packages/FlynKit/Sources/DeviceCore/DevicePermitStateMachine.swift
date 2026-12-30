@@ -1673,23 +1673,25 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         case .open:
             break
         }
-        // R6 P0-4 / R7 P1-1：
+        // R6 P0-4 / R7 P1-1 / R8 P1-1：
         // - 规范受护栏 enableControl（registerLegacyPendingIfAwaitingFirstFrame == false）无条件清空旧待启控缓存，防止覆盖后续窄化能力集；
-        // - 废弃旧 updateControl(.ready)（registerLegacyPendingIfAwaitingFirstFrame == true）在等待仅投屏延迟旋转帧期间重复触发时保持幂等。
-        let preservedPendingRestoreAuth: Bool
+        // - 废弃旧 updateControl(.ready)（registerLegacyPendingIfAwaitingFirstFrame == true）在等待仅投屏延迟旋转帧或无历史几何等待首帧期间重复触发时保持幂等。
+        let preservedExistingPending: LegacyPendingControlReady?
         if registerLegacyPendingIfAwaitingFirstFrame,
            let existing = state.legacyPendingControlReady,
            existing.session == state.session,
            existing.connectionEpoch == state.connectionEpoch,
-           state.legacyPendingViewOnlyRotationFrames > 0,
+           (state.legacyPendingViewOnlyRotationFrames > 0
+               || state.latestFrame == nil
+               || state.latestFrameSessionGeneration != state.session.generation),
            !state.canonicalConnectionEverAttached,
            !state.legacyCompatibilityPermanentlyRevoked,
            !state.legacyAutoAuthorizeBlockedByRevocation,
            !state.legacyViewOnlyRestoreBlockedUntilFreshFrame,
            case .awaitingBinding = state.controlState {
-            preservedPendingRestoreAuth = existing.restoreLegacyAuthOnFirstFrame
+            preservedExistingPending = existing
         } else {
-            preservedPendingRestoreAuth = false
+            preservedExistingPending = nil
         }
         state.legacyPendingControlReady = nil
 
@@ -1718,9 +1720,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             || state.legacyPendingViewOnlyRotationFrames > 0 {
             state.controlState = .awaitingBinding(reason: "需先核对当前会话新画面，暂未开放输入")
             let awaitingInitialFirstFrame = (state.latestFrame == nil && !state.requiresFreshFrameForControl && state.legacyPendingViewOnlyRotationFrames == 0)
-            let awaitingDelayedViewOnlyRotation = (state.legacyPendingViewOnlyRotationFrames > 0 && preservedPendingRestoreAuth)
             if registerLegacyPendingIfAwaitingFirstFrame,
-               (awaitingInitialFirstFrame || awaitingDelayedViewOnlyRotation),
+               (awaitingInitialFirstFrame || preservedExistingPending != nil),
                !state.videoInputFrozen,
                !state.canonicalConnectionEverAttached,
                !state.legacyCompatibilityPermanentlyRevoked,
@@ -1730,7 +1731,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     session: state.session,
                     connectionEpoch: state.connectionEpoch,
                     capabilities: state.capabilities,
-                    restoreLegacyAuthOnFirstFrame: awaitingDelayedViewOnlyRotation ? preservedPendingRestoreAuth : restoreLegacyAuthOnPendingFirstFrame
+                    restoreLegacyAuthOnFirstFrame: preservedExistingPending?.restoreLegacyAuthOnFirstFrame ?? restoreLegacyAuthOnPendingFirstFrame
                 )
             }
         } else {
@@ -1880,6 +1881,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
               state.latestFrame != nil,
               !state.videoInputFrozen,
               !state.requiresFreshFrameForControl,
+              state.legacyPendingViewOnlyRotationFrames == 0,
               state.controlState.isReady else {
             return nil
         }
@@ -2144,6 +2146,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             && !state.isViewOnly
             && state.activeConnection != nil
             && !state.requiresFreshFrameForControl
+            && state.legacyPendingViewOnlyRotationFrames == 0
             && state.latestFrameSessionGeneration == state.session.generation
             && (!state.config.bindingRequired || (state.bindingProof?.isValid(at: now) == true))
 
@@ -2155,7 +2158,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 state.controlState = .disabled(reason: "仅投屏模式已关闭控制")
             } else if state.activeConnection == nil {
                 state.controlState = .fault(reason: "控制连接已关闭", recoverable: true)
-            } else if state.requiresFreshFrameForControl || state.latestFrameSessionGeneration != state.session.generation {
+            } else if state.requiresFreshFrameForControl
+                || state.legacyPendingViewOnlyRotationFrames > 0
+                || state.latestFrameSessionGeneration != state.session.generation {
                 state.controlState = .awaitingBinding(reason: "已恢复连接，等待核对新画面")
             } else if state.config.bindingRequired && state.bindingProof?.isValid(at: now) != true {
                 state.controlState = .awaitingBinding(reason: "已恢复连接，等待同机核对")
@@ -2846,14 +2851,36 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期 `DeviceInputExecutor.revokePermitAndDrain` 在仅投屏期间收到流中旋转失效信号时累计待到达旋转帧数并清除旧几何（R6 P0-5 / R7 P0-1，PR 3b 删除）：
-    /// 不额外推进生产时间下界，以便已生成的延迟真实旋转帧到达时可正常接收；在全部排队旋转帧抵消前严禁合成伪帧或借中间旧方向帧恢复输入。
+    /// 仅供 PR 2 过渡期 `DeviceInputExecutor.resolveIntentAtEntry` 使用（R8 P0-4，PR 3b 删除）：
+    /// 在权威单锁内原子核对 `!canonicalConnectionEverAttached` 并采样旧意图首次归属三元组；
+    /// 一旦会话挂载过规范连接 B（经 `DeviceSession` 或内核 `attachControlConnection`），立即返回 `nil` 永久关闭旧意图自动补齐。
+    @available(*, deprecated, message: "PR 3b 将移除；请改用携带完整 InputContext 的规范 InputIntent")
+    internal func legacyIntentResolutionBindingIfAllowed() -> LegacyIntentOwnershipPin.Binding? {
+        stateLock.withLock { state in
+            guard !state.canonicalConnectionEverAttached else { return nil }
+            let fallbackAuth: UInt64 = (state.config.authorizationPolicy == .authorizedUntilRevoked)
+                ? state.authorizationState.sequence
+                : 0
+            return LegacyIntentOwnershipPin.Binding(
+                stateMachineInstanceID: state.instanceID,
+                connectionEpoch: state.connectionEpoch,
+                authorizationSequence: fallbackAuth
+            )
+        }
+    }
+
+    /// 仅供 PR 2 过渡期 `DeviceInputExecutor.revokePermitAndDrain` 在仅投屏期间收到流中旋转失效信号时累计待到达旋转帧数、
+    /// 同步置位权威新帧门禁 `requiresFreshFrameForControl = true` 并推进生产时间下界（R6 P0-5 / R7 P0-1 / R8 P0-2 / P0-3，PR 3b 删除）：
+    /// 既阻断旋转通知前生产的过期元数据抵消计数，也阻断 `markRecovered` / `grantAuthorization` 绕过待旋转门禁。
     @available(*, deprecated, message: "PR 3b 将移除；PR 3a 迁移 ScrcpySessionDriver 后删除")
     internal func markLegacyViewOnlyGeometryInvalidated() {
         stateLock.withLock { state in
+            let now = clock.nowNanoseconds()
             state.legacyPendingControlReady = nil
             state.legacyViewOnlyRestoreGeometry = nil
             state.legacyPendingViewOnlyRotationFrames &+= 1
+            state.requiresFreshFrameForControl = true
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.stateRevision &+= 1
         }
     }
@@ -3269,6 +3296,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         if !state.videoState.isReady
             || state.videoInputFrozen
             || state.requiresFreshFrameForControl
+            || state.legacyPendingViewOnlyRotationFrames > 0
             || state.latestFrame == nil
             || state.latestFrameSessionGeneration != state.session.generation {
             return .failure(.videoNotReady)

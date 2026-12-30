@@ -507,14 +507,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         var next = before
         permitTransform(&next)
 
-        if !before.isViewOnly && !next.videoReady && next.session == before.session
-            && (before.videoReady || permitStateMachine.hasPendingLegacyViewOnlyRotationFrames) {
-            permitStateMachine.freezeVideoInputForGeometryTransition(allowTrustedCancel: endActiveGestureIfTrusted)
-        } else if before.isViewOnly && next.session == before.session {
-            // R6 P0-5 / R7 P0-1：兼容 `ScrcpySessionDriver` 在仅投屏期间收到流中旋转时累计待到达旋转帧数并失效旧几何，
-            // 严禁退出仅投屏后在最新旋转帧到达前借旧竖屏伪帧或中间旋转帧发送错坐标点击。
-            permitStateMachine.markLegacyViewOnlyGeometryInvalidated()
-        } else if next.session.generation > before.session.generation {
+        if next.session.generation > before.session.generation {
             permitStateMachine.cancelActiveGesture(channelTrusted: endActiveGestureIfTrusted, sequence: sequence)
             permitStateMachine.bumpGenerationForLegacyPermitBoxShim()
         } else if before.isInputAuthorized && !next.isInputAuthorized {
@@ -522,6 +515,14 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                 allowTrustedCancel: endActiveGestureIfTrusted,
                 reason: "旧 revokePermitAndDrain 兼容撤权"
             )
+        } else if !before.isViewOnly && !next.videoReady && next.session == before.session {
+            // R8 P0-1：非仅投屏态任何流中旋转通知（含连续旋转已冻结态、及退出仅投屏后尚未恢复首帧态）
+            // 均独立建立新的权威冻结边界与生产时间下界，杜绝漏冻结与中间帧错坐标放行。
+            permitStateMachine.freezeVideoInputForGeometryTransition(allowTrustedCancel: endActiveGestureIfTrusted)
+        } else if before.isViewOnly && next.session == before.session {
+            // R6 P0-5 / R7 P0-1 / R8 P0-2 / P0-3：兼容 `ScrcpySessionDriver` 在仅投屏期间收到流中旋转时累计待到达旋转帧数、
+            // 同步置位新帧门禁并推进生产时间下界，阻断过早元数据抵消计数及恢复/授权旁路。
+            permitStateMachine.markLegacyViewOnlyGeometryInvalidated()
         } else {
             permitStateMachine.cancelActiveGesture(channelTrusted: endActiveGestureIfTrusted, sequence: sequence)
         }
@@ -595,26 +596,17 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         }
     }
 
-    /// 仅对通过旧兼容 `DeviceSession`（`allowsLegacyIntentResolution == true`）且经旧 `InputIntent.init` 构造的意图
-    /// 在首次进入时一次性钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)` 到该意图共享的
-    /// 不可重置归属盒中；即使后续插入数百万条其他意图永不淘汰，彻底阻断跨重建旧实例或撤权重授权重放（R3 P0-3 / R4 P0-1）。
+    /// 仅对通过旧兼容 `DeviceSession`（`allowsLegacyIntentResolution == true`）且尚未升格规范连接域的会话、
+    /// 经旧 `InputIntent.init` 构造的意图在首次进入时于权威单锁内原子采样并一次性钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)`；
+    /// 一旦通过 `attachControlConnection` 挂载规范连接 B，单锁内立即返回 `nil` 永久关闭旧意图自动补齐（R3 P0-3 / R4 P0-1 / R8 P0-4）。
     private func resolveIntentAtEntry(_ intent: InputIntent) -> InputIntent {
         guard allowsLegacyIntentResolution,
               !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence,
-              let ownershipPin = intent.legacyOwnershipPin else {
+              let ownershipPin = intent.legacyOwnershipPin,
+              let candidateBinding = permitStateMachine.legacyIntentResolutionBindingIfAllowed() else {
             return intent
         }
-        let snap = permitStateMachine.snapshot()
-        let fallbackAuth: UInt64 = (snap.authorizationPolicy == .authorizedUntilRevoked)
-            ? snap.authorizationSequence
-            : 0
-        let pinned = ownershipPin.pinOnce(
-            LegacyIntentOwnershipPin.Binding(
-                stateMachineInstanceID: snap.stateMachineInstanceID,
-                connectionEpoch: snap.connectionEpoch,
-                authorizationSequence: fallbackAuth
-            )
-        )
+        let pinned = ownershipPin.pinOnce(candidateBinding)
         return intent.withResolvedLegacyContext(
             stateMachineInstanceID: pinned.stateMachineInstanceID,
             connectionEpoch: pinned.connectionEpoch,
