@@ -185,9 +185,16 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
         let frameID: UInt64
     }
 
+    private struct VerifiedControlBindingScope: Sendable, Equatable {
+        let session: SessionKey
+        let connectionID: UUID
+        let connectionEpoch: UInt64
+    }
+
     private struct PipelineState {
         var lifecycle: IPhoneMirroringLifecycleState = .idle
         var controlMode: IPhoneMirroringControlMode
+        var verifiedControlScope: VerifiedControlBindingScope?
         var minimumValidGeneration: UInt64 = 1
         var hasConnectedOnce: Bool = false
         var revision: UInt64 = 0
@@ -228,11 +235,24 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
         clock: any MonotonicClock = SystemMonotonicClock(),
         initialScreenLockState: ScreenLockState = .defaultUnknown
     ) {
+        // 若声明为已核验控制通道但未绑定有效打开的初始控制连接，立即降级为未核验仅投屏，防止后续挂载的新连接继承旧证明。
+        let effectiveControlMode: IPhoneMirroringControlMode
+        if case .verifiedControlChannel(let route, let profile, _) = controlMode,
+           (initialConnection == nil || initialConnection?.isOpen == false) {
+            effectiveControlMode = .unverifiedControlChannel(
+                route: route,
+                profile: profile,
+                reason: "控制通道尚未绑定已核验连接，保持仅投屏"
+            )
+        } else {
+            effectiveControlMode = controlMode
+        }
+
         let isExplicitViewOnly: Bool
         let bindingRequired: Bool
         let initialCaps: Capabilities
 
-        switch controlMode {
+        switch effectiveControlMode {
         case .noControlChannel(let reason):
             isExplicitViewOnly = true
             bindingRequired = false
@@ -273,8 +293,33 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
             clock: clock,
             initialConnection: initialConnection
         )
+        let initialPermit = createdSession.currentPermitSnapshot
+        let resolvedControlMode: IPhoneMirroringControlMode
+        let verifiedScope: VerifiedControlBindingScope?
+        if case .verifiedControlChannel(let route, let profile, _) = effectiveControlMode {
+            if let boundConnID = initialPermit.activeConnectionID {
+                resolvedControlMode = effectiveControlMode
+                verifiedScope = VerifiedControlBindingScope(
+                    session: initialPermit.session,
+                    connectionID: boundConnID,
+                    connectionEpoch: initialPermit.connectionEpoch
+                )
+            } else {
+                // 若传入连接因被他机占用等原因未能实际挂载至本会话，立即降级为未核验仅投屏。
+                resolvedControlMode = .unverifiedControlChannel(
+                    route: route,
+                    profile: profile,
+                    reason: "控制通道尚未绑定已核验连接，保持仅投屏"
+                )
+                verifiedScope = nil
+            }
+        } else {
+            resolvedControlMode = effectiveControlMode
+            verifiedScope = nil
+        }
+
         let slot = LatestFrameSlot(deviceID: record.id)
-        let initialSessionKey = createdSession.currentSnapshot.session
+        let initialSessionKey = initialPermit.session
         let createdDecoder = VideoToolboxDecoder(
             deviceID: record.id,
             initialSession: initialSessionKey,
@@ -292,7 +337,8 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
         self.pipelineLock = OSAllocatedUnfairLock(
             initialState: PipelineState(
                 lifecycle: .idle,
-                controlMode: controlMode,
+                controlMode: resolvedControlMode,
+                verifiedControlScope: verifiedScope,
                 minimumValidGeneration: initialSessionKey.generation
             )
         )
@@ -374,9 +420,11 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
             return makeBoundSink(for: SessionKey(deviceID: deviceID, generation: 0))
         }
         var mode = prior.controlMode
+        var scope = prior.verifiedControlScope
         let replacing = recovering || prior.hasConnectedOnce || prior.lifecycle.isStopped || prior.lifecycle.isInterrupted
         if replacing, case .verifiedControlChannel(let route, let profile, _) = mode {
             mode = .unverifiedControlChannel(route: route, profile: profile, reason: "换代后需重新核实控制通道")
+            scope = nil
         }
         let boundSession: SessionKey
         if replacing {
@@ -388,11 +436,18 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
         } else {
             boundSession = session.currentSessionKey()
         }
-        applyIndependentControlGate(on: session, for: mode, sessionHasFreshFrame: false)
+        let appliedMode = applyIndependentControlGate(
+            on: session,
+            for: mode,
+            verifiedScope: scope,
+            sessionHasFreshFrame: false
+        )
+        let finalScope = appliedMode.isControlVerified ? scope : nil
 
-        pipelineLock.withLock { [mode] state in
+        pipelineLock.withLock { [appliedMode, finalScope] state in
             state.revision += 1
-            state.controlMode = mode
+            state.controlMode = appliedMode
+            state.verifiedControlScope = finalScope
             state.hasConnectedOnce = true
             state.minimumValidGeneration = max(state.minimumValidGeneration, boundSession.generation)
             state.lifecycle = .awaitingFirstFrame(session: boundSession)
@@ -450,6 +505,7 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
                     reason: "会话中断后需重新核实控制通道，保持仅投屏"
                 )
             }
+            state.verifiedControlScope = nil
             return activeGen
         }
 
@@ -459,7 +515,12 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
         decoder.invalidateSession(throughGeneration: invalidatedGen, clearDisplayedFrame: true)
 
         let currentControlMode = pipelineLock.withLock { $0.controlMode }
-        applyIndependentControlGate(on: session, for: currentControlMode, sessionHasFreshFrame: false)
+        _ = applyIndependentControlGate(
+            on: session,
+            for: currentControlMode,
+            verifiedScope: nil,
+            sessionHasFreshFrame: false
+        )
 
         timeline.record(
             deviceID: deviceID,
@@ -496,6 +557,7 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
                     reason: "投屏已停止，原控制核实已失效"
                 )
             }
+            state.verifiedControlScope = nil
             return activeGen
         }
 
@@ -655,11 +717,22 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
             receivedAtNanoseconds: committed.receivedAtNanoseconds
         )
         guard accepted != nil else { return false }
-        let mode = pipelineLock.withLock { state in
+        let (mode, scope) = pipelineLock.withLock { state -> (IPhoneMirroringControlMode, VerifiedControlBindingScope?) in
             state.lastSyncedFrameKey = syncKey
-            return state.controlMode
+            return (state.controlMode, state.verifiedControlScope)
         }
-        applyIndependentControlGate(on: session, for: mode, sessionHasFreshFrame: true)
+        let updatedMode = applyIndependentControlGate(
+            on: session,
+            for: mode,
+            verifiedScope: scope,
+            sessionHasFreshFrame: true
+        )
+        if !updatedMode.isControlVerified && mode.isControlVerified {
+            pipelineLock.withLock { state in
+                state.controlMode = updatedMode
+                state.verifiedControlScope = nil
+            }
+        }
         return true
     }
 
@@ -765,17 +838,29 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
         return caps
     }
 
+    @discardableResult
     private func applyIndependentControlGate(
         on session: isolated DeviceSession,
         for controlMode: IPhoneMirroringControlMode,
+        verifiedScope: VerifiedControlBindingScope?,
         sessionHasFreshFrame: Bool
-    ) {
+    ) -> IPhoneMirroringControlMode {
+        let permitSnap = session.currentPermitSnapshot
+        let isExplicitlyDisabledOrFaulted: Bool
+        switch permitSnap.controlState {
+        case .disabled, .fault:
+            isExplicitlyDisabledOrFaulted = true
+        case .awaitingBinding, .awaitingAuthorization, .ready:
+            isExplicitlyDisabledOrFaulted = false
+        }
+
         switch controlMode {
         case .noControlChannel:
             // DeviceSession 已处于 isViewOnly == true，控制状态恒为 .disabled 且全部输入在分发层被 .viewOnlyBlocked 阻断。
-            break
+            return controlMode
 
         case .unverifiedControlChannel(let route, let profile, let reason):
+            guard !isExplicitlyDisabledOrFaulted else { return controlMode }
             var caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: false)
             let blocked = CapabilityState.unavailable(reason: reason)
             caps.tap = blocked
@@ -792,35 +877,87 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
                 capabilities: caps,
                 controlState: .awaitingBinding(reason: reason)
             )
+            return controlMode
 
         case .verifiedControlChannel(let route, let profile, let proof):
-            guard proof.isValid(at: clock.nowNanoseconds()) else {
-                var caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: false)
-                caps.video = sessionHasFreshFrame ? .available : .unavailable(reason: "等待视频流")
-                caps.capture = sessionHasFreshFrame ? .available : .unavailable(reason: "尚未收到画面")
-                _ = session.disableControl(
-                    reason: "同机核对证明已过期，保持仅投屏",
-                    capabilities: caps,
-                    controlState: .awaitingBinding(reason: "同机核对证明已过期，保持仅投屏")
+            // P0-3：同机证明严格绑定核验时固定的 (session, connectionID, connectionEpoch)，
+            // 连接缺失或已被替换为新连接时立即降级为未核验，绝不将旧证明安装到未核验的新连接。
+            guard let scope = verifiedScope,
+                  let activeConnID = permitSnap.activeConnectionID,
+                  scope.session == permitSnap.session,
+                  scope.connectionID == activeConnID,
+                  scope.connectionEpoch == permitSnap.connectionEpoch else {
+                let reason = "控制连接已变更或未绑定，需重新完成同机核对"
+                let downgraded = IPhoneMirroringControlMode.unverifiedControlChannel(
+                    route: route,
+                    profile: profile,
+                    reason: reason
                 )
-                return
-            }
-            let caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: true)
-            if sessionHasFreshFrame {
-                let permitSnap = session.currentPermitSnapshot
-                guard permitSnap.activeConnectionID != nil else { return }
-                if session.setBindingProof(
-                    proof,
-                    expectedSession: permitSnap.session,
-                    expectedConnectionEpoch: permitSnap.connectionEpoch
-                ) {
-                    _ = session.enableControl(
+                if !isExplicitlyDisabledOrFaulted {
+                    var caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: false)
+                    let blocked = CapabilityState.unavailable(reason: reason)
+                    caps.tap = blocked
+                    caps.drag = blocked
+                    caps.hold = blocked
+                    caps.home = blocked
+                    caps.back = blocked
+                    caps.keyboard = blocked
+                    caps.text = blocked
+                    caps.video = sessionHasFreshFrame ? .available : .unavailable(reason: "等待视频流")
+                    caps.capture = sessionHasFreshFrame ? .available : .unavailable(reason: "尚未收到画面")
+                    _ = session.disableControl(
+                        reason: reason,
                         capabilities: caps,
-                        expectedSession: permitSnap.session,
-                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                        controlState: .awaitingBinding(reason: reason)
                     )
                 }
+                return downgraded
             }
+
+            guard proof.isValid(at: clock.nowNanoseconds()) else {
+                let reason = "同机核对证明已过期，保持仅投屏"
+                let downgraded = IPhoneMirroringControlMode.unverifiedControlChannel(
+                    route: route,
+                    profile: profile,
+                    reason: reason
+                )
+                if !isExplicitlyDisabledOrFaulted {
+                    var caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: false)
+                    caps.video = sessionHasFreshFrame ? .available : .unavailable(reason: "等待视频流")
+                    caps.capture = sessionHasFreshFrame ? .available : .unavailable(reason: "尚未收到画面")
+                    _ = session.disableControl(
+                        reason: reason,
+                        capabilities: caps,
+                        controlState: .awaitingBinding(reason: reason)
+                    )
+                }
+                return downgraded
+            }
+
+            // P1-2：仅在等待首帧/等待绑定（.awaitingBinding）路径经 expectedStateRevision + requireAwaitingBinding 启控，
+            // 普通后续帧严禁提升控制权限或覆盖显式 disableControl()。
+            if sessionHasFreshFrame, case .awaitingBinding = permitSnap.controlState {
+                let caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: true)
+                if session.setBindingProof(
+                    proof,
+                    expectedSession: scope.session,
+                    expectedConnectionEpoch: scope.connectionEpoch
+                ) {
+                    let afterProofSnap = session.currentPermitSnapshot
+                    if afterProofSnap.session == scope.session,
+                       afterProofSnap.connectionEpoch == scope.connectionEpoch,
+                       case .awaitingBinding = afterProofSnap.controlState {
+                        _ = session.enableControl(
+                            capabilities: caps,
+                            expectedSession: scope.session,
+                            expectedConnectionEpoch: scope.connectionEpoch,
+                            expectedStateRevision: afterProofSnap.stateRevision,
+                            requireAwaitingBinding: true
+                        )
+                    }
+                }
+            }
+            return controlMode
         }
     }
 }

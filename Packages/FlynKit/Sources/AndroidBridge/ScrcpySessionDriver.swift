@@ -480,6 +480,18 @@ public actor ScrcpySessionDriver {
     private var activeRunID: UUID?
     private var metadataSyncContinuation: AsyncStream<GeometryMetadataUpdate>.Continuation?
     private var metadataSyncTask: Task<Void, Never>?
+    /// 仅当由 `ScrcpySessionDriver.setViewOnly(true)` 从健康且已授权控制态主动摘除时记录原操作者；
+    /// 一旦发生显式禁控、撤权、锁屏污染、写入故障或外部断连即清零并永久退役当前底层 `controlFD`。
+    private var cleanViewOnlyDetachOwner: InputOwner?
+    private var detachedCleanlyForPendingViewOnly: Bool = false
+    private var controlChannelPermanentlyRetired: Bool = false
+
+    private struct PendingViewOnlyResume: Sendable {
+        let session: SessionKey
+        let connectionEpoch: UInt64
+        let expectedAuthSequence: UInt64
+        let ownerToRestore: InputOwner?
+    }
 
     private struct GeometryMetadataUpdate: Sendable {
         let session: SessionKey
@@ -487,6 +499,7 @@ public actor ScrcpySessionDriver {
         let sourceSize: PixelSize
         let orientation: VideoOrientation
         let activeCrop: NormalizedRect
+        let expectedFreezeEpoch: UInt64?
         let receivedAtNanoseconds: UInt64?
     }
 
@@ -494,10 +507,13 @@ public actor ScrcpySessionDriver {
         var expectedStreamSize: PixelSize?
         var lastSyncedSize: PixelSize?
         var nextMetadataFrameID: UInt64 = 1
+        var requiredFreezeEpoch: UInt64 = 0
+        var acceptFramesOnlyAfterEpochReady: Bool = false
     }
 
     private let activeStreamSessionLock: OSAllocatedUnfairLock<(runID: UUID?, sessionKey: SessionKey)>
     private let geometrySyncLock = OSAllocatedUnfairLock<GeometrySyncState>(initialState: GeometrySyncState())
+    private let pendingViewOnlyResumeLock = OSAllocatedUnfairLock<PendingViewOnlyResume?>(initialState: nil)
     private let videoIOQueue: DispatchQueue
     private let controlDrainQueue: DispatchQueue
 
@@ -682,6 +698,7 @@ public actor ScrcpySessionDriver {
             self.videoFD = vFD
             try ensureStillActive(runID: runID)
 
+            var initialControlBinding: (session: SessionKey, epoch: UInt64, connectionID: UUID, authSequence: UInt64)?
             var cFD: Int32 = -1
             if !isViewOnly {
                 cFD = try await acceptOnBackground(listener: loopbackListener, timeout: acceptTimeout)
@@ -689,7 +706,19 @@ public actor ScrcpySessionDriver {
                 try ensureStillActive(runID: runID)
                 if !session.currentSnapshot.isViewOnly {
                     let conn = ScrcpyControlConnection(fileDescriptor: cFD)
-                    _ = session.attachControlConnection(conn)
+                    if let epoch = session.attachControlConnection(conn) {
+                        let attachedSnap = session.currentPermitSnapshot
+                        if attachedSnap.activeConnectionID == conn.connectionID,
+                           attachedSnap.connectionEpoch == epoch,
+                           attachedSnap.isInputAuthorized {
+                            initialControlBinding = (
+                                session: attachedSnap.session,
+                                epoch: epoch,
+                                connectionID: conn.connectionID,
+                                authSequence: attachedSnap.authorizationSequence
+                            )
+                        }
+                    }
                 }
                 controlLoopStarted = true
                 startControlDrainLoop(fd: cFD, runID: runID)
@@ -714,43 +743,53 @@ public actor ScrcpySessionDriver {
                 try ensureStillActive(runID: runID)
             }
 
-            // 同步首帧元数据到 DeviceSession（frameID 从 1 开始，后续旋转或分辨率变化严格单调递增）。
-            // 若首部刚到达后视频流已中断或已收到流中旋转事件，绝不覆写新几何或再次开放控制态。
+            // 同步首帧元数据到 DeviceSession（frameID 从 1 开始，携带 expectedFreezeEpoch: 0，防止流中旋转后旧流头解冻）。
             let activeKey = activeStreamSessionLock.withLock { $0.sessionKey }
             if !isStopped && !hasHandledUnexpectedInterruption && activeRunID == runID,
-               geometrySyncLock.withLock({ $0.expectedStreamSize == header.initialSize }) {
+               geometrySyncLock.withLock({ $0.expectedStreamSize == header.initialSize && !$0.acceptFramesOnlyAfterEpochReady && $0.requiredFreezeEpoch == 0 }) {
                 _ = await session.acceptFrameMetadata(
                     session: activeKey,
                     frameID: 1,
                     sourceSize: header.initialSize,
                     orientation: .portrait0,
+                    expectedFreezeEpoch: 0,
                     receivedAtNanoseconds: headerReceivedAt
                 )
             }
-            if !isViewOnly && !session.currentSnapshot.isViewOnly && desiredViewOnly != true && !isStopped && !hasHandledUnexpectedInterruption && activeRunID == runID {
-                if cFD >= 0 && session.currentPermitSnapshot.activeConnectionID == nil {
-                    let conn = ScrcpyControlConnection(fileDescriptor: cFD)
-                    _ = session.attachControlConnection(conn)
-                }
-                let permitSnap = session.currentPermitSnapshot
-                if permitSnap.session == activeKey, permitSnap.activeConnectionID != nil {
-                    _ = await session.enableControl(
+            // 启动阶段仅在初始挂载的连接、会话代次与初始授权序号均未被外部禁控/撤权/断连改写时才启用控制，
+            // 严禁在启动路径上重新采样撤权后的授权序号或覆盖显式 disableControl / revokeInputAuthorization。
+            if !isViewOnly && !session.currentSnapshot.isViewOnly && desiredViewOnly != true && !isStopped && !hasHandledUnexpectedInterruption && activeRunID == runID,
+               let bound = initialControlBinding {
+                let preEnableSnap = session.currentPermitSnapshot
+                if preEnableSnap.session == activeKey,
+                   preEnableSnap.session == bound.session,
+                   preEnableSnap.connectionEpoch == bound.epoch,
+                   preEnableSnap.activeConnectionID == bound.connectionID,
+                   preEnableSnap.authorizationSequence == bound.authSequence,
+                   preEnableSnap.isInputAuthorized {
+                    let enabled = await session.enableControl(
                         capabilities: Self.androidControlCapabilities(),
-                        expectedSession: activeKey,
-                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                        expectedSession: bound.session,
+                        expectedConnectionEpoch: bound.epoch,
+                        expectedStateRevision: preEnableSnap.stateRevision
                     )
-                    let afterEnable = session.currentPermitSnapshot
-                    if afterEnable.session == activeKey,
-                       afterEnable.connectionEpoch == permitSnap.connectionEpoch,
-                       afterEnable.controlState.isReady,
-                       !afterEnable.isInputAuthorized,
-                       afterEnable.screenLockState.allowsRegularInput {
-                        _ = await session.grantInputAuthorization(
-                            owner: afterEnable.activeOwner ?? .localUser,
-                            expectedSession: afterEnable.session,
-                            expectedConnectionEpoch: afterEnable.connectionEpoch,
-                            expectedAuthorizationSequence: afterEnable.authorizationSequence
-                        )
+                    if enabled {
+                        let afterEnableSnap = session.currentPermitSnapshot
+                        if afterEnableSnap.session == bound.session,
+                           afterEnableSnap.connectionEpoch == bound.epoch,
+                           afterEnableSnap.authorizationSequence == bound.authSequence,
+                           afterEnableSnap.isInputAuthorized,
+                           case .awaitingBinding = afterEnableSnap.controlState {
+                            // 启动窗口内若发生流中旋转导致控制暂处于 .awaitingBinding，仅登记不带重新授权的启控票据（ownerToRestore: nil）。
+                            pendingViewOnlyResumeLock.withLock {
+                                $0 = PendingViewOnlyResume(
+                                    session: bound.session,
+                                    connectionEpoch: bound.epoch,
+                                    expectedAuthSequence: bound.authSequence,
+                                    ownerToRestore: nil
+                                )
+                            }
+                        }
                     }
                 }
                 if isStopped || hasHandledUnexpectedInterruption || activeRunID != runID || session.currentSnapshot.isViewOnly || desiredViewOnly == true {
@@ -783,11 +822,59 @@ public actor ScrcpySessionDriver {
         }
     }
 
+    /// 在进入仅投屏前同步核对当前控制通道健康状态并摘除连接：
+    /// 仅当连接仍处于健康可写、控制已就绪且保持授权（或处于健康仅投屏等待首帧的同一恢复票据）时记录可恢复操作者；
+    /// 若此前已被锁屏污染、写入故障、显式禁控或显式撤权关闭，永久退役底层 `controlFD` 并清除恢复资格。
+    private func detachForViewOnlyPreservingQualificationIfHealthy(reason: String) {
+        if detachedCleanlyForPendingViewOnly {
+            if session.currentPermitSnapshot.activeConnectionID != nil {
+                session.detachControlConnection(allowTrustedCancel: false, reason: reason)
+            }
+            return
+        }
+        let preSnap = session.currentPermitSnapshot
+        let previousPending = pendingViewOnlyResumeLock.withLock { pending -> PendingViewOnlyResume? in
+            let current = pending
+            pending = nil
+            return current
+        }
+
+        if !controlChannelPermanentlyRetired && !preSnap.isViewOnly {
+            if preSnap.activeConnectionID != nil,
+               preSnap.controlState.isReady,
+               preSnap.isInputAuthorized,
+               let owner = preSnap.activeOwner {
+                cleanViewOnlyDetachOwner = owner
+                detachedCleanlyForPendingViewOnly = true
+            } else if let previousPending,
+                      preSnap.activeConnectionID != nil,
+                      preSnap.session == previousPending.session,
+                      preSnap.connectionEpoch == previousPending.connectionEpoch,
+                      preSnap.authorizationSequence == previousPending.expectedAuthSequence,
+                      case .awaitingBinding = preSnap.controlState,
+                      let owner = previousPending.ownerToRestore ?? preSnap.activeOwner {
+                cleanViewOnlyDetachOwner = owner
+                detachedCleanlyForPendingViewOnly = true
+            } else {
+                cleanViewOnlyDetachOwner = nil
+                if preSnap.activeConnectionID == nil && isHeaderDelivered && controlFD >= 0 {
+                    // 控制连接已因锁屏污染、写入失败或外部摘除而关闭，严禁再把同一底层 FD 包装为新连接。
+                    controlChannelPermanentlyRetired = true
+                }
+            }
+        }
+
+        if preSnap.activeConnectionID != nil {
+            session.detachControlConnection(allowTrustedCancel: false, reason: reason)
+        }
+    }
+
     /// 切换仅投屏（单飞行串行合并，彻底消除跨 Actor 乱序、代次倒退、视频流冻屏及过渡窗口吞断流）。
-    /// 切回可控态时挂载全新的不可重绑定 `ScrcpyControlConnection`，并严格遵循“新连接必须先核对新画面，再受护栏启控与授权”不变量。
+    /// 切回可控态时仅对健康仅投屏暂停通道挂载全新 `ScrcpyControlConnection`，并钉死恢复票据的 `expectedAuthSequence`，
+    /// 严禁覆盖显式禁控/撤权或复活因锁屏污染/写入故障关闭的底层 FD。
     public func setViewOnly(_ viewOnly: Bool) async {
-        if viewOnly && session.currentPermitSnapshot.activeConnectionID != nil {
-            session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
+        if viewOnly {
+            detachForViewOnlyPreservingQualificationIfHealthy(reason: "仅投屏模式已关闭控制")
         }
         desiredViewOnly = viewOnly
 
@@ -811,16 +898,22 @@ public actor ScrcpySessionDriver {
         while let target = desiredViewOnly {
             desiredViewOnly = nil
             let runIDBefore = activeRunID
-            if target && session.currentPermitSnapshot.activeConnectionID != nil {
-                session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
+            if target {
+                detachForViewOnlyPreservingQualificationIfHealthy(reason: "仅投屏模式已关闭控制")
             }
             await session.setViewOnly(target)
+            if target {
+                detachedCleanlyForPendingViewOnly = false
+            }
             let updatedKey = await session.currentSessionKey()
 
             // 若本轮挂起窗口内发生了视频断流或服务端退出，在此补做会话失效，绝不吞掉断流保护。
             if let pendingReason = pendingInterruptionReason {
                 pendingInterruptionReason = nil
                 desiredViewOnly = nil
+                cleanViewOnlyDetachOwner = nil
+                controlChannelPermanentlyRetired = true
+                pendingViewOnlyResumeLock.withLock { $0 = nil }
                 if session.currentPermitSnapshot.activeConnectionID != nil {
                     session.detachControlConnection(allowTrustedCancel: false, reason: pendingReason)
                 }
@@ -857,9 +950,12 @@ public actor ScrcpySessionDriver {
             }
             if generationAdvanced {
                 decoder.adoptSessionKey(updatedKey)
+                let currentFreezeEpoch = session.currentPermitSnapshot.geometryFreezeEpoch
                 geometrySyncLock.withLock { state in
                     state.lastSyncedSize = nil
                     state.nextMetadataFrameID = 1
+                    state.requiredFreezeEpoch = currentFreezeEpoch
+                    state.acceptFramesOnlyAfterEpochReady = false
                 }
             }
 
@@ -873,34 +969,61 @@ public actor ScrcpySessionDriver {
                 }
             } else if controlFD >= 0 && isHeaderDelivered {
                 if session.currentPermitSnapshot.activeConnectionID == nil {
+                    guard !controlChannelPermanentlyRetired, let resumeOwner = cleanViewOnlyDetachOwner else {
+                        // 底层通道曾因锁屏污染、写入故障、显式禁控或显式撤权关闭/丧失恢复资格，永久退役该控制通道。
+                        controlChannelPermanentlyRetired = true
+                        cleanViewOnlyDetachOwner = nil
+                        pendingViewOnlyResumeLock.withLock { $0 = nil }
+                        continue
+                    }
+                    cleanViewOnlyDetachOwner = nil
+                    detachedCleanlyForPendingViewOnly = false
                     let freshConn = ScrcpyControlConnection(fileDescriptor: controlFD)
                     if let newEpoch = session.attachControlConnection(freshConn) {
+                        let postAttachSnap = session.currentPermitSnapshot
                         geometrySyncLock.withLock { state in
                             state.lastSyncedSize = nil
                         }
-                        _ = await session.enableControl(
+                        let enabled = await session.enableControl(
                             capabilities: Self.androidControlCapabilities(),
                             expectedSession: updatedKey,
-                            expectedConnectionEpoch: newEpoch
+                            expectedConnectionEpoch: newEpoch,
+                            expectedStateRevision: postAttachSnap.stateRevision
                         )
-                        let afterEnable = session.currentPermitSnapshot
-                        if afterEnable.session == updatedKey,
-                           afterEnable.connectionEpoch == newEpoch,
-                           afterEnable.controlState.isReady,
-                           !afterEnable.isInputAuthorized,
-                           afterEnable.screenLockState.allowsRegularInput {
-                            _ = await session.grantInputAuthorization(
-                                owner: afterEnable.activeOwner ?? .localUser,
-                                expectedSession: afterEnable.session,
-                                expectedConnectionEpoch: afterEnable.connectionEpoch,
-                                expectedAuthorizationSequence: afterEnable.authorizationSequence
-                            )
+                        if enabled {
+                            let postEnableSnap = session.currentPermitSnapshot
+                            if postEnableSnap.session == updatedKey,
+                               postEnableSnap.connectionEpoch == newEpoch,
+                               postEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence {
+                                if postEnableSnap.controlState.isReady,
+                                   !postEnableSnap.isInputAuthorized,
+                                   postEnableSnap.screenLockState.allowsRegularInput {
+                                    _ = await session.grantInputAuthorization(
+                                        owner: resumeOwner,
+                                        expectedSession: updatedKey,
+                                        expectedConnectionEpoch: newEpoch,
+                                        expectedAuthorizationSequence: postAttachSnap.authorizationSequence
+                                    )
+                                } else if case .awaitingBinding = postEnableSnap.controlState {
+                                    pendingViewOnlyResumeLock.withLock {
+                                        $0 = PendingViewOnlyResume(
+                                            session: updatedKey,
+                                            connectionEpoch: newEpoch,
+                                            expectedAuthSequence: postAttachSnap.authorizationSequence,
+                                            ownerToRestore: resumeOwner
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if let pendingReason = pendingInterruptionReason {
                     pendingInterruptionReason = nil
                     desiredViewOnly = nil
+                    cleanViewOnlyDetachOwner = nil
+                    controlChannelPermanentlyRetired = true
+                    pendingViewOnlyResumeLock.withLock { $0 = nil }
                     if session.currentPermitSnapshot.activeConnectionID != nil {
                         session.detachControlConnection(allowTrustedCancel: false, reason: pendingReason)
                     }
@@ -915,6 +1038,7 @@ public actor ScrcpySessionDriver {
                     return
                 }
                 if isStopped || hasHandledUnexpectedInterruption || activeRunID != runID || session.currentSnapshot.isViewOnly || desiredViewOnly == true {
+                    pendingViewOnlyResumeLock.withLock { $0 = nil }
                     if session.currentPermitSnapshot.activeConnectionID != nil {
                         session.detachControlConnection(allowTrustedCancel: false, reason: "会话状态已变更")
                     }
@@ -932,6 +1056,10 @@ public actor ScrcpySessionDriver {
         isHeaderDelivered = false
         desiredViewOnly = nil
         pendingInterruptionReason = nil
+        cleanViewOnlyDetachOwner = nil
+        detachedCleanlyForPendingViewOnly = false
+        controlChannelPermanentlyRetired = true
+        pendingViewOnlyResumeLock.withLock { $0 = nil }
         activeRunID = nil
         activeStreamSessionLock.withLock { state in
             state.runID = nil
@@ -1049,6 +1177,7 @@ public actor ScrcpySessionDriver {
         let queue = self.videoIOQueue
         let streamSessionLock = self.activeStreamSessionLock
         let geometrySyncLock = self.geometrySyncLock
+        let pendingResumeLock = self.pendingViewOnlyResumeLock
 
         // 单一 FIFO 通道串行向 DeviceSession 投递几何变化，消除流中旋转时 Task 乱序导致旧尺寸倒灌的竞态。
         metadataSyncContinuation?.finish()
@@ -1064,10 +1193,11 @@ public actor ScrcpySessionDriver {
                     sourceSize: update.sourceSize,
                     orientation: update.orientation,
                     activeCrop: update.activeCrop,
+                    expectedFreezeEpoch: update.expectedFreezeEpoch,
                     receivedAtNanoseconds: update.receivedAtNanoseconds
                 )
                 guard accepted != nil else {
-                    // 若该帧因早于重连/冻结时间戳下界被内核拒收，清除去重缓存确保后续真实新帧继续同步。
+                    // 若该帧因早于重连/冻结时间戳下界或旧冻结代次被内核拒收，清除去重缓存确保后续真实新帧继续同步。
                     geometrySyncLock.withLock { state in
                         if state.lastSyncedSize == update.sourceSize {
                             state.lastSyncedSize = nil
@@ -1075,51 +1205,75 @@ public actor ScrcpySessionDriver {
                     }
                     continue
                 }
-                // 若此前处于“重连/退出仅投屏后等待当前会话新画面”（.awaitingBinding），新画面核对通过后
-                // 使用带 expectedStateRevision + requireAwaitingBinding 的规范受护栏入口恢复控制，绝不覆盖显式禁控。
+                // 仅消费本次健康仅投屏恢复预先钉死的单次票据（严格校验 session / connectionEpoch / expectedAuthSequence），
+                // 绝不重新采样撤权后的新序号，也绝不覆盖显式 disableControl / revokeInputAuthorization。
+                guard let pending = pendingResumeLock.withLock({ $0 }) else { continue }
                 let snap = sessionRef.currentPermitSnapshot
-                if !snap.isViewOnly,
-                   snap.session == update.session,
-                   snap.activeConnectionID != nil,
-                   snap.videoState.isReady,
-                   !snap.requiresFreshFrameForControl,
-                   !snap.videoInputFrozen,
-                   case .awaitingBinding = snap.controlState {
-                    let enabled = await sessionRef.enableControl(
-                        capabilities: nil,
-                        expectedSession: snap.session,
-                        expectedConnectionEpoch: snap.connectionEpoch,
-                        expectedStateRevision: snap.stateRevision,
-                        requireAwaitingBinding: true
-                    )
-                    if enabled {
-                        let afterEnable = sessionRef.currentPermitSnapshot
-                        if afterEnable.session == snap.session,
-                           afterEnable.connectionEpoch == snap.connectionEpoch,
-                           afterEnable.controlState.isReady,
-                           !afterEnable.isInputAuthorized,
-                           afterEnable.screenLockState.allowsRegularInput {
-                            _ = await sessionRef.grantInputAuthorization(
-                                owner: afterEnable.activeOwner ?? .localUser,
-                                expectedSession: afterEnable.session,
-                                expectedConnectionEpoch: afterEnable.connectionEpoch,
-                                expectedAuthorizationSequence: afterEnable.authorizationSequence
-                            )
+                guard snap.session == pending.session,
+                      snap.connectionEpoch == pending.connectionEpoch,
+                      snap.authorizationSequence == pending.expectedAuthSequence,
+                      !snap.isViewOnly,
+                      snap.activeConnectionID != nil,
+                      snap.videoState.isReady,
+                      !snap.requiresFreshFrameForControl,
+                      !snap.videoInputFrozen,
+                      case .awaitingBinding = snap.controlState else {
+                    if snap.session != pending.session
+                        || snap.connectionEpoch != pending.connectionEpoch
+                        || snap.authorizationSequence != pending.expectedAuthSequence
+                        || !snap.controlState.isReady && {
+                            if case .awaitingBinding = snap.controlState { return false }
+                            return true
+                        }() {
+                        pendingResumeLock.withLock { current in
+                            if current?.connectionEpoch == pending.connectionEpoch {
+                                current = nil
+                            }
                         }
+                    }
+                    continue
+                }
+
+                let enabled = await sessionRef.enableControl(
+                    capabilities: nil,
+                    expectedSession: pending.session,
+                    expectedConnectionEpoch: pending.connectionEpoch,
+                    expectedStateRevision: snap.stateRevision,
+                    requireAwaitingBinding: true
+                )
+                pendingResumeLock.withLock { current in
+                    if current?.connectionEpoch == pending.connectionEpoch {
+                        current = nil
+                    }
+                }
+                if enabled, let ownerToRestore = pending.ownerToRestore {
+                    let afterEnable = sessionRef.currentPermitSnapshot
+                    if afterEnable.session == pending.session,
+                       afterEnable.connectionEpoch == pending.connectionEpoch,
+                       afterEnable.controlState.isReady,
+                       !afterEnable.isInputAuthorized,
+                       afterEnable.screenLockState.allowsRegularInput {
+                        _ = await sessionRef.grantInputAuthorization(
+                            owner: ownerToRestore,
+                            expectedSession: pending.session,
+                            expectedConnectionEpoch: pending.connectionEpoch,
+                            expectedAuthorizationSequence: pending.expectedAuthSequence
+                        )
                     }
                 }
             }
         }
 
         // VideoToolbox 解出真实目标尺寸的新帧时才向 DeviceSession 开放新几何与输入：
-        // - 拒绝与最新 .sessionSizeChanged 尺寸不符的旋转前在途旧帧；
-        // - 旋转过渡期间输入已在 DevicePermitStateMachine 单锁内同步冻结，直到新方向帧真正解码进入 LatestFrameSlot 才恢复。
+        // - 旋转过渡期先置 acceptFramesOnlyAfterEpochReady = true 阻断排队旧帧，再冻结并排空解码器；
+        // - 携带 expectedFreezeEpoch 提交元数据，确保连续旋转与同尺寸回转期间任何在途历史帧均由内核原子拒收。
         slotRef.setOnFrameAvailable { snapshot in
             let streamState = streamSessionLock.withLock { $0 }
             guard streamState.runID == runID, streamState.sessionKey == snapshot.session else { return }
             let permitSnap = sessionRef.currentPermitSnapshot
             let awaitingFreshFrame = permitSnap.requiresFreshFrameForControl || permitSnap.videoInputFrozen
-            let assignedFrameID: UInt64? = geometrySyncLock.withLock { state in
+            let claimed: (frameID: UInt64, freezeEpoch: UInt64)? = geometrySyncLock.withLock { state in
+                guard !state.acceptFramesOnlyAfterEpochReady else { return nil }
                 if let expected = state.expectedStreamSize, snapshot.sourceSize != expected {
                     return nil
                 }
@@ -1129,16 +1283,17 @@ public actor ScrcpySessionDriver {
                 state.lastSyncedSize = snapshot.sourceSize
                 let assigned = state.nextMetadataFrameID
                 state.nextMetadataFrameID = assigned &+ 1
-                return assigned
+                return (assigned, state.requiredFreezeEpoch)
             }
-            if let assignedFrameID {
+            if let claimed {
                 metadataContinuation.yield(
                     GeometryMetadataUpdate(
                         session: snapshot.session,
-                        frameID: assignedFrameID,
+                        frameID: claimed.frameID,
                         sourceSize: snapshot.sourceSize,
                         orientation: snapshot.orientation,
                         activeCrop: snapshot.activeCrop,
+                        expectedFreezeEpoch: claimed.freezeEpoch,
                         receivedAtNanoseconds: snapshot.receivedAtNanoseconds
                     )
                 )
@@ -1187,10 +1342,13 @@ public actor ScrcpySessionDriver {
                                 case .header(let header):
                                     headerDelivered = true
                                     let headerAt = clockRef.nowNanoseconds()
+                                    let initialFreezeEpoch = sessionRef.currentPermitSnapshot.geometryFreezeEpoch
                                     geometrySyncLock.withLock { state in
                                         state.expectedStreamSize = header.initialSize
                                         state.lastSyncedSize = header.initialSize
                                         state.nextMetadataFrameID = 2
+                                        state.requiredFreezeEpoch = initialFreezeEpoch
+                                        state.acceptFramesOnlyAfterEpochReady = false
                                     }
                                     if let pending = headerContLock.withLock({ c -> CheckedContinuation<(ScrcpyStreamHeader, UInt64), Error>? in
                                         let prev = c; c = nil; return prev
@@ -1201,17 +1359,26 @@ public actor ScrcpySessionDriver {
                                     let latestState = streamSessionLock.withLock { $0 }
                                     guard latestState.runID == runID else { continue }
                                     let expectedKey = latestState.sessionKey
-                                    // 流中旋转/尺寸变化：
-                                    // 1) 在 DevicePermitStateMachine 单锁内同步冻结输入并推进冻结代次与时间戳下界，按可信策略结束在途旧方向手势；
-                                    // 2) 通知解码器等待新方向关键帧；
-                                    // 3) 仅投屏模式同步更新元数据尺寸供界面布局；有控模式等待新方向帧真正解码进入 LatestFrameSlot 后由 onFrameAvailable 开放新坐标系。
+                                    // 流中旋转/尺寸变化（严格屏障顺序，消除排队旧方向帧解冻竞态）：
+                                    // 1) 先在 geometrySyncLock 中立起屏障并更新 expectedStreamSize = newSize，拦截解码器排空期弹出的旧帧；
+                                    // 2) 在 DevicePermitStateMachine 单锁内同步冻结输入并推进 geometryFreezeEpoch 与时间戳下界；
+                                    // 3) 同步排空/重置 VideoToolbox 解码器丢弃全部旋转前排队帧；
+                                    // 4) 排空完成后才写入新的 requiredFreezeEpoch 并解除屏障，之后解码的新方向帧携带该冻结纪元入队。
                                     let isViewOnlyNow = sessionRef.currentSnapshot.isViewOnly
+                                    geometrySyncLock.withLock { state in
+                                        state.expectedStreamSize = newSize
+                                        state.lastSyncedSize = nil
+                                        state.acceptFramesOnlyAfterEpochReady = true
+                                    }
                                     sessionRef.freezeVideoInputForGeometryTransition(allowTrustedCancel: true)
+                                    let newFreezeEpoch = sessionRef.currentPermitSnapshot.geometryFreezeEpoch
                                     decoderRef.markStreamInterrupted()
                                     if isViewOnlyNow {
                                         let assignedFrameID = geometrySyncLock.withLock { state -> UInt64 in
                                             state.expectedStreamSize = newSize
                                             state.lastSyncedSize = newSize
+                                            state.requiredFreezeEpoch = newFreezeEpoch
+                                            state.acceptFramesOnlyAfterEpochReady = false
                                             let assigned = state.nextMetadataFrameID
                                             state.nextMetadataFrameID = assigned &+ 1
                                             return assigned
@@ -1223,6 +1390,7 @@ public actor ScrcpySessionDriver {
                                                 sourceSize: newSize,
                                                 orientation: .portrait0,
                                                 activeCrop: .full,
+                                                expectedFreezeEpoch: newFreezeEpoch,
                                                 receivedAtNanoseconds: clockRef.nowNanoseconds()
                                             )
                                         )
@@ -1230,6 +1398,8 @@ public actor ScrcpySessionDriver {
                                         geometrySyncLock.withLock { state in
                                             state.expectedStreamSize = newSize
                                             state.lastSyncedSize = nil
+                                            state.requiredFreezeEpoch = newFreezeEpoch
+                                            state.acceptFramesOnlyAfterEpochReady = false
                                         }
                                     }
                                 case .unit(let unit):
@@ -1322,6 +1492,10 @@ public actor ScrcpySessionDriver {
         guard !isStopped, activeRunID == runID, !hasHandledUnexpectedInterruption else { return }
         hasHandledUnexpectedInterruption = true
         isHeaderDelivered = false
+        cleanViewOnlyDetachOwner = nil
+        detachedCleanlyForPendingViewOnly = false
+        controlChannelPermanentlyRetired = true
+        pendingViewOnlyResumeLock.withLock { $0 = nil }
         session.detachControlConnection(allowTrustedCancel: false, reason: reason)
         decoder.markStreamInterrupted()
 

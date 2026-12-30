@@ -183,12 +183,12 @@ final class PrivateUnixVideoServer: @unchecked Sendable {
     private let ioQueue: DispatchQueue
     private let stateLock = OSAllocatedUnfairLock(initialState: (listenFD: Int32(-1), clientFD: Int32(-1), stopped: false))
     private let onPacket: @Sendable (CoreDeviceVideoFramePacket) -> Void
-    private let onError: @Sendable (String) -> Void
+    private let onStreamInterrupted: @Sendable (String) -> Void
 
     init(
         deviceID: UUID,
         onPacket: @escaping @Sendable (CoreDeviceVideoFramePacket) -> Void,
-        onError: @escaping @Sendable (String) -> Void
+        onStreamInterrupted: @escaping @Sendable (String) -> Void
     ) throws {
         // AF_UNIX 路径最大约 104 字节，使用短临时目录名避免 sun_path 截断。
         let shortID = String(deviceID.uuidString.prefix(8)).lowercased()
@@ -253,7 +253,7 @@ final class PrivateUnixVideoServer: @unchecked Sendable {
         self.socketPath = path
         self.ioQueue = DispatchQueue(label: "com.flyn.applebridge.videoio.\(shortID)", qos: .userInteractive)
         self.onPacket = onPacket
-        self.onError = onError
+        self.onStreamInterrupted = onStreamInterrupted
         self.stateLock.withLock { $0.listenFD = fd }
     }
 
@@ -301,7 +301,7 @@ final class PrivateUnixVideoServer: @unchecked Sendable {
         guard clientFD >= 0 else {
             let isStopped = stateLock.withLock { $0.stopped }
             if !isStopped {
-                onError("视频通道 accept 失败 (errno=\(errno))")
+                onStreamInterrupted("视频通道 accept 失败 (errno=\(errno))")
             }
             return
         }
@@ -318,6 +318,7 @@ final class PrivateUnixVideoServer: @unchecked Sendable {
 
         var demuxer = CoreDeviceVideoStreamDemuxer()
         var readBuffer = [UInt8](repeating: 0, count: 65536)
+        var interruptionReason: String?
 
         while true {
             let bytesRead = readBuffer.withUnsafeMutableBytes { buf in
@@ -331,17 +332,26 @@ final class PrivateUnixVideoServer: @unchecked Sendable {
                         onPacket(packet)
                     }
                 } catch {
-                    onError("视频帧解析失败：\(error)")
+                    interruptionReason = "iPhone 视频帧解析失败：\(error)"
                     break
                 }
             } else if bytesRead == 0 {
+                let isStopped = stateLock.withLock { $0.stopped }
+                if !isStopped {
+                    do {
+                        try demuxer.checkCleanEOF()
+                        interruptionReason = "iPhone 视频流意外断开（EOF）"
+                    } catch {
+                        interruptionReason = "iPhone 视频流中段截断：\(error)"
+                    }
+                }
                 break
             } else if errno == EINTR {
                 continue
             } else {
                 let isStopped = stateLock.withLock { $0.stopped }
                 if !isStopped {
-                    onError("视频通道读取中断 (errno=\(errno))")
+                    interruptionReason = "iPhone 视频通道读取中断 (errno=\(errno))"
                 }
                 break
             }
@@ -353,6 +363,10 @@ final class PrivateUnixVideoServer: @unchecked Sendable {
             }
         }
         Darwin.close(clientFD)
+
+        if let reason = interruptionReason, !stateLock.withLock({ $0.stopped }) {
+            onStreamInterrupted(reason)
+        }
     }
 }
 
@@ -405,9 +419,28 @@ public actor CoreDeviceDriver {
     private var processHandle: (any ManagedProcessHandle)?
     private var videoServer: PrivateUnixVideoServer?
     private var isStopped: Bool = false
+    private var lastVerifiedProfile: CoreDeviceIdentityProfile?
+    private var cleanViewOnlyDetachOwner: InputOwner?
+    private var controlChannelPermanentlyRetired: Bool = false
     private var metadataSyncContinuation: AsyncStream<FrameSnapshot>.Continuation?
     private var metadataSyncTask: Task<Void, Never>?
     private let syncedGeoLock = OSAllocatedUnfairLock<(PixelSize, VideoOrientation)?>(initialState: nil)
+
+    private struct VideoStreamTrackingState: Sendable {
+        var interrupted: Bool = false
+        var activeSession: SessionKey
+        var minAcceptedPacketGeneration: UInt64
+    }
+
+    private struct PendingControlResumeTicket: Sendable {
+        let session: SessionKey
+        let connectionEpoch: UInt64
+        let expectedAuthSequence: UInt64
+        let ownerToRestore: InputOwner?
+    }
+
+    private let videoStreamStateLock: OSAllocatedUnfairLock<VideoStreamTrackingState>
+    private let pendingControlResumeLock = OSAllocatedUnfairLock<PendingControlResumeTicket?>(initialState: nil)
 
     private struct PendingRequest {
         let expectedSession: SessionKey
@@ -458,46 +491,80 @@ public actor CoreDeviceDriver {
         self.bindingVerifier = bindingVerifier
         self.timeline = timeline
         self.clock = clock
+        self.videoStreamStateLock = OSAllocatedUnfairLock(
+            initialState: VideoStreamTrackingState(
+                interrupted: false,
+                activeSession: initialKey,
+                minAcceptedPacketGeneration: initialKey.generation
+            )
+        )
     }
 
     /// 建立 CoreDevice 隧道、核对设备身份与能力，并启动 DisplayService HEVC 视频流。
     public func start(startVideo: Bool = true) async throws -> CoreDeviceConnectionReport {
         isStopped = false
+        cleanViewOnlyDetachOwner = nil
+        controlChannelPermanentlyRetired = false
+        pendingControlResumeLock.withLock { $0 = nil }
         let currentSession = await session.currentSessionKey()
         let isViewOnly = session.currentSnapshot.isViewOnly
+        videoStreamStateLock.withLock { state in
+            state.interrupted = false
+            state.activeSession = currentSession
+            state.minAcceptedPacketGeneration = currentSession.generation
+        }
 
         // 1. 准备私有 AF_UNIX 视频通道（权限 0700 / 0600），并登记到 ProcessSupervisor 临时文件账本。
         let decoderRef = self.decoder
         let sessionRef = self.session
         let timelineRef = self.timeline
         let driverDeviceID = self.deviceID
+        let streamLock = self.videoStreamStateLock
+        let resumeTicketLock = self.pendingControlResumeLock
 
         let server = try PrivateUnixVideoServer(
             deviceID: deviceID,
             onPacket: { packet in
-                let packetSession = SessionKey(deviceID: driverDeviceID, generation: packet.sessionGeneration)
-                guard packetSession == sessionRef.currentSnapshot.session else {
+                let streamState = streamLock.withLock { $0 }
+                guard !streamState.interrupted else { return }
+                let liveSession = sessionRef.currentSnapshot.session
+                guard liveSession == streamState.activeSession,
+                      packet.sessionGeneration >= streamState.minAcceptedPacketGeneration,
+                      packet.sessionGeneration <= liveSession.generation else {
                     return
                 }
                 decoderRef.enqueue(
                     packet.unit,
-                    for: packetSession,
+                    for: liveSession,
                     orientation: packet.orientation.isKnown ? packet.orientation : nil
                 )
             },
-            onError: { message in
+            onStreamInterrupted: { [weak self] reason in
+                let shouldHandle = streamLock.withLock { state -> Bool in
+                    guard !state.interrupted else { return false }
+                    state.interrupted = true
+                    return true
+                }
+                guard shouldHandle else { return }
+                resumeTicketLock.withLock { $0 = nil }
+                // 先在权威状态机同步摘除控制连接（与任何在途 write 全序串行），再异步推进视频中断态。
+                sessionRef.detachControlConnection(allowTrustedCancel: false, reason: reason)
+                decoderRef.markStreamInterrupted()
                 timelineRef.record(
                     deviceID: driverDeviceID,
                     category: "CoreDeviceDriver",
                     level: .warning,
-                    message: message
+                    message: reason
                 )
+                Task { [weak self] in
+                    await self?.handleVideoStreamInterrupted(reason: reason)
+                }
             }
         )
         self.videoServer = server
         server.startAccepting()
 
-        // 单一 FIFO 通道串行向 DeviceSession 投递首帧与几何变化元数据；首帧核对通过后若控制处于 `.awaitingBinding` 且同机证明有效，
+        // 单一 FIFO 通道串行向 DeviceSession 投递首帧与几何变化元数据；首帧核对通过后仅在存在有效未中断票据且仍处于 `.awaitingBinding` 时
         // 使用受护栏保护的 `enableControl(capabilities: nil, ..., expectedStateRevision:, requireAwaitingBinding: true)` 原子启控。
         metadataSyncContinuation?.finish()
         metadataSyncTask?.cancel()
@@ -508,6 +575,7 @@ public actor CoreDeviceDriver {
         self.metadataSyncContinuation = metadataContinuation
         self.metadataSyncTask = Task {
             for await snapshot in metadataStream {
+                guard !streamLock.withLock({ $0.interrupted }) else { break }
                 guard await sessionRef.currentSessionKey() == snapshot.session else { continue }
                 let accepted = await sessionRef.acceptFrameMetadata(
                     session: snapshot.session,
@@ -525,27 +593,62 @@ public actor CoreDeviceDriver {
                     }
                     continue
                 }
+                guard !streamLock.withLock({ $0.interrupted }),
+                      let ticket = resumeTicketLock.withLock({ $0 }) else { continue }
                 let snap = sessionRef.currentPermitSnapshot
-                if !snap.isViewOnly,
-                   snap.session == snapshot.session,
-                   snap.activeConnectionID != nil,
-                   snap.videoState.isReady,
-                   !snap.requiresFreshFrameForControl,
-                   !snap.videoInputFrozen,
-                   case .awaitingBinding = snap.controlState,
-                   (!snap.bindingRequired || snap.bindingProof?.isValid(at: clockRef.nowNanoseconds()) == true) {
-                    _ = await sessionRef.enableControl(
-                        capabilities: nil,
-                        expectedSession: snap.session,
-                        expectedConnectionEpoch: snap.connectionEpoch,
-                        expectedStateRevision: snap.stateRevision,
-                        requireAwaitingBinding: true
-                    )
+                guard !snap.isViewOnly,
+                      snap.session == ticket.session,
+                      snap.connectionEpoch == ticket.connectionEpoch,
+                      snap.authorizationSequence == ticket.expectedAuthSequence,
+                      snap.activeConnectionID != nil,
+                      snap.videoState.isReady,
+                      !snap.requiresFreshFrameForControl,
+                      !snap.videoInputFrozen,
+                      case .awaitingBinding = snap.controlState,
+                      (!snap.bindingRequired || snap.bindingProof?.isValid(at: clockRef.nowNanoseconds()) == true) else {
+                    if snap.session != ticket.session
+                        || snap.connectionEpoch != ticket.connectionEpoch
+                        || snap.authorizationSequence != ticket.expectedAuthSequence {
+                        resumeTicketLock.withLock { current in
+                            if current?.connectionEpoch == ticket.connectionEpoch {
+                                current = nil
+                            }
+                        }
+                    }
+                    continue
+                }
+                let enabled = await sessionRef.enableControl(
+                    capabilities: nil,
+                    expectedSession: ticket.session,
+                    expectedConnectionEpoch: ticket.connectionEpoch,
+                    expectedStateRevision: snap.stateRevision,
+                    requireAwaitingBinding: true
+                )
+                resumeTicketLock.withLock { current in
+                    if current?.connectionEpoch == ticket.connectionEpoch {
+                        current = nil
+                    }
+                }
+                if enabled, let ownerToRestore = ticket.ownerToRestore {
+                    let afterEnable = sessionRef.currentPermitSnapshot
+                    if afterEnable.session == ticket.session,
+                       afterEnable.connectionEpoch == ticket.connectionEpoch,
+                       afterEnable.controlState.isReady,
+                       !afterEnable.isInputAuthorized,
+                       afterEnable.screenLockState.allowsRegularInput {
+                        _ = await sessionRef.grantInputAuthorization(
+                            owner: ownerToRestore,
+                            expectedSession: ticket.session,
+                            expectedConnectionEpoch: ticket.connectionEpoch,
+                            expectedAuthorizationSequence: ticket.expectedAuthSequence
+                        )
+                    }
                 }
             }
         }
 
         frameSlot.setOnFrameAvailable { snapshot in
+            guard !streamLock.withLock({ $0.interrupted }) else { return }
             let permitSnap = sessionRef.currentPermitSnapshot
             let awaitingFreshFrame = permitSnap.requiresFreshFrameForControl || permitSnap.videoInputFrozen
             let needsSync = geoLock.withLock { current -> Bool in
@@ -615,8 +718,9 @@ public actor CoreDeviceDriver {
                 indigoHIDAvailable: hasIndigo,
                 displayServiceAvailable: hasDisplay
             )
+            self.lastVerifiedProfile = profile
 
-            if !isViewOnly {
+            if !isViewOnly && !videoStreamStateLock.withLock({ $0.interrupted }) {
                 let bindingOutcome = bindingVerifier.verifyRouteBBinding(
                     coreDevice: profile,
                     expectedIdentity: identity,
@@ -633,16 +737,43 @@ public actor CoreDeviceDriver {
                     if indigoConnected {
                         let conn = CoreDeviceControlConnection(handle: spawned.handle)
                         if let epoch = session.attachControlConnection(conn) {
-                            _ = await session.setBindingProof(
-                                proof,
-                                expectedSession: currentSession,
-                                expectedConnectionEpoch: epoch
-                            )
-                            _ = await session.enableControl(
-                                capabilities: caps,
-                                expectedSession: currentSession,
-                                expectedConnectionEpoch: epoch
-                            )
+                            let attachedSnap = session.currentPermitSnapshot
+                            if attachedSnap.session == currentSession,
+                               attachedSnap.connectionEpoch == epoch,
+                               attachedSnap.isInputAuthorized {
+                                let proofOK = await session.setBindingProof(
+                                    proof,
+                                    expectedSession: currentSession,
+                                    expectedConnectionEpoch: epoch
+                                )
+                                if proofOK {
+                                    let preEnableSnap = session.currentPermitSnapshot
+                                    if preEnableSnap.session == currentSession,
+                                       preEnableSnap.connectionEpoch == epoch,
+                                       preEnableSnap.authorizationSequence == attachedSnap.authorizationSequence,
+                                       preEnableSnap.isInputAuthorized {
+                                        let enabled = await session.enableControl(
+                                            capabilities: caps,
+                                            expectedSession: currentSession,
+                                            expectedConnectionEpoch: epoch,
+                                            expectedStateRevision: preEnableSnap.stateRevision
+                                        )
+                                        if enabled {
+                                            let afterEnableSnap = session.currentPermitSnapshot
+                                            if case .awaitingBinding = afterEnableSnap.controlState {
+                                                pendingControlResumeLock.withLock {
+                                                    $0 = PendingControlResumeTicket(
+                                                        session: currentSession,
+                                                        connectionEpoch: epoch,
+                                                        expectedAuthSequence: attachedSnap.authorizationSequence,
+                                                        ownerToRestore: nil
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         _ = await session.disableControl(
@@ -695,32 +826,194 @@ public actor CoreDeviceDriver {
         }
     }
 
-    /// 切换仅投屏模式（先在权威状态机摘除控制连接并撤销许可、清空输入队列，再通知桥接进程关闭 HID）。
+    /// 切换仅投屏模式：
+    /// - 进入仅投屏时先在权威状态机摘除控制连接并通知桥接关闭 HID，同时推进视频会话代次与解码器水位线以保持只读视频连续；
+    /// - 退出仅投屏时必须由桥接重新建立 Indigo HID、返回新同机令牌并通过核验，才挂载全新 `CoreDeviceControlConnection` 并等待有效新帧。
     public func setViewOnly(_ viewOnly: Bool) async {
-        if viewOnly && session.currentPermitSnapshot.activeConnectionID != nil {
-            session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
-        }
-        await session.setViewOnly(viewOnly)
-        let key = await session.currentSessionKey()
         if viewOnly {
+            let preSnap = session.currentPermitSnapshot
+            let previousTicket = pendingControlResumeLock.withLock { current -> PendingControlResumeTicket? in
+                let prev = current
+                current = nil
+                return prev
+            }
+            if !controlChannelPermanentlyRetired && !preSnap.isViewOnly {
+                if preSnap.activeConnectionID != nil,
+                   preSnap.controlState.isReady,
+                   preSnap.isInputAuthorized,
+                   let owner = preSnap.activeOwner {
+                    cleanViewOnlyDetachOwner = owner
+                } else if let previousTicket,
+                          preSnap.activeConnectionID != nil,
+                          preSnap.session == previousTicket.session,
+                          preSnap.connectionEpoch == previousTicket.connectionEpoch,
+                          preSnap.authorizationSequence == previousTicket.expectedAuthSequence,
+                          case .awaitingBinding = preSnap.controlState {
+                    cleanViewOnlyDetachOwner = previousTicket.ownerToRestore ?? preSnap.activeOwner
+                } else {
+                    cleanViewOnlyDetachOwner = nil
+                    if preSnap.activeConnectionID == nil {
+                        controlChannelPermanentlyRetired = true
+                    }
+                }
+            }
+            if preSnap.activeConnectionID != nil {
+                session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
+            }
+            await session.setViewOnly(true)
+            let key = await session.currentSessionKey()
+            videoStreamStateLock.withLock { state in
+                state.activeSession = key
+            }
             decoder.adoptSessionKey(key)
             syncedGeoLock.withLock { $0 = nil }
-        } else if let handle = processHandle, handle.isRunning, session.currentPermitSnapshot.activeConnectionID == nil {
-            let freshConn = CoreDeviceControlConnection(handle: handle)
-            _ = session.attachControlConnection(freshConn)
-            syncedGeoLock.withLock { $0 = nil }
+            _ = try? await sendRPC(
+                method: "set_view_only",
+                parameters: ["viewOnly": "true"],
+                sessionKey: key
+            )
+            return
         }
-        _ = try? await sendRPC(
+
+        await session.setViewOnly(false)
+        let key = await session.currentSessionKey()
+        videoStreamStateLock.withLock { state in
+            state.activeSession = key
+        }
+        let resp = try? await sendRPC(
             method: "set_view_only",
-            parameters: ["viewOnly": viewOnly ? "true" : "false"],
+            parameters: ["viewOnly": "false"],
             sessionKey: key
         )
+        guard !isStopped,
+              !videoStreamStateLock.withLock({ $0.interrupted }),
+              !session.currentSnapshot.isViewOnly,
+              session.currentPermitSnapshot.activeConnectionID == nil else {
+            return
+        }
+
+        let indigoReconnected = resp?.payload["indigoConnected"] == "true"
+        let rsdToken = resp?.payload["rsdSessionToken"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !controlChannelPermanentlyRetired,
+              let handle = processHandle,
+              handle.isRunning,
+              indigoReconnected,
+              !rsdToken.isEmpty,
+              let profile = lastVerifiedProfile,
+              let resumeOwner = cleanViewOnlyDetachOwner else {
+            cleanViewOnlyDetachOwner = nil
+            pendingControlResumeLock.withLock { $0 = nil }
+            let reason = "退出仅投屏后尚未重新建立已核验 Indigo HID 控制通道"
+            let blockedCaps = lastVerifiedProfile.map {
+                bindingVerifier.buildCapabilities(route: .routeBUnifiedCoreDevice, profile: $0, hasVerifiedBinding: false)
+            }
+            _ = await session.disableControl(
+                reason: reason,
+                capabilities: blockedCaps,
+                controlState: .awaitingBinding(reason: reason)
+            )
+            return
+        }
+
+        let bindingOutcome = bindingVerifier.verifyRouteBBinding(
+            coreDevice: profile,
+            expectedIdentity: identity,
+            rsdSessionToken: rsdToken,
+            nowNanoseconds: clock.nowNanoseconds()
+        )
+        guard case .verified(let freshProof) = bindingOutcome else {
+            cleanViewOnlyDetachOwner = nil
+            pendingControlResumeLock.withLock { $0 = nil }
+            let reason = "退出仅投屏后同机核对未通过，保持禁控"
+            let blockedCaps = bindingVerifier.buildCapabilities(
+                route: .routeBUnifiedCoreDevice,
+                profile: profile,
+                hasVerifiedBinding: false
+            )
+            _ = await session.disableControl(
+                reason: reason,
+                capabilities: blockedCaps,
+                controlState: .awaitingBinding(reason: reason)
+            )
+            return
+        }
+
+        cleanViewOnlyDetachOwner = nil
+        let caps = bindingVerifier.buildCapabilities(
+            route: .routeBUnifiedCoreDevice,
+            profile: profile,
+            hasVerifiedBinding: true
+        )
+        let freshConn = CoreDeviceControlConnection(handle: handle)
+        guard let newEpoch = session.attachControlConnection(freshConn) else { return }
+        syncedGeoLock.withLock { $0 = nil }
+        let postAttachSnap = session.currentPermitSnapshot
+        let proofOK = await session.setBindingProof(
+            freshProof,
+            expectedSession: key,
+            expectedConnectionEpoch: newEpoch
+        )
+        guard proofOK else { return }
+        let preEnableSnap = session.currentPermitSnapshot
+        guard preEnableSnap.session == key,
+              preEnableSnap.connectionEpoch == newEpoch,
+              preEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence else {
+            return
+        }
+        let enabled = await session.enableControl(
+            capabilities: caps,
+            expectedSession: key,
+            expectedConnectionEpoch: newEpoch,
+            expectedStateRevision: preEnableSnap.stateRevision
+        )
+        guard enabled else { return }
+        let afterEnableSnap = session.currentPermitSnapshot
+        if afterEnableSnap.session == key,
+           afterEnableSnap.connectionEpoch == newEpoch,
+           afterEnableSnap.authorizationSequence == postAttachSnap.authorizationSequence {
+            if afterEnableSnap.controlState.isReady,
+               !afterEnableSnap.isInputAuthorized,
+               afterEnableSnap.screenLockState.allowsRegularInput {
+                _ = await session.grantInputAuthorization(
+                    owner: resumeOwner,
+                    expectedSession: key,
+                    expectedConnectionEpoch: newEpoch,
+                    expectedAuthorizationSequence: postAttachSnap.authorizationSequence
+                )
+            } else if case .awaitingBinding = afterEnableSnap.controlState {
+                pendingControlResumeLock.withLock {
+                    $0 = PendingControlResumeTicket(
+                        session: key,
+                        connectionEpoch: newEpoch,
+                        expectedAuthSequence: postAttachSnap.authorizationSequence,
+                        ownerToRestore: resumeOwner
+                    )
+                }
+            }
+        }
+    }
+
+    private func handleVideoStreamInterrupted(reason: String) async {
+        guard !isStopped else { return }
+        cleanViewOnlyDetachOwner = nil
+        controlChannelPermanentlyRetired = true
+        pendingControlResumeLock.withLock { $0 = nil }
+        frameSlot.setOnFrameAvailable(nil)
+        metadataSyncContinuation?.finish()
+        metadataSyncContinuation = nil
+        metadataSyncTask?.cancel()
+        metadataSyncTask = nil
+        await session.handleVideoInterrupted(reason: reason)
     }
 
     /// 优雅停止视频流、核对媒体释放状态、关闭桥接进程并回收全部资源。
     @discardableResult
     public func stop() async -> CoreDeviceStopReport {
         isStopped = true
+        cleanViewOnlyDetachOwner = nil
+        controlChannelPermanentlyRetired = true
+        pendingControlResumeLock.withLock { $0 = nil }
+        videoStreamStateLock.withLock { $0.interrupted = true }
         session.detachControlConnection(allowTrustedCancel: false, reason: "已停止 CoreDevice 会话")
         frameSlot.setOnFrameAvailable(nil)
         metadataSyncContinuation?.finish()
@@ -844,6 +1137,10 @@ public actor CoreDeviceDriver {
 
     private func handleBridgeUnexpectedExit(exitCode: Int32) async {
         guard !isStopped else { return }
+        cleanViewOnlyDetachOwner = nil
+        controlChannelPermanentlyRetired = true
+        pendingControlResumeLock.withLock { $0 = nil }
+        videoStreamStateLock.withLock { $0.interrupted = true }
         session.detachControlConnection(allowTrustedCancel: false, reason: "iPhone 桥接进程异常退出（状态码 \(exitCode)）")
         failAllPendingRequests(with: CoreDeviceDriverError.bridgeExitedUnexpectedly(exitCode))
         decoder.markStreamInterrupted()

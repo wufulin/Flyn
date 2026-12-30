@@ -179,10 +179,37 @@ class FlynCoreDeviceBridge:
             return
 
         if method == "set_view_only":
+            if session_gen > self.session_generation:
+                self.session_generation = session_gen
             self.view_only = str(params.get("viewOnly", "true")).lower() == "true"
             if self.view_only:
                 await self._close_indigo()
-            reply(True, payload={"viewOnly": "true" if self.view_only else "false"})
+                reply(True, payload={"viewOnly": "true", "indigoConnected": "false"})
+                return
+
+            indigo_connected = self.indigo_service is not None
+            rsd_token = ""
+            if not indigo_connected and self.rsd is not None:
+                services = (self.rsd.peer_info or {}).get("Services", {})
+                if IndigoHIDService.SERVICE_NAME in services:
+                    try:
+                        indigo = IndigoHIDService(self.rsd)
+                        await asyncio.wait_for(indigo.connect(), timeout=8.0)
+                        self.indigo_service = indigo
+                        indigo_connected = True
+                    except Exception as exc:
+                        log_stderr(f"Indigo HID reconnect failed: {type(exc).__name__}")
+                        indigo_connected = False
+            if indigo_connected:
+                rsd_token = f"rsd-{uuid.uuid4().hex[:12]}"
+            reply(
+                True,
+                payload={
+                    "viewOnly": "false",
+                    "indigoConnected": "true" if indigo_connected else "false",
+                    "rsdSessionToken": rsd_token,
+                },
+            )
             return
 
         if method == "shutdown":

@@ -745,6 +745,92 @@ struct IPhoneMirroringClientIntegrationTests {
         #expect(connection.committedRecords.isEmpty)
     }
 
+    @Test("PR #35 Round 1 回归（P0-3 / P1-2）：旧同机证明不得安装到后挂/替换的新连接 B，后续帧不得覆盖显式 disableControl")
+    func pr35Round1ProofBoundToVerifiedConnectionAndFramesNeverOverrideDisableControl() async throws {
+        let profile = CoreDeviceIdentityProfile(
+            verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "SIM-IPHONE-R1"),
+            modelIdentifier: "iPhone15,4", displayName: "模拟 iPhone R1", developerModeEnabled: true,
+            ddiMounted: true, indigoHIDAvailable: true, displayServiceAvailable: true
+        )
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 360, height: 780))
+        let sample1 = try SanitizedIPhoneMirroringFixture.makeEncodedSample(sessionTag: .sessionA, frameSequence: 1)
+        let sample2 = try SanitizedIPhoneMirroringFixture.makeEncodedSample(sessionTag: .sessionA, frameSequence: 2)
+
+        // 1. P0-3a：verifiedControlChannel(proofA) + initialConnection=nil -> 后挂 B + 真帧 -> 自动降级为未核验，B 收到 0 写入
+        do {
+            let clock = ManualClock(initialNanoseconds: 10_000_000_000)
+            let proofA = BindingProof(connectionToken: "proof-A-nil", verifiedAtNanoseconds: clock.nowNanoseconds())
+            let (controller, _, _, record) = try makeMirroringHarness(
+                controlMode: .verifiedControlChannel(route: .routeBUnifiedCoreDevice, profile: profile, proof: proofA),
+                initialConnection: nil,
+                clock: clock,
+                initialScreenLockState: .unlocked
+            )
+            #expect(controller.currentSnapshot.controlMode.isControlVerified == false)
+            let connB = ReplayControlConnection(initiallyOpen: true, clock: clock)
+            #expect(controller.session.attachControlConnection(connB) != nil)
+            let sink = await controller.connect()
+            #expect(await controller.deliverSample(sample1, via: sink))
+
+            #expect(controller.session.currentPermitSnapshot.bindingProof == nil)
+            #expect(controller.session.currentSnapshot.controlState.isReady == false)
+            let router = InputRouter(clock: clock)
+            router.register(session: controller.session)
+            #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 180, y: 390), viewport: viewport).wasDispatched)
+            #expect(connB.committedRecords.isEmpty)
+        }
+
+        // 2. P0-3b：verifiedControlChannel(proofA) + connA -> 替换为 connB -> 真帧不得把 proofA 安装到 connB
+        do {
+            let clock = ManualClock(initialNanoseconds: 20_000_000_000)
+            let proofA = BindingProof(connectionToken: "proof-A-replace", verifiedAtNanoseconds: clock.nowNanoseconds())
+            let connA = ReplayControlConnection(initiallyOpen: true, clock: clock)
+            let (controller, _, _, record) = try makeMirroringHarness(
+                controlMode: .verifiedControlChannel(route: .routeBUnifiedCoreDevice, profile: profile, proof: proofA),
+                initialConnection: connA,
+                clock: clock,
+                initialScreenLockState: .unlocked
+            )
+            let sink = await controller.connect()
+            let connB = ReplayControlConnection(initiallyOpen: true, clock: clock)
+            #expect(controller.session.attachControlConnection(connB) != nil)
+            #expect(await controller.deliverSample(sample1, via: sink))
+
+            #expect(controller.currentSnapshot.controlMode.isControlVerified == false)
+            #expect(controller.session.currentPermitSnapshot.bindingProof == nil)
+            #expect(controller.session.currentSnapshot.controlState.isReady == false)
+            let router = InputRouter(clock: clock)
+            router.register(session: controller.session)
+            #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 180, y: 390), viewport: viewport).wasDispatched)
+            #expect(connA.committedRecords.isEmpty && connB.committedRecords.isEmpty)
+        }
+
+        // 3. P1-2：同一已核验连接首帧启控后显式 disableControl，后续帧绝不得把 .disabled 改回 .ready
+        do {
+            let clock = ManualClock(initialNanoseconds: 30_000_000_000)
+            let proofA = BindingProof(connectionToken: "proof-A-disable", verifiedAtNanoseconds: clock.nowNanoseconds())
+            let connA = ReplayControlConnection(initiallyOpen: true, clock: clock)
+            let (controller, _, _, _) = try makeMirroringHarness(
+                controlMode: .verifiedControlChannel(route: .routeBUnifiedCoreDevice, profile: profile, proof: proofA),
+                initialConnection: connA,
+                clock: clock,
+                initialScreenLockState: .unlocked
+            )
+            let sink = await controller.connect()
+            #expect(await controller.deliverSample(sample1, via: sink))
+            #expect(controller.session.currentSnapshot.controlState.isReady == true)
+
+            _ = await controller.session.disableControl(reason: "人工显式禁控")
+            #expect(controller.session.currentSnapshot.controlState.isReady == false)
+
+            #expect(await controller.deliverSample(sample2, via: sink))
+            if case .disabled = controller.session.currentSnapshot.controlState {} else {
+                Issue.record("显式禁控后后续帧不得覆盖为 ready，实际：\(controller.session.currentSnapshot.controlState)")
+            }
+            #expect(controller.session.currentPermitSnapshot.isInputAuthorized == false)
+        }
+    }
+
     // MARK: - AC-01：模拟会话连接后等待首帧，送入脱敏首帧后原生渲染结果与样本首帧一致
 
     @Test("AC-01：模拟 iPhone 投屏会话连接后等待首帧，投递 A1 后原生 Metal 渲染结果与样本首帧一致")
