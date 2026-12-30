@@ -304,12 +304,62 @@ public final class InputRouter: @unchecked Sendable {
         pinnedGeometryID: UInt64? = nil,
         pinnedConnectionEpoch: UInt64? = nil
     ) -> (gestureID: UUID?, result: InputDispatchResult) {
-        // R4 P0-4：在清理前序手势之前即固定目标会话与完整不可变 InputContext（会话代次、连接纪元、授权序号、几何与坐标映射）；
-        // 清理前序手势期间若目标连接切换、重新授权或几何变化，后续严格复检原归属，绝不将本次按下迁移到新连接、新授权或新几何。
-        guard let session = sessionFor(deviceID) else {
+        // R5 P1-1：必须在等待许可状态机快照前即原子采样目标会话与 `entryGestureEpoch`；
+        // 若在等待首次许可快照期间发生 `selectDevice(nil)` / `cancelActiveGesture` / `A→nil→A` / 重注册，立即中止绝不落盘。
+        let (maybeSession, entryGestureEpoch): (DeviceSession?, UInt64) = stateLock.withLock { state in
+            (state.sessions[deviceID], state.gestureEpoch)
+        }
+        guard let session = maybeSession else {
             return (nil, .rejected(.transportDisconnected))
         }
+        // R4 P0-4：在清理前序手势之前即采样 `entryPermitSnap`，固定原会话/连接/授权/几何归属，防止清理期间迁移至新连接或新授权。
         let entryPermitSnap = session.currentPermitSnapshot
+
+        // R3 P1-1 / R5 P1-1：先验证等待许可快照期间 `gestureEpoch` 与会话实例均未变化，再原子弹出上一条残留手势并锁定 `startGestureEpoch`；
+        // 即使本次按下越界或无画面，也先安全清理前序活跃手势，绝不留下旧手势继续发送 MOVE。
+        enum PreCleanupCheck {
+            case ready(startGestureEpoch: UInt64, prior: (DeviceSession, UUID, UInt64)?)
+            case rejected(InputRejectionReason)
+        }
+        let preCleanup: PreCleanupCheck = stateLock.withLock { state in
+            guard state.sessions[deviceID] === session else {
+                return .rejected(.transportDisconnected)
+            }
+            guard state.gestureEpoch == entryGestureEpoch else {
+                return .rejected(.queueDrained)
+            }
+            var prior: (DeviceSession, UUID, UInt64)? = nil
+            if let pinned = state.pinnedGesture {
+                state.gestureEpoch &+= 1
+                if pinned.phase == .startingInFlight {
+                    state.cancelledInFlightTrust[pinned.gestureID] = true
+                }
+                state.pinnedGesture = nil
+                if let prevSession = state.sessions[pinned.context.deviceID] {
+                    let seq = state.nextSequence
+                    state.nextSequence &+= 1
+                    prior = (prevSession, pinned.gestureID, seq)
+                }
+            }
+            return .ready(startGestureEpoch: state.gestureEpoch, prior: prior)
+        }
+        let startGestureEpoch: UInt64
+        let priorToCancel: (DeviceSession, UUID, UInt64)?
+        switch preCleanup {
+        case .rejected(let reason):
+            return (nil, .rejected(reason))
+        case .ready(let epoch, let prior):
+            startGestureEpoch = epoch
+            priorToCancel = prior
+        }
+        if let (prevSession, prevGestureID, prevSeq) = priorToCancel {
+            prevSession.inputExecutor.cancelGestureIfMatchesAndDrain(
+                gestureID: prevGestureID,
+                endActiveGestureIfTrusted: true,
+                sequence: prevSeq
+            )
+        }
+
         guard let entryFrame = entryPermitSnap.latestFrame else {
             return (nil, session.inputExecutor.rejectUnmappedPointer())
         }
@@ -331,38 +381,8 @@ public final class InputRouter: @unchecked Sendable {
             mappedDisplayPoint = ok.displayNormalized
         }
 
-        // R3 P1-1：先在原子锁内验证会话未替换、取出上一条残留手势并立即锁定 `startGestureEpoch`，再在锁外取消上一条手势；
-        // 若清理阻塞期间发生 `selectDevice(nil)` / `cancelActiveGesture` / `unregister`，`gestureEpoch` 将严格大于
-        // `startGestureEpoch`，随后的登记阶段立即中止，绝不在取消选中后落盘第二次按下。
-        let (sessionStillMatches, startGestureEpoch, priorToCancel): (Bool, UInt64, (DeviceSession, UUID, UInt64)?) = stateLock.withLock { state in
-            guard state.sessions[deviceID] === session else {
-                return (false, state.gestureEpoch, nil)
-            }
-            var prior: (DeviceSession, UUID, UInt64)? = nil
-            if let pinned = state.pinnedGesture {
-                state.gestureEpoch &+= 1
-                if pinned.phase == .startingInFlight {
-                    state.cancelledInFlightTrust[pinned.gestureID] = true
-                }
-                state.pinnedGesture = nil
-                if let prevSession = state.sessions[pinned.context.deviceID] {
-                    let seq = state.nextSequence
-                    state.nextSequence &+= 1
-                    prior = (prevSession, pinned.gestureID, seq)
-                }
-            }
-            return (true, state.gestureEpoch, prior)
-        }
-        guard sessionStillMatches else {
-            return (nil, .rejected(.transportDisconnected))
-        }
-        if let (prevSession, prevGestureID, prevSeq) = priorToCancel {
-            prevSession.inputExecutor.cancelGestureIfMatchesAndDrain(
-                gestureID: prevGestureID,
-                endActiveGestureIfTrusted: true,
-                sequence: prevSeq
-            )
-            // 清理前序手势完成后严格复检入口快照归属：任一连接纪元、会话代次、授权序号或几何发生变化均立即中止。
+        if priorToCancel != nil {
+            // 清理前序手势完成后严格复检入口快照归属：任一连接纪元、会话代次、授权序号或几何发生变化均立即中止（R4 P0-4）。
             let postCancelSnap = session.currentPermitSnapshot
             if postCancelSnap.stateMachineInstanceID != entryPermitSnap.stateMachineInstanceID
                 || postCancelSnap.session != entryPermitSnap.session {

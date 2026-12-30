@@ -358,17 +358,22 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         // 规范模式严禁借废弃旧入口切换传输或创建兼容连接（P0-1 模式隔离）。
         guard allowsLegacyIntentResolution else { return }
         let entrySnap = permitStateMachine.snapshot()
-        onLegacyTransportReplaced?()
+        let candidateConnection: (any ControlConnection)?
         if let transport, transport.isConnected {
-            _ = permitStateMachine.attachLegacyCompatibilityConnection(
-                LegacyTransportControlConnectionAdapter(transport: transport),
-                preserveFreshFrame: true,
-                expectedSession: entrySnap.session,
-                expectedConnectionEpoch: entrySnap.connectionEpoch
-            )
-        } else if permitStateMachine.currentConnectionEpoch == entrySnap.connectionEpoch {
-            _ = permitStateMachine.detachControlConnection(allowTrustedCancel: false, reason: "旧传输已置空或断开")
+            candidateConnection = LegacyTransportControlConnectionAdapter(transport: transport)
+        } else {
+            candidateConnection = nil
         }
+        // R5 P0-2 / P1-4：在权威单锁内原子验证 `(session, connectionEpoch)` 并在替换失败/为空时同步关闭原旧连接。
+        let applied = permitStateMachine.replaceLegacyCompatibilityConnection(
+            with: candidateConnection,
+            preserveFreshFrame: true,
+            expectedSession: entrySnap.session,
+            expectedConnectionEpoch: entrySnap.connectionEpoch
+        )
+        guard applied else { return }
+        onLegacyTransportReplaced?()
+        drainPendingQueue()
         onPermitStateFaultOrTransition?()
     }
 
