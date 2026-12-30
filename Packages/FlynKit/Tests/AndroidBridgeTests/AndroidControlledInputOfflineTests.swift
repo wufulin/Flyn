@@ -1,4 +1,4 @@
-import AndroidBridge
+@testable import AndroidBridge
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -304,16 +304,18 @@ struct AndroidControlledInputOfflineTests {
             .home,
             .back
         ] {
-            let cmd = VerifiedInputCommand(
+            let cmd = InputCommandPayload(
                 session: sessionKey,
+                connectionEpoch: 1,
                 geometryID: 1,
+                authorizationSequence: 1,
                 gestureID: nil,
                 sequence: 1,
                 action: action,
                 protocolPoint: action.normalizedPoint,
                 videoPixelPoint: (action == .home || action == .back) ? nil : pixel
             )
-            for packet in ScrcpyControlEncoder.encode(command: cmd) {
+            for packet in ScrcpyControlEncoder.encode(payload: cmd) {
                 wire.append(packet)
             }
         }
@@ -417,7 +419,8 @@ struct AndroidControlledInputOfflineTests {
             isViewOnly: false,
             configuration: config,
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         let report = try await driver.start()
@@ -621,7 +624,8 @@ struct AndroidControlledInputOfflineTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
             supervisor: supervisor,
-            adbExecutor: ControlledMockAdbExecutor()
+            adbExecutor: ControlledMockAdbExecutor(),
+            initialScreenLockState: .unlocked
         )
         _ = try await driver.start()
         for _ in 0..<40 {
@@ -656,8 +660,17 @@ struct AndroidControlledInputOfflineTests {
             Issue.record("预期仅包含 1 条 DOWN")
         }
 
-        // 恢复可控后再测滑动中途撤权（第 3 步前切仅投屏）。
+        // 恢复可控态挂载全新的不可重绑定控制连接：在新连接核对到真实新帧前必须拒绝输入，收到新帧后自动恢复授权并测滑动中途撤权（第 3 步前切仅投屏）。
         await driver.setViewOnly(false)
+        #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+        #expect(mockServer.pushVideoChunk(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 33_333, isConfig: false, isKeyframe: true, payload: key)))
+        for _ in 0..<40 {
+            let permit = driver.session.currentPermitSnapshot
+            if permit.controlState.isReady && permit.isInputAuthorized { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(driver.session.currentPermitSnapshot.controlState.isReady)
+        #expect(driver.session.currentPermitSnapshot.isInputAuthorized)
         mockServer.resetControlBytes()
         let stepCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
         let swipeRes = try await AndroidControlSequencer.performSwipe(
@@ -724,7 +737,8 @@ struct AndroidControlledInputOfflineTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
             supervisor: supervisor,
-            adbExecutor: ControlledMockAdbExecutor()
+            adbExecutor: ControlledMockAdbExecutor(),
+            initialScreenLockState: .unlocked
         )
         _ = try await driver.start()
 
@@ -882,7 +896,8 @@ struct AndroidControlledInputOfflineTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
             supervisor: supervisor,
-            adbExecutor: ControlledMockAdbExecutor()
+            adbExecutor: ControlledMockAdbExecutor(),
+            initialScreenLockState: .unlocked
         )
         _ = try await driver.start()
 
@@ -1093,7 +1108,8 @@ struct AndroidControlledInputOfflineTests {
             isViewOnly: false,
             configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
             supervisor: supervisor,
-            adbExecutor: ControlledMockAdbExecutor()
+            adbExecutor: ControlledMockAdbExecutor(),
+            initialScreenLockState: .unlocked
         )
         _ = try await driver.start()
         for _ in 0..<40 {
@@ -1193,6 +1209,14 @@ struct AndroidControlledInputOfflineTests {
         #expect(driver.frameSlot.readLatest()?.snapshot.session.generation == genAfterViewOnly)
 
         await driver.setViewOnly(false)
+        // 新控制连接挂载后必须先收到当前连接纪元的真实新帧，未核对新帧前点击必须拒绝。
+        #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+        #expect(mockServer.pushVideoChunk(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 50_000, isConfig: false, isKeyframe: true, payload: key)))
+        for _ in 0..<40 {
+            let permit = driver.session.currentPermitSnapshot
+            if permit.controlState.isReady && permit.isInputAuthorized { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
         mockServer.resetControlBytes()
         #expect(router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
         let resumedBytes = await mockServer.waitForControlBytes(atLeast: 64)
@@ -1201,6 +1225,158 @@ struct AndroidControlledInputOfflineTests {
         let stopReport = await driver.stop()
         #expect(stopReport.decodeErrors == 0)
         #expect(stopReport.reverseRemoved == true)
+    }
+
+    @Test("PR 3a 安全门禁：ScrcpySessionDriver 默认锁屏态 .unknown fail-closed，显式解锁后放行、锁屏立即阻断")
+    func androidDriverDefaultsToUnknownScreenLockFailClosed() async throws {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-android-lock-default-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let size = PixelSize(width: 496, height: 1080)
+        let (cfg, key) = try #require(ControlledOfflineFixture.encodeAnnexBConfigAndKeyframe(size: size))
+        var stream = ControlledOfflineFixture.makeScrcpy501Header(name: "PMW110-Lock", codec: ScrcpyProtocol.codecIDH264, width: 496, height: 1080)
+        stream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 0, isConfig: true, isKeyframe: false, payload: cfg))
+        stream.append(ScrcpyStreamDemuxer.encodeMediaPacket(ptsMicros: 16_666, isConfig: false, isKeyframe: true, payload: key))
+
+        let mockServer = MockControlledScrcpyServer()
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: mockServer.makeBackend(initialStream: stream))
+        let identity = DeviceIdentityToken(verifiedIdentifier: "MOCK-PMW110-LOCK")
+        let record = DeviceRecord(platform: .android, verifiedIdentity: identity, displayName: "PMW110", transport: .usb)
+
+        // 不传 initialScreenLockState：默认必须为 .unknown（fail-closed）
+        let driver = ScrcpySessionDriver(
+            record: record,
+            identity: identity,
+            isViewOnly: false,
+            configuration: ScrcpySessionConfiguration(adbPath: "/usr/bin/mock-adb", scrcpyServerPath: "/tmp/mock-scrcpy-server"),
+            supervisor: supervisor,
+            adbExecutor: ControlledMockAdbExecutor()
+        )
+        _ = try await driver.start()
+        for _ in 0..<40 {
+            if driver.frameSlot.readLatest() != nil { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(driver.session.currentPermitSnapshot.screenLockState == .defaultUnknown)
+
+        let router = InputRouter()
+        router.register(session: driver.session)
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 496, height: 1080))
+
+        // 1. .unknown 态必须阻断点按，控制套接字收到 0 字节
+        let blockedUnknown = router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+        #expect(blockedUnknown == .rejected(.screenLocked(state: .defaultUnknown)))
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(mockServer.snapshotControlBytes().isEmpty)
+
+        // 2. 显式报告 .unlocked 后，点击正常发送 64 字节
+        driver.session.setScreenLockState(.unlocked)
+        let okTap = router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+        #expect(okTap.wasDispatched)
+        let bytes = await mockServer.waitForControlBytes(atLeast: 64)
+        #expect(bytes.count == 64)
+
+        // 3. 切回 .locked 后立即撤权并阻断，0 新增字节
+        driver.session.setScreenLockState(.locked(reason: "测试锁屏"))
+        let blockedLocked = router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+        #expect(!blockedLocked.wasDispatched)
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(mockServer.snapshotControlBytes().count == 64)
+
+        _ = await driver.stop()
+    }
+
+    @Test("PR 3a 控制连接三态语义：ScrcpyControlConnection 区分 .committed / .notSent / .deliveryUnknown 且故障后永久关闭")
+    func scrcpyControlConnectionThreeStateOutcomeAndOneWayClose() async throws {
+        // 1. 真实 AF_UNIX socketpair：正常发送返回 .committed，对端关闭后 0 字节失败归类为 .notSent 并永久关闭
+        var pair: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer {
+            if pair[0] >= 0 { Darwin.close(pair[0]) }
+            if pair[1] >= 0 { Darwin.close(pair[1]) }
+        }
+
+        let conn1 = ScrcpyControlConnection(fileDescriptor: pair[0], sendTimeoutMilliseconds: 50)
+        let record = DeviceRecord(platform: .android, displayName: "SocketPair", transport: .usb)
+        let session = DeviceSession(
+            record: record,
+            isViewOnly: false,
+            authorizationPolicy: .authorizedUntilRevoked,
+            initialCapabilities: .androidTouchOnly(),
+            initialScreenLockState: .unlocked,
+            initialConnection: conn1
+        )
+        let key = await session.currentSessionKey()
+        let epoch1 = await session.currentConnectionEpoch()
+        _ = await session.acceptFrameMetadata(session: key, frameID: 1, sourceSize: PixelSize(width: 496, height: 1080), orientation: .portrait0)
+        #expect(await session.enableControl(capabilities: .androidTouchOnly(), expectedSession: key, expectedConnectionEpoch: epoch1))
+
+        let router = InputRouter()
+        router.register(session: session)
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 496, height: 1080))
+        #expect(router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport).wasDispatched)
+
+        var recvBuf = [UInt8](repeating: 0, count: 64)
+        let received = recvBuf.withUnsafeMutableBytes { Darwin.recv(pair[1], $0.baseAddress, $0.count, 0) }
+        #expect(received == 64)
+
+        // 关闭对端后再次点按：0 字节写出触发 EPIPE -> .notSent -> 连接永久关闭、撤权并进入故障态
+        Darwin.close(pair[1])
+        pair[1] = -1
+        let failNotSent = router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+        #expect(!failNotSent.wasDispatched)
+        #expect(conn1.isOpen == false)
+        #expect(session.currentPermitSnapshot.activeConnectionID == nil)
+        #expect(session.currentPermitSnapshot.isInputAuthorized == false)
+        #expect(session.currentPermitSnapshot.connectionEpoch > epoch1)
+
+        // 2. 中途部分/跨包写入失败（第 1 包 32B 已写出、第 2 包 EAGAIN/ETIMEDOUT）-> .deliveryUnknown 并永久关闭
+        var pair2: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair2) == 0)
+        defer {
+            if pair2[0] >= 0 { Darwin.close(pair2[0]) }
+            if pair2[1] >= 0 { Darwin.close(pair2[1]) }
+        }
+        let callIndex = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let partialConn = ScrcpyControlConnection(fileDescriptor: pair2[0], sendTimeoutMilliseconds: 50) { _, _, len in
+            let step = callIndex.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            if step == 1 {
+                // 模拟第 1 包仅成功写出前 16 字节后遭遇中断
+                return min(16, len)
+            }
+            errno = EPIPE
+            return -1
+        }
+        let epoch2 = try #require(session.attachControlConnection(partialConn))
+        _ = await session.acceptFrameMetadata(session: key, frameID: 2, sourceSize: PixelSize(width: 496, height: 1080), orientation: .portrait0)
+        #expect(await session.enableControl(capabilities: .androidTouchOnly(), expectedSession: key, expectedConnectionEpoch: epoch2))
+        let preGrant = session.currentPermitSnapshot
+        #expect(await session.grantInputAuthorization(
+            owner: .localUser,
+            expectedSession: preGrant.session,
+            expectedConnectionEpoch: preGrant.connectionEpoch,
+            expectedAuthorizationSequence: preGrant.authorizationSequence
+        ) != nil)
+
+        let partialRes = router.sendTap(to: record.id, viewPoint: CGPoint(x: 248, y: 540), viewport: viewport)
+        if case .deliveryUnknown(_, let connID, let msg) = partialRes {
+            #expect(connID == partialConn.connectionID)
+            #expect(msg.contains("16"))
+        } else {
+            Issue.record("部分写入中断预期触发 .deliveryUnknown，实际：\(partialRes)")
+        }
+        #expect(partialConn.isOpen == false)
+        #expect(session.currentPermitSnapshot.activeConnectionID == nil)
+        #expect(session.currentPermitSnapshot.isInputAuthorized == false)
+        #expect(session.currentPermitSnapshot.connectionEpoch > epoch2)
+        if case .fault = session.currentPermitSnapshot.controlState {} else {
+            Issue.record("部分写入中断后控制态应进入 .fault，实际：\(session.currentPermitSnapshot.controlState)")
+        }
     }
 
     /// 真机有控输入验证入口（默认严格关闭；须同时提供用户明确授权开关、本机回环测试页采集器与目标设备脱敏指纹，
@@ -1261,7 +1437,8 @@ struct AndroidControlledInputOfflineTests {
             identity: target.identity,
             isViewOnly: false,
             configuration: config,
-            supervisor: supervisor
+            supervisor: supervisor,
+            initialScreenLockState: .unlocked
         )
 
         let startReport = try await driver.start()
@@ -1419,7 +1596,8 @@ struct AndroidControlledInputOfflineTests {
             identity: target.identity,
             isViewOnly: false,
             configuration: config,
-            supervisor: supervisor
+            supervisor: supervisor,
+            initialScreenLockState: .unlocked
         )
 
         struct PageCalibration {

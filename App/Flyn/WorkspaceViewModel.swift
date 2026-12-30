@@ -30,7 +30,7 @@ final class LocalReplayProducer: @unchecked Sendable {
 
     let deviceID: UUID
     let frameSlot: LatestFrameSlot
-    let transport: ReplayInputTransport
+    let controlConnection: ReplayControlConnection
 
     private let queue: DispatchQueue
     private let clock: any MonotonicClock
@@ -48,13 +48,13 @@ final class LocalReplayProducer: @unchecked Sendable {
         isViewOnly: Bool,
         initialSession: SessionKey,
         frameSlot: LatestFrameSlot,
-        transport: ReplayInputTransport,
+        controlConnection: ReplayControlConnection,
         clock: any MonotonicClock = SystemMonotonicClock(),
         onFrameProduced: (@Sendable (FrameSnapshot) -> Void)? = nil
     ) {
         self.deviceID = deviceID
         self.frameSlot = frameSlot
-        self.transport = transport
+        self.controlConnection = controlConnection
         self.clock = clock
         self.onFrameProduced = onFrameProduced
         self.queue = DispatchQueue(label: "com.flyn.replay.producer.\(deviceID.uuidString)", qos: .userInitiated)
@@ -147,8 +147,8 @@ final class LocalReplayProducer: @unchecked Sendable {
         }
         guard let current else { return }
 
-        let tapCount = transport.receivedCommands.filter {
-            if case .tap = $0.action { return true }
+        let tapCount = controlConnection.committedRecords.filter {
+            if case .tap = $0.payload.action { return true }
             return false
         }.count
 
@@ -158,10 +158,10 @@ final class LocalReplayProducer: @unchecked Sendable {
             sourceSize: current.sourceSize,
             frameIndex: current.frameID,
             accentIndex: current.watermarkID == "WM-B"
-                ? (transport.activeColorIndex + 2) % 6
-                : (current.watermarkID == "WM-C" ? 3 : transport.activeColorIndex),
+                ? (controlConnection.activeColorIndex + 2) % 6
+                : (current.watermarkID == "WM-C" ? 3 : controlConnection.activeColorIndex),
             isViewOnly: current.isViewOnly,
-            echoes: current.isViewOnly ? [] : transport.recentEchoes,
+            echoes: current.isViewOnly ? [] : controlConnection.recentEchoes,
             watermarkID: current.watermarkID,
             tapCount: current.isViewOnly ? 0 : tapCount,
             sessionGeneration: current.session.generation,
@@ -216,7 +216,7 @@ struct ManagedDeviceEntry: Identifiable {
     let frameSlot: LatestFrameSlot
     let producer: LocalReplayProducer?
     let mirroringController: IPhoneMirroringSessionController?
-    let transport: ReplayInputTransport
+    let controlConnection: ReplayControlConnection
     let nativeSize: PixelSize
     let isPermanentlyViewOnly: Bool
     var snapshot: SessionSnapshot
@@ -451,7 +451,7 @@ final class WorkspaceViewModel {
                 isViewOnly: dev.isPermanentlyViewOnly,
                 initialSession: dev.session.currentSnapshot.session,
                 frameSlot: slot,
-                transport: dev.transport,
+                controlConnection: dev.controlConnection,
                 clock: controller.clock,
                 onFrameProduced: { snapshot in
                     // P1-1 / P1-R2-3：同步每次生产帧至 DeviceSession，并携带 expectedGeometryID 拒收旋转前在途旧方向帧。
@@ -478,7 +478,7 @@ final class WorkspaceViewModel {
                     frameSlot: slot,
                     producer: producer,
                     mirroringController: nil,
-                    transport: dev.transport,
+                    controlConnection: dev.controlConnection,
                     nativeSize: dev.nativeSize,
                     isPermanentlyViewOnly: dev.isPermanentlyViewOnly,
                     snapshot: dev.session.currentSnapshot,
@@ -522,11 +522,11 @@ final class WorkspaceViewModel {
         shortName: String? = nil,
         watermarkID: String = "MIRROR-IOS",
         nativeSize: PixelSize = PixelSize(width: 590, height: 1278),
-        transport: ReplayInputTransport? = nil
+        controlConnection: ReplayControlConnection? = nil
     ) {
         guard !devices.contains(where: { $0.id == mirroring.deviceID }) else { return }
         let snap = mirroring.session.currentSnapshot
-        let resolvedTransport = transport ?? ReplayInputTransport(connected: false, clock: controller.clock)
+        let resolvedConnection = controlConnection ?? ReplayControlConnection(initiallyOpen: false, clock: controller.clock)
         controller.inputRouter.register(session: mirroring.session)
         let entry = ManagedDeviceEntry(
             id: mirroring.deviceID,
@@ -537,7 +537,7 @@ final class WorkspaceViewModel {
             frameSlot: mirroring.frameSlot,
             producer: nil,
             mirroringController: mirroring,
-            transport: resolvedTransport,
+            controlConnection: resolvedConnection,
             nativeSize: nativeSize,
             isPermanentlyViewOnly: snap.isPermanentlyViewOnly,
             snapshot: snap,
@@ -582,8 +582,8 @@ final class WorkspaceViewModel {
                     } else if let liveOrientation = snapshot.latestFrame?.orientation, liveOrientation.isKnown {
                         self.devices[idx].orientation = liveOrientation
                     }
-                    self.devices[idx].receivedTapCount = self.devices[idx].transport.receivedCommands.filter {
-                        if case .tap = $0.action { return true }
+                    self.devices[idx].receivedTapCount = self.devices[idx].controlConnection.committedRecords.filter {
+                        if case .tap = $0.payload.action { return true }
                         return false
                     }.count
                     let currentDisplaySize = snapshot.latestFrame?.displayContentPixelSize
@@ -798,8 +798,8 @@ final class WorkspaceViewModel {
 
     private func refreshEntryCounterAndFrame(deviceID: UUID) {
         guard let idx = devices.firstIndex(where: { $0.id == deviceID }) else { return }
-        devices[idx].receivedTapCount = devices[idx].transport.receivedCommands.filter {
-            if case .tap = $0.action { return true }
+        devices[idx].receivedTapCount = devices[idx].controlConnection.committedRecords.filter {
+            if case .tap = $0.payload.action { return true }
             return false
         }.count
         devices[idx].producer?.triggerImmediateRefresh()

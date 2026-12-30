@@ -314,24 +314,24 @@ public enum ScrcpyControlEncoder {
         return data
     }
 
-    /// 将已通过临界区校验的 VerifiedInputCommand 转为一条或多条 scrcpy 控制帧。
+    /// 将已通过权威许可内核校验并授予写入凭据的 `InputCommandPayload` 转为一条或多条 scrcpy 控制帧。
     /// 注：Android 长按由上层经手势生命周期（`touchDown` → 锁外等待 → `touchUp`）驱动，严禁在同步临界区内睡眠（ADR 0006）。
-    public static func encode(command: VerifiedInputCommand) -> [Data] {
-        switch command.action {
+    public static func encode(payload: InputCommandPayload) -> [Data] {
+        switch payload.action {
         case .touchDown:
-            guard let pixel = command.videoPixelPoint else { return [] }
+            guard let pixel = payload.videoPixelPoint else { return [] }
             return [encodeTouchEvent(action: androidActionDown, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 0)]
         case .touchMove:
-            guard let pixel = command.videoPixelPoint else { return [] }
+            guard let pixel = payload.videoPixelPoint else { return [] }
             return [encodeTouchEvent(action: androidActionMove, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 0)]
         case .touchUp:
-            guard let pixel = command.videoPixelPoint else { return [] }
+            guard let pixel = payload.videoPixelPoint else { return [] }
             return [encodeTouchEvent(action: androidActionUp, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0, actionButton: 0, buttons: 0)]
         case .touchCancel:
-            let fallback = command.videoPixelPoint ?? VideoPixelPoint(x: 0, y: 0, videoWidth: 1, videoHeight: 1)
+            let fallback = payload.videoPixelPoint ?? VideoPixelPoint(x: 0, y: 0, videoWidth: 1, videoHeight: 1)
             return [encodeTouchEvent(action: androidActionCancel, pointerID: pointerIDGenericFinger, point: fallback, pressure: 0, actionButton: 0, buttons: 0)]
         case .tap:
-            guard let pixel = command.videoPixelPoint else { return [] }
+            guard let pixel = payload.videoPixelPoint else { return [] }
             return [
                 encodeTouchEvent(action: androidActionDown, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0xFFFF, actionButton: 0, buttons: 0),
                 encodeTouchEvent(action: androidActionUp, pointerID: pointerIDGenericFinger, point: pixel, pressure: 0, actionButton: 0, buttons: 0)

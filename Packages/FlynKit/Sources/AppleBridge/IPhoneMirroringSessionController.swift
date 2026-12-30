@@ -222,10 +222,11 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
     public init(
         record: DeviceRecord,
         controlMode: IPhoneMirroringControlMode = .noControlChannel(),
-        transport: (any SynchronousInputTransport)? = nil,
+        initialConnection: (any ControlConnection)? = nil,
         bindingVerifier: DeviceBindingVerifier = DeviceBindingVerifier(),
         timeline: EventTimeline = EventTimeline(),
-        clock: any MonotonicClock = SystemMonotonicClock()
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        initialScreenLockState: ScreenLockState = .defaultUnknown
     ) {
         let isExplicitViewOnly: Bool
         let bindingRequired: Bool
@@ -264,10 +265,13 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
             record: record,
             isViewOnly: isExplicitViewOnly,
             bindingRequired: bindingRequired,
+            authorizationPolicy: .authorizedUntilRevoked,
             initialCapabilities: initialCaps,
             initialTier: .control,
+            activeOwner: .localUser,
+            initialScreenLockState: initialScreenLockState,
             clock: clock,
-            transport: transport
+            initialConnection: initialConnection
         )
         let slot = LatestFrameSlot(deviceID: record.id)
         let initialSessionKey = createdSession.currentSnapshot.session
@@ -783,20 +787,39 @@ public final class IPhoneMirroringSessionController: @unchecked Sendable {
             caps.text = blocked
             caps.video = sessionHasFreshFrame ? .available : .unavailable(reason: "等待视频流")
             caps.capture = sessionHasFreshFrame ? .available : .unavailable(reason: "尚未收到画面")
-            session.updateControl(state: .awaitingBinding(reason: reason), capabilities: caps)
+            _ = session.disableControl(
+                reason: reason,
+                capabilities: caps,
+                controlState: .awaitingBinding(reason: reason)
+            )
 
         case .verifiedControlChannel(let route, let profile, let proof):
             guard proof.isValid(at: clock.nowNanoseconds()) else {
                 var caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: false)
                 caps.video = sessionHasFreshFrame ? .available : .unavailable(reason: "等待视频流")
                 caps.capture = sessionHasFreshFrame ? .available : .unavailable(reason: "尚未收到画面")
-                session.updateControl(state: .awaitingBinding(reason: "同机核对证明已过期，保持仅投屏"), capabilities: caps)
+                _ = session.disableControl(
+                    reason: "同机核对证明已过期，保持仅投屏",
+                    capabilities: caps,
+                    controlState: .awaitingBinding(reason: "同机核对证明已过期，保持仅投屏")
+                )
                 return
             }
             let caps = bindingVerifier.buildCapabilities(route: route, profile: profile, hasVerifiedBinding: true)
             if sessionHasFreshFrame {
-                session.setBindingProof(proof)
-                session.updateControl(state: .ready, capabilities: caps)
+                let permitSnap = session.currentPermitSnapshot
+                guard permitSnap.activeConnectionID != nil else { return }
+                if session.setBindingProof(
+                    proof,
+                    expectedSession: permitSnap.session,
+                    expectedConnectionEpoch: permitSnap.connectionEpoch
+                ) {
+                    _ = session.enableControl(
+                        capabilities: caps,
+                        expectedSession: permitSnap.session,
+                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                    )
+                }
             }
         }
     }

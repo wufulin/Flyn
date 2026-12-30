@@ -729,7 +729,13 @@ struct FLY004NativeWindowOfflineRegressionTests {
                 recoverable: true,
                 keepVideoFrozen: false
             )
-            await devA.session.markRecovered(controlReady: true, capabilities: .fullReplay)
+            let snap = devA.session.currentPermitSnapshot
+            _ = await devA.session.markRecovered(
+                controlReady: true,
+                capabilities: .fullReplay,
+                expectedSession: snap.session,
+                expectedConnectionEpoch: snap.connectionEpoch
+            )
         }
         #expect(devA.session.currentSnapshot.session.generation == 7)
 

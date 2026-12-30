@@ -45,7 +45,7 @@ public struct AndroidGestureExecutionResult: Sendable, Equatable {
 /// 面向 Android `control=true` 的受控动作编排器。
 ///
 /// 安全边界（ADR 0006）：
-/// - 所有触控与按键动作严格经 `InputRouter` → `DeviceInputExecutor` → `AtomicInputPermitBox` 临界区校验后发送，绝不绕过只读阻断、会话代次或几何代次门禁；
+/// - 所有触控与按键动作严格经 `InputRouter` → `DeviceInputExecutor` → `DevicePermitStateMachine` 单一权威状态机一次性令牌核验后发送，绝不绕过只读阻断、锁屏阻断、会话代次或几何代次门禁；
 /// - 点按接触时长、长按停留与滑动步进等待全部发生在锁外异步挂起点，临界区内零 `await` / 零睡眠；
 /// - 若停留或滑动中途发生仅投屏切换、流中旋转或会话断连，立即中止后续步骤并返回明确拒绝原因。
 public enum AndroidControlSequencer {

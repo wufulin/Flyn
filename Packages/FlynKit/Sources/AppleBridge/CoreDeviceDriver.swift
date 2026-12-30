@@ -61,92 +61,116 @@ public struct CoreDeviceBridgeLaunchOptions: Sendable, Equatable {
     }
 }
 
-/// 同步输入传输实现（ADR 0006）：在 DeviceInputExecutor 同步临界区内直接将版本化 NDJSON 写入桥接进程 stdin，绝不出现 await。
-public final class CoreDeviceInputTransport: SynchronousInputTransport, @unchecked Sendable {
-    private struct State {
-        var handle: (any ManagedProcessHandle)?
-        var connected: Bool = false
-    }
-
-    private let lock = OSAllocatedUnfairLock(initialState: State())
-    private let deadlineWindowMillis: UInt64
-
-    public init(deadlineWindowMillis: UInt64 = 1_500) {
-        self.deadlineWindowMillis = deadlineWindowMillis
-    }
-
-    public func attach(handle: any ManagedProcessHandle) {
-        lock.withLock { state in
-            state.handle = handle
-            state.connected = handle.isRunning
-        }
-    }
-
-    public func detach() {
-        lock.withLock { state in
-            state.handle = nil
-            state.connected = false
-        }
-    }
-
-    public var isConnected: Bool {
-        lock.withLock { state in
-            state.connected && (state.handle?.isRunning ?? false)
-        }
-    }
-
-    public func send(_ command: VerifiedInputCommand) throws {
-        let handle = lock.withLock { state -> (any ManagedProcessHandle)? in
-            guard state.connected, let h = state.handle, h.isRunning else { return nil }
-            return h
-        }
-        guard let handle else {
-            throw CoreDeviceDriverError.bridgeRejected(method: "input", code: "disconnected", message: "桥接进程未连接")
-        }
-
-        guard let (method, params) = Self.translate(command) else {
-            return
-        }
-
-        let nowMillis = UInt64(Date().timeIntervalSince1970 * 1000)
-        let message = BridgeRequestMessage(
-            deviceID: command.session.deviceID,
-            sessionGeneration: command.session.generation,
-            deadlineEpochMillis: nowMillis + deadlineWindowMillis,
-            method: method,
-            parameters: params
-        )
-        let encoded = try BridgePipeCodec.encodeRequest(message)
-        try handle.writeStdin(encoded)
-    }
-
-    public static func translate(_ command: VerifiedInputCommand) -> (method: String, parameters: [String: String])? {
+/// CoreDevice 控制载荷翻译器：将已通过权威内核校验的 `InputCommandPayload` 转为桥接 NDJSON 方法与参数。
+public enum CoreDeviceControlTranslator {
+    public static func translate(_ payload: InputCommandPayload) -> (method: String, parameters: [String: String])? {
         func formatCoord(_ value: Double) -> String {
             String(format: "%.6f", value)
         }
 
-        switch command.action {
+        switch payload.action {
         case .tap:
-            guard let p = command.protocolPoint else { return nil }
+            guard let p = payload.protocolPoint else { return nil }
             return ("tap", ["u": formatCoord(p.u), "v": formatCoord(p.v), "holdMs": "50"])
         case .touchDown:
-            guard let p = command.protocolPoint else { return nil }
+            guard let p = payload.protocolPoint else { return nil }
             return ("touch_down", ["u": formatCoord(p.u), "v": formatCoord(p.v)])
         case .touchMove:
-            guard let p = command.protocolPoint else { return nil }
+            guard let p = payload.protocolPoint else { return nil }
             return ("touch_move", ["u": formatCoord(p.u), "v": formatCoord(p.v)])
         case .touchUp:
-            guard let p = command.protocolPoint else { return nil }
+            guard let p = payload.protocolPoint else { return nil }
             return ("touch_up", ["u": formatCoord(p.u), "v": formatCoord(p.v)])
         case .touchCancel:
+            // 注：Python 桥接侧对无坐标 `touch_cancel` 当前以 (0.5, 0.5) 抬起兜底，真实真机语义待真机实测确认后再收口。
             return ("touch_cancel", [:])
         case .hold(_, let durationMs):
-            guard let p = command.protocolPoint else { return nil }
+            guard let p = payload.protocolPoint else { return nil }
             return ("hold", ["u": formatCoord(p.u), "v": formatCoord(p.v), "durationMs": "\(durationMs)"])
         case .home:
             return ("home", [:])
         case .back, .keyDown, .keyUp, .commitText:
             return nil
+        }
+    }
+}
+
+/// 不可重绑定的 CoreDevice 同步控制连接（ADR 0006）：
+/// - 单次有效，`close()` 或任意写入失败后永久关闭不可重开，绝不对外暴露可写引用；
+/// - 每次 `write(_:capability:)` 必须先通过 `capability.authorizeSingleWrite(on: self, payload: payload)` 原子核验；
+/// - 仅借用由 `CoreDeviceDriver` 托管的 `ManagedProcessHandle`，不在 `close()` 内调用 `handle.closeStdin()`；驱动在 `stop()` 中须先 `detachControlConnection` 再关闭 stdin 管道。
+internal final class CoreDeviceControlConnection: ControlConnection, @unchecked Sendable {
+    private struct State {
+        var handle: (any ManagedProcessHandle)?
+        var open: Bool
+    }
+
+    public let connectionID: UUID
+    private let lock: OSAllocatedUnfairLock<State>
+    private let deadlineWindowMillis: UInt64
+
+    internal init(
+        handle: any ManagedProcessHandle,
+        connectionID: UUID = UUID(),
+        deadlineWindowMillis: UInt64 = 1_500
+    ) {
+        self.connectionID = connectionID
+        self.deadlineWindowMillis = deadlineWindowMillis
+        let running = handle.isRunning
+        self.lock = OSAllocatedUnfairLock(initialState: State(handle: running ? handle : nil, open: running))
+    }
+
+    public var isOpen: Bool {
+        lock.withLock { state in
+            state.open && (state.handle?.isRunning ?? false)
+        }
+    }
+
+    public func close() {
+        lock.withLock { state in
+            state.open = false
+            state.handle = nil
+        }
+    }
+
+    public func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
+        guard capability.authorizeSingleWrite(on: self, payload: payload) else {
+            return .notSent(reason: "写入能力凭据无效、已过期、已消费或与连接/负载不匹配")
+        }
+        guard let (method, params) = CoreDeviceControlTranslator.translate(payload) else {
+            return .notSent(reason: "CoreDevice 控制通道不支持该输入动作")
+        }
+
+        let nowMillis = UInt64(Date().timeIntervalSince1970 * 1000)
+        let message = BridgeRequestMessage(
+            deviceID: payload.session.deviceID,
+            sessionGeneration: payload.session.generation,
+            deadlineEpochMillis: nowMillis + deadlineWindowMillis,
+            method: method,
+            parameters: params
+        )
+        let encoded: Data
+        do {
+            encoded = try BridgePipeCodec.encodeRequest(message)
+        } catch {
+            return .notSent(reason: "CoreDevice 控制报文编码失败：\(error)")
+        }
+
+        return lock.withLock { state in
+            guard state.open, let handle = state.handle, handle.isRunning else {
+                state.open = false
+                state.handle = nil
+                return .notSent(reason: "iPhone 桥接进程未连接或已关闭")
+            }
+            do {
+                try handle.writeStdin(encoded)
+                return .committed
+            } catch {
+                // `writeStdin` 抛出时无法保证 0 字节离开本进程，按 fail-closed 归类为 `.deliveryUnknown` 并永久关闭本连接。
+                state.open = false
+                state.handle = nil
+                return .deliveryUnknown(reason: "iPhone 桥接控制写入失败：\(error)")
+            }
         }
     }
 }
@@ -357,14 +381,18 @@ public struct CoreDeviceStopReport: Sendable, Equatable {
 /// 关键架构边界：
 /// - 桥接进程仅通过 `ProcessSupervisor` 启动与回收，写入原子账本并支持崩溃后清理；
 /// - 视频热路径在 `PrivateUnixVideoServer` 串行队列 → `VideoToolboxDecoder` 串行队列 → `LatestFrameSlot` 运行，不经过 MainActor 或 `DeviceSession` actor；
-/// - 输入热路径经 `DeviceInputExecutor` 同步临界区 → `CoreDeviceInputTransport.send` 同步写入桥接 stdin；
+/// - 输入热路径经 `DeviceInputExecutor` → `DevicePermitStateMachine` 一次性令牌核验后由内部不可重绑定 `CoreDeviceControlConnection` 写入桥接 stdin；
 /// - `isViewOnly == true` 时同时在 Swift 分发层与 Python 桥双层阻断输入。
 public actor CoreDeviceDriver {
     public nonisolated let deviceID: UUID
     public nonisolated let session: DeviceSession
     public nonisolated let frameSlot: LatestFrameSlot
     public nonisolated let decoder: VideoToolboxDecoder
-    public nonisolated let inputTransport: CoreDeviceInputTransport
+
+    /// 只读连接状态投影（禁止对外暴露可写 `ControlConnection` 引用）。
+    public nonisolated var isControlConnected: Bool {
+        session.currentPermitSnapshot.activeConnectionID != nil
+    }
 
     private let identity: DeviceIdentityToken
     private let supervisor: ProcessSupervisor
@@ -377,7 +405,9 @@ public actor CoreDeviceDriver {
     private var processHandle: (any ManagedProcessHandle)?
     private var videoServer: PrivateUnixVideoServer?
     private var isStopped: Bool = false
-    private var lastSyncedGeometry: (PixelSize, VideoOrientation)?
+    private var metadataSyncContinuation: AsyncStream<FrameSnapshot>.Continuation?
+    private var metadataSyncTask: Task<Void, Never>?
+    private let syncedGeoLock = OSAllocatedUnfairLock<(PixelSize, VideoOrientation)?>(initialState: nil)
 
     private struct PendingRequest {
         let expectedSession: SessionKey
@@ -394,17 +424,20 @@ public actor CoreDeviceDriver {
         launchOptions: CoreDeviceBridgeLaunchOptions,
         bindingVerifier: DeviceBindingVerifier = DeviceBindingVerifier(),
         timeline: EventTimeline = EventTimeline(),
-        clock: any MonotonicClock = SystemMonotonicClock()
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        initialScreenLockState: ScreenLockState = .defaultUnknown
     ) {
-        let transport = CoreDeviceInputTransport()
         let session = DeviceSession(
             record: record,
             isViewOnly: isViewOnly,
             bindingRequired: !isViewOnly,
+            authorizationPolicy: .authorizedUntilRevoked,
             initialCapabilities: isViewOnly ? .viewOnly(reason: "仅投屏模式已关闭控制") : Capabilities(),
             initialTier: .control,
+            activeOwner: .localUser,
+            initialScreenLockState: initialScreenLockState,
             clock: clock,
-            transport: transport
+            initialConnection: nil
         )
         let frameSlot = LatestFrameSlot(deviceID: record.id)
         let initialKey = session.currentSnapshot.session
@@ -420,7 +453,6 @@ public actor CoreDeviceDriver {
         self.session = session
         self.frameSlot = frameSlot
         self.decoder = decoder
-        self.inputTransport = transport
         self.supervisor = supervisor
         self.launchOptions = launchOptions
         self.bindingVerifier = bindingVerifier
@@ -465,27 +497,68 @@ public actor CoreDeviceDriver {
         self.videoServer = server
         server.startAccepting()
 
-        // 当 VideoToolbox 解出首帧或分辨率/方向变更时，异步同步一次 FrameSnapshot 元数据到 DeviceSession。
-        let syncedGeoLock = OSAllocatedUnfairLock<(PixelSize, VideoOrientation)?>(initialState: nil)
+        // 单一 FIFO 通道串行向 DeviceSession 投递首帧与几何变化元数据；首帧核对通过后若控制处于 `.awaitingBinding` 且同机证明有效，
+        // 使用受护栏保护的 `enableControl(capabilities: nil, ..., expectedStateRevision:, requireAwaitingBinding: true)` 原子启控。
+        metadataSyncContinuation?.finish()
+        metadataSyncTask?.cancel()
+        syncedGeoLock.withLock { $0 = nil }
+        let geoLock = self.syncedGeoLock
+        let clockRef = self.clock
+        let (metadataStream, metadataContinuation) = AsyncStream.makeStream(of: FrameSnapshot.self)
+        self.metadataSyncContinuation = metadataContinuation
+        self.metadataSyncTask = Task {
+            for await snapshot in metadataStream {
+                guard await sessionRef.currentSessionKey() == snapshot.session else { continue }
+                let accepted = await sessionRef.acceptFrameMetadata(
+                    session: snapshot.session,
+                    frameID: snapshot.frameID,
+                    sourceSize: snapshot.sourceSize,
+                    orientation: snapshot.orientation,
+                    activeCrop: snapshot.activeCrop,
+                    receivedAtNanoseconds: snapshot.receivedAtNanoseconds
+                )
+                guard accepted != nil else {
+                    geoLock.withLock { current in
+                        if let existing = current, existing.0 == snapshot.sourceSize && existing.1 == snapshot.orientation {
+                            current = nil
+                        }
+                    }
+                    continue
+                }
+                let snap = sessionRef.currentPermitSnapshot
+                if !snap.isViewOnly,
+                   snap.session == snapshot.session,
+                   snap.activeConnectionID != nil,
+                   snap.videoState.isReady,
+                   !snap.requiresFreshFrameForControl,
+                   !snap.videoInputFrozen,
+                   case .awaitingBinding = snap.controlState,
+                   (!snap.bindingRequired || snap.bindingProof?.isValid(at: clockRef.nowNanoseconds()) == true) {
+                    _ = await sessionRef.enableControl(
+                        capabilities: nil,
+                        expectedSession: snap.session,
+                        expectedConnectionEpoch: snap.connectionEpoch,
+                        expectedStateRevision: snap.stateRevision,
+                        requireAwaitingBinding: true
+                    )
+                }
+            }
+        }
+
         frameSlot.setOnFrameAvailable { snapshot in
-            let needsSync = syncedGeoLock.withLock { current -> Bool in
-                if let current, current.0 == snapshot.sourceSize && current.1 == snapshot.orientation {
+            let permitSnap = sessionRef.currentPermitSnapshot
+            let awaitingFreshFrame = permitSnap.requiresFreshFrameForControl || permitSnap.videoInputFrozen
+            let needsSync = geoLock.withLock { current -> Bool in
+                if !awaitingFreshFrame,
+                   let current,
+                   current.0 == snapshot.sourceSize && current.1 == snapshot.orientation {
                     return false
                 }
                 current = (snapshot.sourceSize, snapshot.orientation)
                 return true
             }
             if needsSync {
-                Task {
-                    _ = await sessionRef.acceptFrameMetadata(
-                        session: snapshot.session,
-                        frameID: snapshot.frameID,
-                        sourceSize: snapshot.sourceSize,
-                        orientation: snapshot.orientation,
-                        activeCrop: snapshot.activeCrop,
-                        receivedAtNanoseconds: snapshot.receivedAtNanoseconds
-                    )
-                }
+                metadataContinuation.yield(snapshot)
             }
         }
 
@@ -557,16 +630,38 @@ public actor CoreDeviceDriver {
                         profile: profile,
                         hasVerifiedBinding: true
                     )
-                    inputTransport.attach(handle: spawned.handle)
-                    await session.setBindingProof(proof)
-                    await session.updateControl(state: indigoConnected ? .ready : .fault(reason: "Indigo HID 未连接", recoverable: true), capabilities: caps)
+                    if indigoConnected {
+                        let conn = CoreDeviceControlConnection(handle: spawned.handle)
+                        if let epoch = session.attachControlConnection(conn) {
+                            _ = await session.setBindingProof(
+                                proof,
+                                expectedSession: currentSession,
+                                expectedConnectionEpoch: epoch
+                            )
+                            _ = await session.enableControl(
+                                capabilities: caps,
+                                expectedSession: currentSession,
+                                expectedConnectionEpoch: epoch
+                            )
+                        }
+                    } else {
+                        _ = await session.disableControl(
+                            reason: "Indigo HID 未连接",
+                            capabilities: caps,
+                            controlState: .fault(reason: "Indigo HID 未连接", recoverable: true)
+                        )
+                    }
                 case .rejected(let reason):
                     let caps = bindingVerifier.buildCapabilities(
                         route: .routeBUnifiedCoreDevice,
                         profile: profile,
                         hasVerifiedBinding: false
                     )
-                    await session.updateControl(state: .awaitingBinding(reason: reason.userMessage), capabilities: caps)
+                    _ = await session.disableControl(
+                        reason: reason.userMessage,
+                        capabilities: caps,
+                        controlState: .awaitingBinding(reason: reason.userMessage)
+                    )
                 }
             }
 
@@ -600,15 +695,21 @@ public actor CoreDeviceDriver {
         }
     }
 
-    /// 切换仅投屏模式（先在 DeviceSession 撤销许可并清空输入队列，再通知桥接进程关闭 HID）。
+    /// 切换仅投屏模式（先在权威状态机摘除控制连接并撤销许可、清空输入队列，再通知桥接进程关闭 HID）。
     public func setViewOnly(_ viewOnly: Bool) async {
-        await session.setViewOnly(viewOnly)
-        if viewOnly {
-            inputTransport.detach()
-        } else if let handle = processHandle, handle.isRunning {
-            inputTransport.attach(handle: handle)
+        if viewOnly && session.currentPermitSnapshot.activeConnectionID != nil {
+            session.detachControlConnection(allowTrustedCancel: false, reason: "仅投屏模式已关闭控制")
         }
+        await session.setViewOnly(viewOnly)
         let key = await session.currentSessionKey()
+        if viewOnly {
+            decoder.adoptSessionKey(key)
+            syncedGeoLock.withLock { $0 = nil }
+        } else if let handle = processHandle, handle.isRunning, session.currentPermitSnapshot.activeConnectionID == nil {
+            let freshConn = CoreDeviceControlConnection(handle: handle)
+            _ = session.attachControlConnection(freshConn)
+            syncedGeoLock.withLock { $0 = nil }
+        }
         _ = try? await sendRPC(
             method: "set_view_only",
             parameters: ["viewOnly": viewOnly ? "true" : "false"],
@@ -620,7 +721,12 @@ public actor CoreDeviceDriver {
     @discardableResult
     public func stop() async -> CoreDeviceStopReport {
         isStopped = true
-        inputTransport.detach()
+        session.detachControlConnection(allowTrustedCancel: false, reason: "已停止 CoreDevice 会话")
+        frameSlot.setOnFrameAvailable(nil)
+        metadataSyncContinuation?.finish()
+        metadataSyncContinuation = nil
+        metadataSyncTask?.cancel()
+        metadataSyncTask = nil
 
         var activeAfterStop = 0
         var rtpPackets: UInt64 = 0
@@ -738,7 +844,7 @@ public actor CoreDeviceDriver {
 
     private func handleBridgeUnexpectedExit(exitCode: Int32) async {
         guard !isStopped else { return }
-        inputTransport.detach()
+        session.detachControlConnection(allowTrustedCancel: false, reason: "iPhone 桥接进程异常退出（状态码 \(exitCode)）")
         failAllPendingRequests(with: CoreDeviceDriverError.bridgeExitedUnexpectedly(exitCode))
         decoder.markStreamInterrupted()
         _ = await session.invalidateSessionAndBeginReconnect(

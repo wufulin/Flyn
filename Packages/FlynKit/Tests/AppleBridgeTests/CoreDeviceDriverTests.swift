@@ -1,4 +1,4 @@
-import AppleBridge
+@testable import AppleBridge
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -15,7 +15,7 @@ private final class MockCoreDeviceBridgeHandle: ManagedProcessHandle, @unchecked
     let processGroupID: Int32 = 4242
     let startTimeUnixMicros: Int64 = 1_700_000_000_000_000
 
-    private let lock = OSAllocatedUnfairLock(initialState: (running: true, receivedRequests: [BridgeRequestMessage]()))
+    private let lock = OSAllocatedUnfairLock(initialState: (running: true, failNextWriteStdin: false, receivedRequests: [BridgeRequestMessage]()))
     private let onStdoutLine: @Sendable (Data) -> Void
     private let onExit: @Sendable (Int32) -> Void
     private let onRequest: @Sendable (BridgeRequestMessage, @escaping @Sendable (BridgeResponseMessage) -> Void) -> Void
@@ -36,8 +36,20 @@ private final class MockCoreDeviceBridgeHandle: ManagedProcessHandle, @unchecked
         lock.withLock { $0.receivedRequests }
     }
 
+    func setFailNextWriteStdin(_ shouldFail: Bool) {
+        lock.withLock { $0.failNextWriteStdin = shouldFail }
+    }
+
     func writeStdin(_ data: Data) throws {
-        guard isRunning else { throw ProcessSupervisorError.stdinUnavailable }
+        let shouldFail = lock.withLock { state -> Bool in
+            guard state.running else { return true }
+            if state.failNextWriteStdin {
+                state.failNextWriteStdin = false
+                return true
+            }
+            return false
+        }
+        guard !shouldFail else { throw ProcessSupervisorError.stdinUnavailable }
         let line = data.last == 0x0A ? data.dropLast() : data
         let req = try JSONDecoder().decode(BridgeRequestMessage.self, from: line)
         lock.withLock { $0.receivedRequests.append(req) }
@@ -377,20 +389,24 @@ struct CoreDeviceDriverTests {
             identity: identity,
             isViewOnly: false,
             supervisor: supervisor,
-            launchOptions: CoreDeviceBridgeLaunchOptions(executablePath: "/usr/bin/mock-bridge", arguments: ["--stdio"])
+            launchOptions: CoreDeviceBridgeLaunchOptions(executablePath: "/usr/bin/mock-bridge", arguments: ["--stdio"]),
+            initialScreenLockState: .unlocked
         )
 
         let connReport = try await driver.start(startVideo: true)
         #expect(connReport.videoStarted == true)
         #expect(connReport.indigoConnected == true)
+        #expect(driver.isControlConnected == true)
 
         // 核验：真实 UDID 绝不出现在命令行参数中（防止 ps aux 泄露）。
         let spec = try #require(backend.launchedSpecs.first)
         #expect(!spec.arguments.joined(separator: " ").contains(secretUDID))
 
-        // 等待 AF_UNIX 视频帧完成 VideoToolbox 硬件解码并同步到 DeviceSession。
+        // 等待 AF_UNIX 视频帧完成 VideoToolbox 硬件解码、元数据同步并完成受护栏启控。
         for _ in 0..<40 {
-            if driver.frameSlot.readLatest() != nil && driver.session.currentSnapshot.latestFrame != nil {
+            if driver.frameSlot.readLatest() != nil
+                && driver.session.currentSnapshot.latestFrame != nil
+                && driver.session.currentSnapshot.controlState.isReady {
                 break
             }
             try? await Task.sleep(for: .milliseconds(25))
@@ -398,6 +414,7 @@ struct CoreDeviceDriverTests {
         let decodedFrame = try #require(driver.frameSlot.readLatest())
         #expect(decodedFrame.snapshot.sourceSize == PixelSize(width: 320, height: 640))
         #expect(driver.session.currentSnapshot.latestFrame != nil)
+        #expect(driver.session.currentSnapshot.controlState.isReady == true)
 
         // 通过 InputRouter 发送点击，核验同步写入到桥接 stdin。
         let router = InputRouter()
@@ -425,6 +442,120 @@ struct CoreDeviceDriverTests {
         #expect(stopReport.activeMediaSessionsAfterStop == 0)
         #expect(stopReport.decodedFrames >= 1)
         #expect(await supervisor.runningEntries().isEmpty)
+    }
+
+    @Test("PR 3a 安全门禁：CoreDeviceDriver 默认锁屏态 .unknown fail-closed，写入故障按 .deliveryUnknown 永久关闭连接并撤权")
+    func coreDeviceDriverDefaultUnknownLockStateAndWriteFailureFailClosed() async throws {
+        let ledgerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flyn-driver-lock-fail-\(UUID().uuidString)")
+            .appendingPathComponent("ledger.json")
+        defer { try? FileManager.default.removeItem(at: ledgerURL.deletingLastPathComponent()) }
+
+        let keyframePayload = try #require(OfflineVideoFixtureHelper.encodeOneH264Keyframe(size: PixelSize(width: 320, height: 640)))
+        let backend = MockCoreDeviceProcessBackend { req, reply in
+            switch req.method {
+            case "connect":
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true,
+                    payload: [
+                        "productType": "iPhone15,4",
+                        "displayServiceAvailable": "true",
+                        "indigoHIDAvailable": "true",
+                        "indigoConnected": "true",
+                        "width": "320",
+                        "height": "640",
+                        "rsdSessionToken": "rsd-mock-lock"
+                    ]
+                ))
+            case "start_video":
+                let sockPath = req.parameters["videoSocketPath"] ?? ""
+                let framePacket = CoreDeviceVideoFramePacket(
+                    sessionGeneration: req.sessionGeneration,
+                    orientation: .portrait0,
+                    unit: EncodedVideoUnit(
+                        codec: .h264,
+                        framing: .lengthPrefixed4Byte,
+                        payload: keyframePayload,
+                        presentationTimestampNanoseconds: 1_000_000,
+                        isConfig: false,
+                        isKeyframe: true
+                    )
+                )
+                let rawPacket = CoreDeviceVideoStreamDemuxer.encodePacket(framePacket)
+                DispatchQueue.global().async {
+                    _ = OfflineVideoFixtureHelper.sendPacketToUnixSocket(path: sockPath, data: rawPacket)
+                }
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true,
+                    payload: ["streamStarted": "true"]
+                ))
+            default:
+                reply(BridgeResponseMessage(
+                    requestID: req.requestID,
+                    deviceID: req.deviceID,
+                    sessionGeneration: req.sessionGeneration,
+                    ok: true
+                ))
+            }
+        }
+
+        let supervisor = ProcessSupervisor(ledgerURL: ledgerURL, backend: backend)
+        let identity = DeviceIdentityToken(verifiedIdentifier: "00008120-00LOCKFAIL000001")
+        let record = DeviceRecord(platform: .iOS, verifiedIdentity: identity, displayName: "Mock iPhone Lock", transport: .usb)
+
+        // 不传 initialScreenLockState：默认必须为 .unknown（fail-closed）
+        let driver = CoreDeviceDriver(
+            record: record,
+            identity: identity,
+            isViewOnly: false,
+            supervisor: supervisor,
+            launchOptions: CoreDeviceBridgeLaunchOptions(executablePath: "/usr/bin/mock-bridge", arguments: ["--stdio"])
+        )
+        _ = try await driver.start(startVideo: true)
+        for _ in 0..<40 {
+            if driver.session.currentSnapshot.latestFrame != nil && driver.session.currentSnapshot.controlState.isReady {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(driver.session.currentPermitSnapshot.screenLockState == .defaultUnknown)
+
+        let router = InputRouter()
+        router.register(session: driver.session)
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 320, height: 640))
+        let handle = try #require(backend.lastHandle)
+
+        // 1. .unknown 态阻断点击，stdin 收到 0 条 tap
+        let unknownTap = router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport)
+        #expect(unknownTap == .rejected(.screenLocked(state: .defaultUnknown)))
+        #expect(handle.receivedRequests.filter { $0.method == "tap" }.isEmpty)
+
+        // 2. 显式报告 .unlocked 后，点击正常发送 1 条 tap
+        driver.session.setScreenLockState(.unlocked)
+        #expect(router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport).wasDispatched)
+        #expect(handle.receivedRequests.filter { $0.method == "tap" }.count == 1)
+
+        // 3. 模拟桥接 stdin 写入故障：归类为 .deliveryUnknown、连接永久关闭、撤权、进入 .fault；即使进程仍 isRunning，后续点击也必须继续拒绝
+        let epochBeforeFail = driver.session.currentPermitSnapshot.connectionEpoch
+        handle.setFailNextWriteStdin(true)
+        let failedTap = router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport)
+        #expect(failedTap.isDeliveryUnknown)
+        #expect(driver.isControlConnected == false)
+        #expect(driver.session.currentPermitSnapshot.isInputAuthorized == false)
+        #expect(driver.session.currentPermitSnapshot.connectionEpoch > epochBeforeFail)
+        if case .fault = driver.session.currentPermitSnapshot.controlState {} else {
+            Issue.record("写入故障后控制态应进入 .fault，实际：\(driver.session.currentPermitSnapshot.controlState)")
+        }
+        #expect(!router.sendTap(to: record.id, viewPoint: CGPoint(x: 160, y: 320), viewport: viewport).wasDispatched)
+        #expect(handle.receivedRequests.filter { $0.method == "tap" }.count == 1)
+
+        _ = await driver.stop()
     }
 
     @Test("桥接脚本已打包在 AppleBridge 资源包内")

@@ -351,32 +351,36 @@ struct AndroidBridgeTests {
 
     @Test("scrcpy 控制消息编码字节长度与像素坐标正确")
     func scrcpyControlEncoderSerializesTouchAndHome() {
-        let cmd = VerifiedInputCommand(
+        let cmd = InputCommandPayload(
             session: SessionKey(deviceID: UUID(), generation: 1),
+            connectionEpoch: 1,
             geometryID: 1,
+            authorizationSequence: 1,
             gestureID: nil,
             sequence: 1,
             action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
             protocolPoint: NormalizedPoint(u: 0.5, v: 0.5),
             videoPixelPoint: VideoPixelPoint(x: 540, y: 1170, videoWidth: 1080, videoHeight: 2340)
         )
-        let frames = ScrcpyControlEncoder.encode(command: cmd)
+        let frames = ScrcpyControlEncoder.encode(payload: cmd)
         #expect(frames.count == 2)
         #expect(frames[0].count == 32 && frames[1].count == 32)
         #expect(frames[0][0] == ScrcpyControlEncoder.messageTypeInjectTouchEvent)
         #expect(frames[0][1] == ScrcpyControlEncoder.androidActionDown)
         #expect(frames[1][1] == ScrcpyControlEncoder.androidActionUp)
 
-        let homeCmd = VerifiedInputCommand(
+        let homeCmd = InputCommandPayload(
             session: SessionKey(deviceID: UUID(), generation: 1),
+            connectionEpoch: 1,
             geometryID: 1,
+            authorizationSequence: 1,
             gestureID: nil,
             sequence: 2,
             action: .home,
             protocolPoint: nil,
             videoPixelPoint: nil
         )
-        let homeFrames = ScrcpyControlEncoder.encode(command: homeCmd)
+        let homeFrames = ScrcpyControlEncoder.encode(payload: homeCmd)
         #expect(homeFrames.count == 2)
         #expect(homeFrames[0].count == 14 && homeFrames[1].count == 14)
         #expect(homeFrames[0][0] == ScrcpyControlEncoder.messageTypeInjectKeycode)
@@ -438,15 +442,20 @@ struct AndroidBridgeTests {
         let monitor = AdbServerMonitor()
 
         func makeSession(platform: DevicePlatform, name: String) async -> DeviceSession {
+            let conn = ReplayControlConnection(initiallyOpen: true, clock: clock)
             let s = DeviceSession(
                 record: DeviceRecord(platform: platform, displayName: name, transport: .usb),
                 isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
                 initialCapabilities: .touchOnly(),
-                clock: clock
+                initialScreenLockState: .unlocked,
+                clock: clock,
+                initialConnection: conn
             )
             let key = await s.currentSessionKey()
+            let epoch = await s.currentConnectionEpoch()
             _ = await s.acceptFrameMetadata(session: key, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2400), orientation: .portrait0)
-            await s.updateControl(state: .ready, capabilities: .touchOnly())
+            _ = await s.enableControl(capabilities: .touchOnly(), expectedSession: key, expectedConnectionEpoch: epoch)
             return s
         }
 
@@ -543,7 +552,8 @@ struct AndroidBridgeTests {
             isViewOnly: false,
             configuration: config,
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         let report = try await driver.start()
@@ -910,11 +920,13 @@ struct AndroidBridgeTests {
 
         let driver1 = ScrcpySessionDriver(
             record: rec1, identity: id1, isViewOnly: false,
-            configuration: config, supervisor: supervisor, adbExecutor: mockAdb, adbMonitor: monitor
+            configuration: config, supervisor: supervisor, adbExecutor: mockAdb, adbMonitor: monitor,
+            initialScreenLockState: .unlocked
         )
         let driver2 = ScrcpySessionDriver(
             record: rec2, identity: id2, isViewOnly: false,
-            configuration: config, supervisor: supervisor, adbExecutor: mockAdb, adbMonitor: monitor
+            configuration: config, supervisor: supervisor, adbExecutor: mockAdb, adbMonitor: monitor,
+            initialScreenLockState: .unlocked
         )
 
         let rep1 = try await driver1.start()
@@ -934,10 +946,19 @@ struct AndroidBridgeTests {
 
         // 并行运行一条 iOS 会话以核验零干扰。
         let iosRecord = DeviceRecord(platform: .iOS, displayName: "iPhone 15", transport: .usb)
-        let iosSession = DeviceSession(record: iosRecord, isViewOnly: false, initialCapabilities: .touchOnly())
+        let iosConn = ReplayControlConnection(initiallyOpen: true)
+        let iosSession = DeviceSession(
+            record: iosRecord,
+            isViewOnly: false,
+            authorizationPolicy: .authorizedUntilRevoked,
+            initialCapabilities: .touchOnly(),
+            initialScreenLockState: .unlocked,
+            initialConnection: iosConn
+        )
         let iosKey = await iosSession.currentSessionKey()
+        let iosEpoch = await iosSession.currentConnectionEpoch()
         _ = await iosSession.acceptFrameMetadata(session: iosKey, frameID: 1, sourceSize: PixelSize(width: 1179, height: 2556), orientation: .portrait0)
-        await iosSession.updateControl(state: .ready, capabilities: .touchOnly())
+        _ = await iosSession.enableControl(capabilities: .touchOnly(), expectedSession: iosKey, expectedConnectionEpoch: iosEpoch)
         router.register(session: iosSession)
 
         // 1. 触发共享 ADB server 全局重启事件：两台 Android 代次递增且控制输入被阻断，iOS 不受影响。
@@ -1509,7 +1530,8 @@ struct AndroidBridgeTests {
             isViewOnly: false,
             configuration: config,
             supervisor: supervisor,
-            adbExecutor: mockAdb
+            adbExecutor: mockAdb,
+            initialScreenLockState: .unlocked
         )
 
         let report = try await driver.start()
@@ -1517,7 +1539,7 @@ struct AndroidBridgeTests {
             if driver.frameSlot.readLatest() != nil { break }
             try? await Task.sleep(for: .milliseconds(25))
         }
-        #expect(driver.inputTransport.isConnected == true)
+        #expect(driver.isControlConnected == true)
 
         let genBefore = await driver.session.currentSessionKey().generation
         let onExit = try #require(exitCallbackLock.withLock { $0 })
@@ -1525,7 +1547,7 @@ struct AndroidBridgeTests {
 
         for _ in 0..<40 {
             let currentGen = await driver.session.currentSessionKey().generation
-            if currentGen > genBefore && !driver.inputTransport.isConnected {
+            if currentGen > genBefore && !driver.isControlConnected {
                 break
             }
             try? await Task.sleep(for: .milliseconds(25))
@@ -1533,7 +1555,7 @@ struct AndroidBridgeTests {
 
         let genAfter = await driver.session.currentSessionKey().generation
         #expect(genAfter == genBefore + 1)
-        #expect(driver.inputTransport.isConnected == false)
+        #expect(driver.isControlConnected == false)
         #expect(driver.session.currentSnapshot.controlState.isReady == false)
 
         let router = InputRouter()
