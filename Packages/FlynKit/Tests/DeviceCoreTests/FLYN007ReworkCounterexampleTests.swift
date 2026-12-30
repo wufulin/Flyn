@@ -487,6 +487,7 @@ struct FLYN007ReworkCounterexampleTests {
 
             let ctx = InputContext(
                 deviceID: devA.id,
+                stateMachineInstanceID: devA.session.permitStateMachine.instanceID,
                 session: snap.session,
                 connectionEpoch: snap.connectionEpoch,
                 authorizationSequence: authSeq,
@@ -563,6 +564,7 @@ struct FLYN007ReworkCounterexampleTests {
 
             let ctx = InputContext(
                 deviceID: devA.id,
+                stateMachineInstanceID: devA.session.permitStateMachine.instanceID,
                 session: snap.session,
                 connectionEpoch: snap.connectionEpoch,
                 authorizationSequence: authSeq,

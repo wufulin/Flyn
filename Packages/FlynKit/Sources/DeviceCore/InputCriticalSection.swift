@@ -258,6 +258,8 @@ public final class DeviceInputExecutor: @unchecked Sendable {
 
     private let clock: any MonotonicClock
     private let allowsLegacyIntentResolution: Bool
+    private let onLegacyTransportReplaced: (@Sendable () -> Void)?
+    private let onPermitStateFaultOrTransition: (@Sendable () -> Void)?
     private let queue: DispatchQueue
     private let queueLock: OSAllocatedUnfairLock<QueueState>
     private let metricsLock: OSAllocatedUnfairLock<InputExecutorMetrics>
@@ -277,6 +279,8 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         self.permitBox = AtomicInputPermitBox(stateMachine: permitStateMachine)
         self.clock = clock
         self.allowsLegacyIntentResolution = false
+        self.onLegacyTransportReplaced = nil
+        self.onPermitStateFaultOrTransition = nil
         self.queue = DispatchQueue(
             label: "com.flyn.device.input.\(deviceID.uuidString)",
             qos: .userInteractive
@@ -287,18 +291,21 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         self.afterCriticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
     }
 
-    @available(*, deprecated, message: "PR 3b 随旧兼容垫片一并移除")
     internal init(
         deviceID: UUID,
         permitStateMachine: DevicePermitStateMachine,
         clock: any MonotonicClock = SystemMonotonicClock(),
-        allowsLegacyIntentResolution: Bool
+        allowsLegacyIntentResolution: Bool,
+        onLegacyTransportReplaced: (@Sendable () -> Void)? = nil,
+        onPermitStateFaultOrTransition: (@Sendable () -> Void)? = nil
     ) {
         self.deviceID = deviceID
         self.permitStateMachine = permitStateMachine
         self.permitBox = AtomicInputPermitBox(stateMachine: permitStateMachine)
         self.clock = clock
         self.allowsLegacyIntentResolution = allowsLegacyIntentResolution
+        self.onLegacyTransportReplaced = onLegacyTransportReplaced
+        self.onPermitStateFaultOrTransition = onPermitStateFaultOrTransition
         self.queue = DispatchQueue(
             label: "com.flyn.device.input.\(deviceID.uuidString)",
             qos: .userInteractive
@@ -342,6 +349,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     public func setTransport(_ transport: (any SynchronousInputTransport)?) {
         // 规范模式严禁借废弃旧入口切换传输或创建兼容连接（P0-1 模式隔离）。
         guard allowsLegacyIntentResolution else { return }
+        onLegacyTransportReplaced?()
         if let transport, transport.isConnected {
             _ = permitStateMachine.attachLegacyCompatibilityConnection(
                 LegacyTransportControlConnectionAdapter(transport: transport),
@@ -350,6 +358,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         } else {
             _ = permitStateMachine.detachControlConnection(allowTrustedCancel: false, reason: "旧传输已置空或断开")
         }
+        onPermitStateFaultOrTransition?()
     }
 
     public func setBeforeCriticalSectionCheckHook(_ hook: (@Sendable (InputIntent) -> Void)?) {
@@ -527,6 +536,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
             ? snap.authorizationSequence
             : 0
         return intent.withResolvedLegacyContext(
+            stateMachineInstanceID: snap.stateMachineInstanceID,
             connectionEpoch: snap.connectionEpoch,
             authorizationSequence: fallbackAuth
         )
@@ -560,9 +570,11 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         }
 
         // Phase 2：Burn-Before-Verify 一次性消费并同步写入不可重绑定控制连接。
+        let wasControlReady = permitStateMachine.snapshot().controlReady
         let commitResult = permitStateMachine.consumeAndCommit(token)
         let result = commitResult.asDispatchResult
 
+        var shouldNotifyFaultTransition = false
         switch result {
         case .dispatched:
             metricsLock.withLock { $0.dispatchedCount &+= 1 }
@@ -571,10 +583,21 @@ public final class DeviceInputExecutor: @unchecked Sendable {
                 $0.rejectedCount &+= 1
                 $0.lastRejectionReason = reason
             }
+            if case .transportDisconnected = reason {
+                shouldNotifyFaultTransition = true
+            } else if wasControlReady && !permitStateMachine.snapshot().controlReady {
+                shouldNotifyFaultTransition = true
+            }
         case .deliveryUnknown:
             metricsLock.withLock { $0.deliveryUnknownCount &+= 1 }
+            shouldNotifyFaultTransition = true
         case .coalesced:
             break
+        }
+
+        if shouldNotifyFaultTransition {
+            drainPendingQueue()
+            onPermitStateFaultOrTransition?()
         }
 
         if let hook = afterCriticalSectionHookLock.withLock({ $0 }) {

@@ -744,6 +744,8 @@ public struct OfflineDemoDevice: Sendable, Identifiable {
     public var displayGroupID: String
     public var recoveryPhase: DeviceRecoveryPhase
     public var nextFrameID: UInt64
+    /// 仅在初始化未产首帧或断线恢复未产首帧时为 `true`，确保仅在等待首帧的恢复流程中按既有已批准能力完成就绪，绝不借普通新帧覆盖显式 `disableControl`（P1-6 / P2-2）。
+    internal var awaitingAutoControlEnableOnFirstFrame: Bool = false
 
     /// 是否处于冻结态（包含已掉线冻结与恢复中等待匹配新帧真实呈现两阶段）。
     public var isSimulatedDisconnected: Bool {
@@ -1245,10 +1247,11 @@ public final class OfflineWorkspaceController {
             if !dev.isPermanentlyViewOnly {
                 let permitSnap = dev.session.currentPermitSnapshot
                 _ = await dev.session.enableControl(
-                    capabilities: .fullReplay,
+                    capabilities: nil,
                     expectedSession: permitSnap.session,
                     expectedConnectionEpoch: permitSnap.connectionEpoch
                 )
+                devices[index].awaitingAutoControlEnableOnFirstFrame = !dev.session.currentPermitSnapshot.controlReady
             }
         }
         timeline.record(
@@ -1576,14 +1579,28 @@ public final class OfflineWorkspaceController {
         )
         if accepted != nil,
            !dev.isPermanentlyViewOnly,
-           devices[idx].recoveryPhase == .live {
+           devices[idx].awaitingAutoControlEnableOnFirstFrame {
             let permitSnap = dev.session.currentPermitSnapshot
             if !permitSnap.controlReady {
-                _ = await dev.session.enableControl(
-                    capabilities: .fullReplay,
-                    expectedSession: permitSnap.session,
-                    expectedConnectionEpoch: permitSnap.connectionEpoch
-                )
+                if case .recoveringAwaitingPresentation = devices[idx].recoveryPhase {
+                    _ = await dev.session.markRecovered(
+                        controlReady: true,
+                        capabilities: nil,
+                        expectedSession: permitSnap.session,
+                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                    )
+                } else {
+                    _ = await dev.session.enableControl(
+                        capabilities: nil,
+                        expectedSession: permitSnap.session,
+                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                    )
+                }
+                if dev.session.currentPermitSnapshot.controlReady {
+                    devices[idx].awaitingAutoControlEnableOnFirstFrame = false
+                }
+            } else {
+                devices[idx].awaitingAutoControlEnableOnFirstFrame = false
             }
         }
         return accepted
@@ -3218,10 +3235,12 @@ public final class OfflineWorkspaceController {
         let recoverSnap = dev.session.currentPermitSnapshot
         _ = await dev.session.markRecovered(
             controlReady: !dev.isPermanentlyViewOnly,
-            capabilities: dev.isPermanentlyViewOnly ? .viewOnly() : .fullReplay,
+            capabilities: nil,
             expectedSession: recoverSnap.session,
             expectedConnectionEpoch: recoverSnap.connectionEpoch
         )
+        devices[idx].awaitingAutoControlEnableOnFirstFrame = !dev.isPermanentlyViewOnly
+            && !dev.session.currentPermitSnapshot.controlReady
         timeline.record(
             deviceID: deviceID,
             sessionGeneration: newKey.generation,
