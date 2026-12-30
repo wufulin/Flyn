@@ -894,6 +894,23 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             } else {
                 abandonActiveGestureUntrustedIfPresent()
             }
+            if let prevExpected = expectedSurfaceBinding,
+               prevExpected != binding,
+               latestFrameSessionGeneration == sessionGeneration,
+               let latestID = latestFrameID,
+               latestID > 0 {
+                let prevMax: UInt64
+                if let prev = highestPresentedFrameBySurface[prevExpected],
+                   prev.sessionGeneration == sessionGeneration {
+                    prevMax = prev.frameID
+                } else {
+                    prevMax = 0
+                }
+                highestPresentedFrameBySurface[prevExpected] = RefPresentedFrameWaterMark(
+                    sessionGeneration: sessionGeneration,
+                    frameID: max(prevMax, latestID)
+                )
+            }
             expectedSurfaceBinding = binding
             activePresentation = nil
             revokeAuthorizationLocked(reason: "画布重绑")
@@ -980,7 +997,15 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                     let res = attemptCleanupTouchCancel(trigger: .dragCapabilityDropped)
                     if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
                 }
-                capabilities = isViewOnly ? newCaps.intersection([.video, .capture]) : newCaps
+                if isViewOnly {
+                    capabilities = newCaps.intersection([.video, .capture])
+                } else {
+                    let controlCaps: Set<CapabilityName> = [.tap, .drag, .hold, .home, .back, .keyboard, .text]
+                    let allowedControl = capabilities.intersection(controlCaps)
+                    let nextControl = newCaps.intersection(controlCaps).intersection(allowedControl)
+                    let nextMedia = newCaps.subtracting(controlCaps)
+                    capabilities = nextMedia.union(nextControl)
+                }
             }
             abandonActiveGestureUntrustedIfPresent()
             controlReady = false
@@ -2127,6 +2152,23 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             } else {
                 abandonActiveGestureUntrustedIfPresent()
             }
+            if let prevExpected = expectedSurfaceBinding,
+               prevExpected != binding,
+               latestFrameSessionGeneration == sessionGeneration,
+               let latestID = latestFrameID,
+               latestID > 0 {
+                let prevMax: UInt64
+                if let prev = highestPresentedFrameBySurface[prevExpected],
+                   prev.sessionGeneration == sessionGeneration {
+                    prevMax = prev.frameID
+                } else {
+                    prevMax = 0
+                }
+                highestPresentedFrameBySurface[prevExpected] = RefPresentedFrameWaterMark(
+                    sessionGeneration: sessionGeneration,
+                    frameID: max(prevMax, latestID)
+                )
+            }
             expectedSurfaceBinding = binding
             activePresentation = nil
             revokeAuth(reason: "画布重绑")
@@ -2234,7 +2276,15 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                     let res = attemptCleanupCancel(trigger: .dragCapabilityDropped)
                     if res != .committed { abandonActiveGestureUntrustedIfPresent() } else { activeGesture = nil }
                 }
-                capabilities = isViewOnly ? newCaps.intersection([.video, .capture]) : newCaps
+                if isViewOnly {
+                    capabilities = newCaps.intersection([.video, .capture])
+                } else {
+                    let controlCaps: Set<CapabilityName> = [.tap, .drag, .hold, .home, .back, .keyboard, .text]
+                    let allowedControl = capabilities.intersection(controlCaps)
+                    let nextControl = newCaps.intersection(controlCaps).intersection(allowedControl)
+                    let nextMedia = newCaps.subtracting(controlCaps)
+                    capabilities = nextMedia.union(nextControl)
+                }
             }
             abandonActiveGestureUntrustedIfPresent()
             controlReady = false
@@ -3252,7 +3302,26 @@ struct StandaloneInvariantTracker: Sendable {
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
         }
 
-        // PR 2 P1-5：clearPresentation 必须推进当前画布呈现高水位并记录清理时间戳，阻断清空前在途迟到帧回执。
+        // PR 2 P1-5：bindSurface 切换离开旧画布或 clearPresentation 时推进对应画布呈现高水位，阻断旧画布 ABA 重绑回放。
+        if case (.bindSurface(let binding, _), .boolResult(true)) = (action, outcome) {
+            if let prevExpected = prev.expectedSurfaceBinding,
+               prevExpected != binding,
+               prev.latestFrameSessionGeneration == prev.sessionGeneration,
+               let latestID = prev.latestFrameID,
+               latestID > 0 {
+                let prevMax: UInt64
+                if let prevHigh = highestPresentedFrameBySurface[prevExpected],
+                   prevHigh.sessionGeneration == prev.sessionGeneration {
+                    prevMax = prevHigh.frameID
+                } else {
+                    prevMax = 0
+                }
+                highestPresentedFrameBySurface[prevExpected] = RefPresentedFrameWaterMark(
+                    sessionGeneration: prev.sessionGeneration,
+                    frameID: max(prevMax, latestID)
+                )
+            }
+        }
         if case .clearPresentation = action {
             if let expected = prev.expectedSurfaceBinding,
                prev.latestFrameSessionGeneration == prev.sessionGeneration,
