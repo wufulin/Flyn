@@ -240,45 +240,6 @@ public struct InputExecutorMetrics: Sendable, Equatable {
     }
 }
 
-/// PR 2 过渡期废弃旧版 `InputIntent(session:...)` 一次性入口归属表（PR 3b 随旧兼容垫片一并移除）：
-/// 同一旧版 `intentID` 首次进入任意旧兼容执行器时即永久钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)`，
-/// 彻底禁止在重建同设备旧实例间或撤权重新授权后重放同一旧意图（R3 P0-3）。
-private final class LegacyIntentEntryRegistry: @unchecked Sendable {
-    struct Binding: Sendable, Equatable {
-        let stateMachineInstanceID: UUID
-        let connectionEpoch: UInt64
-        let authorizationSequence: UInt64
-    }
-
-    private struct Storage {
-        static let capacity = 65_536
-        var bindings: [UUID: Binding] = [:]
-        var ring: [UUID] = []
-        var head: Int = 0
-    }
-
-    static let shared = LegacyIntentEntryRegistry()
-    private let lock = OSAllocatedUnfairLock(initialState: Storage())
-
-    func bindOrLookup(intentID: UUID, firstBinding: Binding) -> Binding {
-        lock.withLock { storage in
-            if let existing = storage.bindings[intentID] {
-                return existing
-            }
-            storage.bindings[intentID] = firstBinding
-            if storage.ring.count < Storage.capacity {
-                storage.ring.append(intentID)
-            } else {
-                let evicted = storage.ring[storage.head]
-                storage.bindings.removeValue(forKey: evicted)
-                storage.ring[storage.head] = intentID
-                storage.head = (storage.head + 1) % Storage.capacity
-            }
-            return firstBinding
-        }
-    }
-}
-
 /// 每台设备独立的串行输入执行器（ADR 0006 / 单一权威许可内核）。
 ///
 /// 关键不变量：
@@ -396,13 +357,16 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     public func setTransport(_ transport: (any SynchronousInputTransport)?) {
         // 规范模式严禁借废弃旧入口切换传输或创建兼容连接（P0-1 模式隔离）。
         guard allowsLegacyIntentResolution else { return }
+        let entrySnap = permitStateMachine.snapshot()
         onLegacyTransportReplaced?()
         if let transport, transport.isConnected {
             _ = permitStateMachine.attachLegacyCompatibilityConnection(
                 LegacyTransportControlConnectionAdapter(transport: transport),
-                preserveFreshFrame: true
+                preserveFreshFrame: true,
+                expectedSession: entrySnap.session,
+                expectedConnectionEpoch: entrySnap.connectionEpoch
             )
-        } else {
+        } else if permitStateMachine.currentConnectionEpoch == entrySnap.connectionEpoch {
             _ = permitStateMachine.detachControlConnection(allowTrustedCancel: false, reason: "旧传输已置空或断开")
         }
         onPermitStateFaultOrTransition?()
@@ -622,20 +586,20 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     }
 
     /// 仅对通过旧兼容 `DeviceSession`（`allowsLegacyIntentResolution == true`）且经旧 `InputIntent.init` 构造的意图
-    /// 在首次进入时一次性钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)`；
-    /// 同一旧 `intentID` 再次进入任意旧实例或在撤权重授权后重放时沿用首次钉死归属，绝不重签放行（R3 P0-3）。
+    /// 在首次进入时一次性钉死 `(stateMachineInstanceID, connectionEpoch, authorizationSequence)` 到该意图共享的
+    /// 不可重置归属盒中；即使后续插入数百万条其他意图永不淘汰，彻底阻断跨重建旧实例或撤权重授权重放（R3 P0-3 / R4 P0-1）。
     private func resolveIntentAtEntry(_ intent: InputIntent) -> InputIntent {
         guard allowsLegacyIntentResolution,
-              !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence else {
+              !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence,
+              let ownershipPin = intent.legacyOwnershipPin else {
             return intent
         }
         let snap = permitStateMachine.snapshot()
         let fallbackAuth: UInt64 = (snap.authorizationPolicy == .authorizedUntilRevoked)
             ? snap.authorizationSequence
             : 0
-        let pinned = LegacyIntentEntryRegistry.shared.bindOrLookup(
-            intentID: intent.intentID,
-            firstBinding: LegacyIntentEntryRegistry.Binding(
+        let pinned = ownershipPin.pinOnce(
+            LegacyIntentOwnershipPin.Binding(
                 stateMachineInstanceID: snap.stateMachineInstanceID,
                 connectionEpoch: snap.connectionEpoch,
                 authorizationSequence: fallbackAuth

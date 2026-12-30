@@ -642,6 +642,36 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
+    private struct BoundedUUIDRing {
+        static let capacity = 4096
+        private var set: Set<UUID> = []
+        private var ring: [UUID] = []
+        private var head: Int = 0
+
+        mutating func insert(_ id: UUID) {
+            guard !set.contains(id) else { return }
+            set.insert(id)
+            if ring.count < Self.capacity {
+                ring.append(id)
+            } else {
+                let evicted = ring[head]
+                set.remove(evicted)
+                ring[head] = id
+                head = (head + 1) % Self.capacity
+            }
+        }
+
+        func contains(_ id: UUID) -> Bool {
+            set.contains(id)
+        }
+
+        mutating func removeAll() {
+            set.removeAll(keepingCapacity: false)
+            ring.removeAll(keepingCapacity: false)
+            head = 0
+        }
+    }
+
     private struct IntentEpochKey: Equatable {
         var gen: UInt64
         var conn: UInt64
@@ -692,7 +722,10 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         var presentationClearEpoch: UInt64 = 0
         var lastPresentationClearedAtNanoseconds: UInt64? = nil
         var requiresFreshFrameForControl: Bool = false
-        var freshFrameRequiredSinceNanoseconds: UInt64? = nil
+        /// R3 P1-4 / R4 P1-3：当前连接/冻结/重连/换代周期允许接收的视频帧生产时间单调下界，首个新帧到达后持久保留绝不清零。
+        var minimumAcceptedFrameProducedAtNanoseconds: UInt64? = nil
+        /// 是否曾接收过任何视频帧（用于限制旧 `frameID == 0` 流头仅在初始空启动时生效，R4 P1-5）。
+        var hasEverAcceptedFrame: Bool = false
         var controlState: ControlState
         var capabilities: Capabilities
 
@@ -715,6 +748,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         var issuedIntentEpoch: IntentEpochKey
         var issuedIntentIDs: Set<UUID> = []
         var committedTouchDownGestureIDsInEpoch: Set<UUID> = []
+        /// 同纪元内已被显式按 `gestureID` 取消的手势墓碑集合（封死 `beginGesture` 登记后、Phase 1 签发前取消竞态，R4 P1-1）。
+        var cancelledGestureIDsInEpoch = BoundedUUIDRing()
 
         var commitSequence: UInt64 = 0
         var lastDispatchedAtNanoseconds: UInt64? = nil
@@ -868,7 +903,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.bindingProof = nil
             if isReconnect {
                 state.requiresFreshFrameForControl = true
-                state.freshFrameRequiredSinceNanoseconds = now
+                Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
                 state.legacyAutoAuthorizeBlockedByRevocation = true
                 Self.revokeAuthorizationLocked(&state, reason: "新控制连接需重新核对与授权")
             }
@@ -889,7 +924,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             if allowTrustedCancel {
-                _ = Self.attemptCleanupTouchCancelLocked(&state, trigger: .explicitCancel, sequence: UInt64.max, now: now)
+                _ = Self.attemptCleanupTouchCancelLocked(&state, trigger: .explicitCancel, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
             }
             Self.closeActiveConnectionLocked(&state)
             state.connectionEpoch &+= 1
@@ -911,10 +946,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
 
     public func setScreenLockState(_ newLockState: ScreenLockState) {
         stateLock.withLock { state in
+            let now = clock.nowNanoseconds()
             state.screenLockState = newLockState
             if !newLockState.allowsRegularInput {
                 // 锁屏或状态不明：严禁发 touchCancel；若存在未闭合远端手势则关闭受污染连接。
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 state.legacyAutoAuthorizeBlockedByRevocation = true
                 Self.revokeAuthorizationLocked(&state, reason: newLockState.userMessage)
                 Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -936,7 +972,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             }
             if enableViewOnly {
                 let now = clock.nowNanoseconds()
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                // PR 2 兼容：仅投屏切换期间放弃活跃手势仍强制关闭受污染连接并递增纪元，但不额外阻断未迁移 `ScrcpySessionDriver`
+                // 在健康会话上 `setViewOnly(true) -> setViewOnly(false)` 的同源恢复（若此前已有撤权/故障/断连标记则保持阻断）。
+                Self.abandonActiveGestureUntrustedIfPresentLocked(
+                    &state,
+                    now: now,
+                    revokeAuthorization: false,
+                    blockLegacyViewOnlyRestore: false
+                )
                 // 若外部旧传输（如 ScrcpySessionDriver.setViewOnly(true) 的 inputTransport.detach）已在切仅投屏前断开底层连接，
                 // 在此收口释放已关闭适配器并推进连接纪元，避免僵尸关闭连接长期滞留于 activeConnection。
                 if state.activeConnection != nil && !Self.isActiveConnectionOpenLocked(state) {
@@ -952,7 +995,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 state.frozenAtGeometryID = nil
                 state.frozenAtNanoseconds = nil
                 state.requiresFreshFrameForControl = true
-                state.freshFrameRequiredSinceNanoseconds = now
+                Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
                 state.activePresentation = nil
                 state.latestFrame = nil
                 state.latestFrameSessionGeneration = nil
@@ -1013,7 +1056,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期未迁移桥接驱动（`ScrcpySessionDriver`）在首帧前写入 `frameID == 0` 流头元数据；PR 3b 移除。
+    /// 仅供 PR 2 过渡期未迁移桥接驱动（`ScrcpySessionDriver`）在初始空会话首帧前写入 `frameID == 0` 流头元数据；
+    /// 严禁在重连、冻结或已收过真实帧的会话上借 `frameID == 0` 绕过新帧要求（R4 P1-5，PR 3b 移除）。
     @available(*, deprecated, message: "PR 3b 将移除；PR 3a 迁移 ScrcpySessionDriver 首帧号为 >= 1 后删除")
     internal func acceptLegacyZeroHeaderFrameMetadataIfEmpty(
         session frameSession: SessionKey,
@@ -1024,7 +1068,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         receivedAtNanoseconds: UInt64? = nil
     ) -> FrameSnapshot? {
         stateLock.withLock { state in
-            guard state.latestFrame == nil else { return nil }
+            guard state.latestFrame == nil,
+                  !state.hasEverAcceptedFrame,
+                  !state.requiresFreshFrameForControl,
+                  !state.videoInputFrozen,
+                  !state.legacyViewOnlyRestoreBlockedUntilFreshFrame else { return nil }
             let now = clock.nowNanoseconds()
             return Self.acceptFrameMetadataLocked(
                 &state,
@@ -1074,11 +1122,10 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 return nil
             }
         }
-        // 重连/断流/换代等待新帧期间：严禁接收早于新帧等待起点的在途旧帧（R3 P1-4）。
-        if state.requiresFreshFrameForControl,
-           let requiredSince = state.freshFrameRequiredSinceNanoseconds,
+        // R3 P1-4 / R4 P1-3：当前连接/冻结/重连/换代周期的生产时间下界持久生效，首个新帧到达后也不得接收更早生产的迟到旧帧！
+        if let minProducedAt = state.minimumAcceptedFrameProducedAtNanoseconds,
            let explicitTS = explicitReceivedAtNanoseconds,
-           explicitTS < requiredSince {
+           explicitTS < minProducedAt {
             return nil
         }
         // 同会话代次内帧号必须严格递增（拒绝倒退与重复旧帧），避免重放旧帧解除重连等待或旋转冻结；新会话代次允许从 1 重起。
@@ -1100,10 +1147,15 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             geometryChanged = true
         }
 
+        var faultedDuringGeometryCleanup = false
         if geometryChanged {
-            let cancelRes = attemptCleanupTouchCancelLocked(&state, trigger: .midStreamRotationFreeze, sequence: UInt64.max, now: now)
+            let hadOpenConn = isActiveConnectionOpenLocked(state)
+            let cancelRes = attemptCleanupTouchCancelLocked(&state, trigger: .midStreamRotationFreeze, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
             if cancelRes != .committed {
-                abandonActiveGestureUntrustedIfPresentLocked(&state)
+                abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
+                if hadOpenConn && !isActiveConnectionOpenLocked(state) {
+                    faultedDuringGeometryCleanup = true
+                }
             } else {
                 state.activeGesture = nil
             }
@@ -1126,6 +1178,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             presentedAtNanoseconds: nil
         )
 
+        state.hasEverAcceptedFrame = true
         state.latestFrame = snapshot
         state.latestFrameSessionGeneration = state.session.generation
         if frameID > 0 {
@@ -1135,9 +1188,10 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         state.videoInputFrozen = false
         state.frozenAtGeometryID = nil
         state.frozenAtNanoseconds = nil
-        state.requiresFreshFrameForControl = false
-        state.freshFrameRequiredSinceNanoseconds = nil
-        state.legacyViewOnlyRestoreBlockedUntilFreshFrame = false
+        if !faultedDuringGeometryCleanup {
+            state.requiresFreshFrameForControl = false
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = false
+        }
         state.capabilities.video = .available
         state.capabilities.capture = .available
         syncIntentDedupEpochIfChangedLocked(&state)
@@ -1150,20 +1204,22 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             if allowTrustedCancel {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .midStreamRotationFreeze, sequence: UInt64.max, now: now)
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .midStreamRotationFreeze, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
                 if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
                 } else {
                     state.activeGesture = nil
                 }
             } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
             }
             if !state.isViewOnly {
                 state.videoInputFrozen = true
                 state.geometryFreezeEpoch &+= 1
                 state.frozenAtGeometryID = state.geometryID
                 state.frozenAtNanoseconds = now
+                Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+                state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             }
             state.activePresentation = nil
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
@@ -1176,11 +1232,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
     public func handleVideoInterrupted(reason: String) {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
-            Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             let lastTime = state.latestFrame?.receivedAtNanoseconds
             state.videoState = .interrupted(reason: reason, lastFrameAtNanoseconds: lastTime)
             state.requiresFreshFrameForControl = true
-            state.freshFrameRequiredSinceNanoseconds = now
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             if !state.isViewOnly {
                 state.controlState = .awaitingBinding(reason: "视频中断，等待核对新画面")
@@ -1201,14 +1257,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             guard binding.deviceID == state.config.deviceID else { return false }
             let now = clock.nowNanoseconds()
             if allowTrustedCancel {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .surfaceRebind, sequence: UInt64.max, now: now)
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .surfaceRebind, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
                 if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 } else {
                     state.activeGesture = nil
                 }
             } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             }
             // 离开旧画布时无论是否已到达首帧，均须记录清理时间戳与高水位，封死空画面 ABA 重绑迟到旧帧（R3 P1-3）。
             if let previousExpected = state.expectedSurfaceBinding,
@@ -1246,14 +1302,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             if allowTrustedCancel {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .surfaceRebind, sequence: UInt64.max, now: now)
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .surfaceRebind, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
                 if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 } else {
                     state.activeGesture = nil
                 }
             } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             }
             // 建立呈现清理边界：清空前已到达或此前生产但晚到的旧帧严禁在同画布借迟到回执恢复控制。
             if let expected = state.expectedSurfaceBinding {
@@ -1399,9 +1455,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             if var newCapabilities {
                 let willDropDrag = state.capabilities.drag.isAvailable && !newCapabilities.drag.isAvailable
                 if willDropDrag {
-                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now)
+                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
                     if res != .committed {
-                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                     } else {
                         state.activeGesture = nil
                     }
@@ -1422,7 +1478,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 }
                 state.capabilities = newCapabilities
             }
-            Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             if state.isViewOnly {
                 state.controlState = .disabled(reason: "仅投屏模式已关闭控制")
             } else if let overrideState, !overrideState.isReady {
@@ -1438,12 +1494,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 权限提升：开启控制或更新能力，强制携带非可选 `expectedSession` 与 `expectedConnectionEpoch`。
+    /// 权限提升：开启控制或更新能力，强制携带非可选 `expectedSession` 与 `expectedConnectionEpoch`，并支持锁内原子核对预期状态版本与等待态（R4 P1-2）。
     @discardableResult
     public func enableControl(
         capabilities newCapabilities: Capabilities? = nil,
         expectedSession: SessionKey,
-        expectedConnectionEpoch: UInt64
+        expectedConnectionEpoch: UInt64,
+        expectedStateRevision: UInt64? = nil,
+        requireAwaitingBinding: Bool = false
     ) -> Bool {
         stateLock.withLock { state in
             guard expectedSession == state.session,
@@ -1452,27 +1510,28 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                   Self.isActiveConnectionOpenLocked(state) else {
                 return false
             }
+            if let expectedStateRevision, state.stateRevision != expectedStateRevision {
+                return false
+            }
+            if requireAwaitingBinding {
+                guard case .awaitingBinding = state.controlState else {
+                    return false
+                }
+            }
 
             let now = clock.nowNanoseconds()
             if let newCapabilities {
                 let willDropDrag = state.capabilities.drag.isAvailable && !newCapabilities.drag.isAvailable
                 if willDropDrag {
-                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now)
+                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
                     if res == .connectionFaulted {
                         state.capabilities = newCapabilities
-                        state.controlState = .fault(reason: "清理手势写入故障", recoverable: true)
-                        state.activeGesture = nil
-                        Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
-                        Self.syncIntentDedupEpochIfChangedLocked(&state)
                         state.stateRevision &+= 1
                         return false
                     } else if res != .committed {
-                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
                         if !Self.isActiveConnectionOpenLocked(state) {
                             state.capabilities = newCapabilities
-                            state.controlState = .fault(reason: "放弃手势关闭受污染连接", recoverable: true)
-                            Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
-                            Self.syncIntentDedupEpochIfChangedLocked(&state)
                             state.stateRevision &+= 1
                             return false
                         }
@@ -1519,7 +1578,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
     public func invalidateBinding(reason: String) {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
-            Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             state.bindingProof = nil
             state.expectedSurfaceBinding = nil
             state.session = state.session.nextGeneration()
@@ -1528,7 +1587,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.frozenAtGeometryID = nil
             state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
-            state.freshFrameRequiredSinceNanoseconds = now
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             state.activePresentation = nil
             state.latestFrame = nil
@@ -1582,9 +1641,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 }
             }
             if state.activeGesture != nil {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .ownerTakeover, sequence: UInt64.max, now: now)
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .ownerTakeover, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
                 if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                     Self.revokeAuthorizationLocked(&state, reason: "重新授权前未能可信结束手势")
                     Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
                     Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -1613,14 +1672,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             if allowTrustedCancel {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .targetSwitchOrFocusLoss, sequence: UInt64.max, now: now)
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .targetSwitchOrFocusLoss, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
                 if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 } else {
                     state.activeGesture = nil
                 }
             } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             }
             state.legacyAutoAuthorizeBlockedByRevocation = true
             Self.revokeAuthorizationLocked(&state, reason: reason)
@@ -1641,9 +1700,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                !humanTakeover {
                 return state.authorizationState.sequence
             }
-            let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .ownerTakeover, sequence: UInt64.max, now: now)
+            let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .ownerTakeover, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: false)
             if res != .committed {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             } else {
                 state.activeGesture = nil
             }
@@ -1679,7 +1738,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
     ) -> SessionKey {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
-            Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             state.session = state.session.nextGeneration()
             state.bindingProof = nil
             state.expectedSurfaceBinding = nil
@@ -1687,7 +1746,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.acceptedFrameIDsForCurrentGeometry.removeAll()
             state.highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
             state.requiresFreshFrameForControl = true
-            state.freshFrameRequiredSinceNanoseconds = now
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             if !Self.isActiveConnectionOpenLocked(state) {
                 state.legacyAutoAuthorizeBlockedByRevocation = true
@@ -1712,20 +1771,30 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 传输恢复：受非可选预期护栏保护；若移除 drag 能力须先按策略清理活跃手势，凡未能满足控制前提或显式降级均无条件放弃手势并撤权。
+    /// 传输恢复：受非可选预期护栏保护；支持锁内原子核对预期状态版本与等待态（R4 P1-2）；若移除 drag 能力须先按策略清理活跃手势，凡未能满足控制前提或显式降级均无条件放弃手势并撤权。
     @discardableResult
     public func markRecovered(
         controlReady wantsControlReady: Bool,
         bindingProof newProof: BindingProof? = nil,
         capabilities updatedCapabilities: Capabilities? = nil,
         expectedSession: SessionKey,
-        expectedConnectionEpoch: UInt64
+        expectedConnectionEpoch: UInt64,
+        expectedStateRevision: UInt64? = nil,
+        requireAwaitingBinding: Bool = false
     ) -> Bool {
         stateLock.withLock { state in
             guard expectedSession == state.session,
                   expectedConnectionEpoch == state.connectionEpoch,
                   Self.isActiveConnectionOpenLocked(state) else {
                 return false
+            }
+            if let expectedStateRevision, state.stateRevision != expectedStateRevision {
+                return false
+            }
+            if requireAwaitingBinding {
+                guard case .awaitingBinding = state.controlState else {
+                    return false
+                }
             }
             let now = clock.nowNanoseconds()
             if let newProof {
@@ -1741,18 +1810,13 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     updatedCapabilities.capture = preservedCapture
                 }
                 if willDropDrag {
-                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now)
+                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .dragCapabilityDropped, sequence: UInt64.max, now: now, revokeAuthorizationOnFault: true)
                     if res == .connectionFaulted {
                         state.capabilities = updatedCapabilities
-                        state.controlState = .fault(reason: "恢复期下调 drag 能力清理手势故障", recoverable: true)
-                        state.activeGesture = nil
-                        Self.revokeAuthorizationLocked(&state, reason: "恢复期清理手势故障")
-                        Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
-                        Self.syncIntentDedupEpochIfChangedLocked(&state)
                         state.stateRevision &+= 1
                         return false
                     } else if res != .committed {
-                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                     } else {
                         state.activeGesture = nil
                     }
@@ -1770,7 +1834,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             if canEnableControl {
                 state.controlState = .ready
             } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
                 if state.isViewOnly {
                     state.controlState = .disabled(reason: "仅投屏模式已关闭控制")
                 } else if !Self.isActiveConnectionOpenLocked(state) {
@@ -1804,7 +1868,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
     ) -> SessionKey {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
-            Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             if let minimumGeneration, state.session.generation < minimumGeneration {
                 state.session = SessionKey(deviceID: state.config.deviceID, generation: minimumGeneration)
             } else if state.videoState.isReady || state.videoState.isStopped || state.latestFrame != nil {
@@ -1822,7 +1886,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.frozenAtGeometryID = nil
             state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
-            state.freshFrameRequiredSinceNanoseconds = now
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             // 换代必须丢弃旧同机证明；新证明须经受护栏保护的 `setBindingProof` 安装。
             state.bindingProof = nil
@@ -1878,7 +1942,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.frozenAtGeometryID = nil
             state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
-            state.freshFrameRequiredSinceNanoseconds = now
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyAutoAuthorizeBlockedByRevocation = true
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             state.controlState = .disabled(reason: reason)
@@ -1907,7 +1971,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.frozenAtGeometryID = nil
             state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
-            state.freshFrameRequiredSinceNanoseconds = now
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
             state.legacyAutoAuthorizeBlockedByRevocation = true
             state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
             state.controlState = .disabled(reason: reason)
@@ -1924,14 +1988,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             if channelTrusted {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .explicitCancel, sequence: sequence, now: now)
+                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .explicitCancel, sequence: sequence, now: now, revokeAuthorizationOnFault: true)
                 if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
                 } else {
                     state.activeGesture = nil
                 }
             } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+                Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
             }
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
@@ -1939,26 +2003,40 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅当当前活跃手势严格匹配指定 `gestureID` 时执行安全收尾（用于 `endGesture` 失败或竞态回滚，避免误伤其他手势）。
+    /// 仅当当前活跃手势或未消费待提交令牌严格匹配指定 `gestureID` 时执行安全收尾：
+    /// - R4 P1-1：无论该 `gestureID` 处于尚未进入 Phase 1、已签发未提交，还是已激活态，均立即登记同纪元墓碑并撤销匹配令牌，彻底消除在途取消后误写窗口；
+    /// - R4 P2-1：在健康连接上按 `gestureID` 精确取消时，仅淘汰归属该 `gestureID` 的待消费令牌，绝不误删无关非手势令牌（如独立 Home）；仅当连接故障关闭时清空全池。
     public func cancelActiveGestureIfMatches(
         gestureID: UUID,
         channelTrusted: Bool,
         sequence: UInt64 = UInt64.max
     ) {
         stateLock.withLock { state in
-            guard state.activeGesture?.gestureID == gestureID else { return }
+            state.cancelledGestureIDsInEpoch.insert(gestureID)
+            let matchesActive = (state.activeGesture?.gestureID == gestureID)
+            let hasMatchingTokens = state.outstandingTokens.values.contains { $0.gestureID == gestureID }
+            guard matchesActive || hasMatchingTokens else { return }
             let now = clock.nowNanoseconds()
-            if channelTrusted {
-                let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .explicitCancel, sequence: sequence, now: now)
-                if res != .committed {
-                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            var connectionFaulted = false
+            if matchesActive {
+                if channelTrusted {
+                    let res = Self.attemptCleanupTouchCancelLocked(&state, trigger: .explicitCancel, sequence: sequence, now: now, revokeAuthorizationOnFault: true)
+                    if res != .committed {
+                        Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
+                        connectionFaulted = true
+                    } else {
+                        state.activeGesture = nil
+                    }
                 } else {
-                    state.activeGesture = nil
+                    Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: true)
+                    connectionFaulted = true
                 }
-            } else {
-                Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
             }
-            Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+            if connectionFaulted || !Self.isActiveConnectionOpenLocked(state) {
+                Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+            } else {
+                Self.purgeOutstandingTokensLocked(&state, matchingGestureID: gestureID, reason: .revokedByTransition)
+            }
             Self.syncIntentDedupEpochIfChangedLocked(&state)
             state.stateRevision &+= 1
         }
@@ -2146,32 +2224,14 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 return .committed(record: record)
 
             case .notSent(let reason):
-                bound.connection.close()
-                state.activeConnection = nil
-                state.connectionEpoch &+= 1
-                state.controlState = state.isViewOnly
-                    ? .disabled(reason: "仅投屏模式已关闭控制")
-                    : .fault(reason: reason, recoverable: true)
-                state.bindingProof = nil
-                state.activeGesture = nil
-                Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+                Self.faultCloseActiveConnectionLocked(&state, now: now, reason: reason, revokeAuthorization: true)
                 state.tokenDiagnostics.record(token.tokenID, state: .rejectedOnCommit)
-                Self.syncIntentDedupEpochIfChangedLocked(&state)
                 state.stateRevision &+= 1
                 return .rejected(.transportDisconnected)
 
             case .deliveryUnknown(let reason):
-                bound.connection.close()
-                state.activeConnection = nil
-                state.connectionEpoch &+= 1
-                state.controlState = state.isViewOnly
-                    ? .disabled(reason: "仅投屏模式已关闭控制")
-                    : .fault(reason: reason, recoverable: true)
-                state.bindingProof = nil
-                state.activeGesture = nil
-                Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+                Self.faultCloseActiveConnectionLocked(&state, now: now, reason: reason, revokeAuthorization: true)
                 state.tokenDiagnostics.record(token.tokenID, state: .deliveryUnknown)
-                Self.syncIntentDedupEpochIfChangedLocked(&state)
                 state.stateRevision &+= 1
                 return .deliveryUnknown(sequence: token.sequence, connectionID: bound.connectionID, reason: reason)
             }
@@ -2187,11 +2247,15 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         _ connection: any ControlConnection,
         preserveFreshFrame: Bool,
         markAsReplacedTransport: Bool = true,
+        expectedSession: SessionKey? = nil,
         expectedConnectionEpoch: UInt64? = nil,
         requireEmptyActiveConnection: Bool = false
     ) -> UInt64? {
         stateLock.withLock { state in
-            // R3 P0-2：原子校验连接槽位与预期纪元，杜绝并发 attachControlConnection 期间旧延迟探测覆盖新规范连接。
+            // R3 P0-2 / R4 P0-2：原子校验会话代次、连接槽位与预期纪元，杜绝并发 attachControlConnection 期间旧延迟探测覆盖新规范连接。
+            if let expectedSession {
+                guard state.session == expectedSession else { return nil }
+            }
             if requireEmptyActiveConnection {
                 guard state.activeConnection == nil else { return nil }
                 if !markAsReplacedTransport {
@@ -2230,14 +2294,13 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.bindingProof = nil
             if isReconnect {
                 state.requiresFreshFrameForControl = true
-                state.freshFrameRequiredSinceNanoseconds = now
                 if markAsReplacedTransport {
+                    Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
                     state.legacyAutoAuthorizeBlockedByRevocation = true
                 }
                 Self.revokeAuthorizationLocked(&state, reason: "旧兼容连接替换必须重新核对与授权")
             } else if preserveFreshFrame && wasFresh {
                 state.requiresFreshFrameForControl = false
-                state.freshFrameRequiredSinceNanoseconds = nil
             }
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             state.activeGesture = nil
@@ -2247,10 +2310,11 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期 `ScrcpySessionDriver` 在同一未替换连接上执行 `setViewOnly(true) -> setViewOnly(false)` 时同步恢复旧代次元数据帧；
-    /// 一旦发生过连接替换、撤权、断开、停投或会话重建，严禁借旧来源几何合成新连接首帧（P1-1 / R3 P0-1，PR 3a 迁移后 PR 3b 删除）。
+    /// 仅供 PR 2 过渡期 `ScrcpySessionDriver` 在同一未替换连接上执行 `setViewOnly(true) -> setViewOnly(false)` 时同步恢复旧代次元数据帧（或保留仅投屏期间到达的真实旋转帧）；
+    /// 一旦发生过连接替换、撤权、断开、停投、故障、冻结或会话重建，严禁借旧来源几何合成新连接首帧（P1-1 / R3 P0-1 / R4 P0-3 / R4 P1-4 / R4 P1-5，PR 3a 迁移后 PR 3b 删除）。
     @available(*, deprecated, message: "PR 3b 将移除；PR 3a 迁移 ScrcpySessionDriver 后删除")
     internal func applyLegacyViewOnlyRestoreIfNeeded(
+        expectedSession: SessionKey,
         expectedConnectionEpoch: UInt64,
         fallbackSize: PixelSize,
         fallbackOrientation: VideoOrientation,
@@ -2262,8 +2326,10 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
             guard !state.isViewOnly,
+                  !state.videoInputFrozen,
                   !state.legacyAutoAuthorizeBlockedByRevocation,
                   !state.legacyViewOnlyRestoreBlockedUntilFreshFrame,
+                  state.session == expectedSession,
                   state.connectionEpoch == expectedConnectionEpoch,
                   Self.isActiveConnectionOpenLocked(state) else { return }
             if state.latestFrameSessionGeneration != state.session.generation || state.latestFrame == nil {
@@ -2278,6 +2344,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                     receivedAtNanoseconds: now,
                     presentedAtNanoseconds: nil
                 )
+                state.hasEverAcceptedFrame = true
                 state.latestFrame = syntheticFrame
                 state.latestFrameSessionGeneration = state.session.generation
                 state.acceptedFrameIDsForCurrentGeometry.removeAll()
@@ -2287,7 +2354,9 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
                 state.frozenAtGeometryID = nil
                 state.frozenAtNanoseconds = nil
                 state.requiresFreshFrameForControl = false
-                state.freshFrameRequiredSinceNanoseconds = nil
+            } else {
+                // R4 P1-4：仅投屏期间已收到当前代次真实旋转帧，原样保留该真实帧几何并解除同源重连等待标记。
+                state.requiresFreshFrameForControl = false
             }
             if var caps = capabilities {
                 caps.video = .available
@@ -2308,12 +2377,18 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期未迁移旧测试在 `markRecovered`（且未被显式撤权）下承接 `.authorizedUntilRevoked`（PR 3b 删除）。
+    /// 仅供 PR 2 过渡期未迁移旧测试在 `markRecovered` / `updateControl(.ready)`（且未被显式撤权/换连接）下承接 `.authorizedUntilRevoked`（R4 P0-2，PR 3b 删除）。
     @available(*, deprecated, message: "PR 3b 将移除；显式撤权后须调用受护栏 grantAuthorization")
-    internal func restoreLegacyAuthorizedUntilRevokedIfEligible(owner: InputOwner) {
+    internal func restoreLegacyAuthorizedUntilRevokedIfEligible(
+        owner: InputOwner,
+        expectedSession: SessionKey,
+        expectedConnectionEpoch: UInt64
+    ) {
         stateLock.withLock { state in
             let now = clock.nowNanoseconds()
-            guard !state.legacyAutoAuthorizeBlockedByRevocation,
+            guard state.session == expectedSession,
+                  state.connectionEpoch == expectedConnectionEpoch,
+                  !state.legacyAutoAuthorizeBlockedByRevocation,
                   state.config.authorizationPolicy == .authorizedUntilRevoked,
                   !state.authorizationState.isAuthorized,
                   !state.isViewOnly,
@@ -2339,16 +2414,34 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         }
     }
 
-    /// 仅供 PR 2 过渡期旧 `permitBox.update` / `revokePermitAndDrain` 垫片同步单锁内代次/冻结（PR 3b 删除）。
+    /// 仅供 PR 2 过渡期旧 `permitBox.update` / `revokePermitAndDrain` 垫片同步单锁内换代：
+    /// 必须执行完整换代重置（清证明/画布/末帧/几何、要求新帧、推进生产时间下界、撤权并禁止借旧只读开关绕过新帧要求，R4 P1-5，PR 3b 删除）。
     @available(*, deprecated, message: "PR 3b 将移除；请改用 invalidateSessionAndBeginReconnect")
     internal func bumpGenerationForLegacyPermitBoxShim() {
         stateLock.withLock { state in
-            Self.abandonActiveGestureUntrustedIfPresentLocked(&state)
+            let now = clock.nowNanoseconds()
+            Self.abandonActiveGestureUntrustedIfPresentLocked(&state, now: now, revokeAuthorization: false)
             state.session = state.session.nextGeneration()
             state.bindingProof = nil
             state.expectedSurfaceBinding = nil
             state.activePresentation = nil
+            state.latestFrame = nil
+            state.latestFrameSessionGeneration = nil
+            state.geometryID = 0
+            state.acceptedFrameIDsForCurrentGeometry.removeAll()
+            state.highestPresentedFrameBySurface.removeAll(keepingCapacity: false)
+            state.videoState = .waiting
+            state.videoInputFrozen = false
+            state.frozenAtGeometryID = nil
+            state.frozenAtNanoseconds = nil
             state.requiresFreshFrameForControl = true
+            Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+            state.legacyAutoAuthorizeBlockedByRevocation = true
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+            state.controlState = state.isViewOnly
+                ? .disabled(reason: "仅投屏模式已关闭控制")
+                : .awaitingBinding(reason: "会话已换代，等待核对新画面")
+            Self.revokeAuthorizationLocked(&state, reason: "旧 permitBox 兼容换代")
             Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
             Self.syncIntentDedupEpochIfChangedLocked(&state)
             state.stateRevision &+= 1
@@ -2356,6 +2449,17 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
     }
 
     // MARK: - 内部原子不变量实现（仅在 stateLock 内调用）
+
+    private static func advanceMinimumAcceptedFrameProducedAtLocked(
+        _ state: inout PermitState,
+        toAtLeast timestamp: UInt64
+    ) {
+        if let existing = state.minimumAcceptedFrameProducedAtNanoseconds {
+            state.minimumAcceptedFrameProducedAtNanoseconds = max(existing, timestamp)
+        } else {
+            state.minimumAcceptedFrameProducedAtNanoseconds = timestamp
+        }
+    }
 
     private static func isActiveConnectionOpenLocked(_ state: PermitState) -> Bool {
         guard let bound = state.activeConnection else { return false }
@@ -2382,6 +2486,36 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         state.activeConnection = nil
     }
 
+    /// 统一连接故障/污染关闭收口（R3 P0-4 / R4 P0-3）：
+    /// 写入 `.notSent`/`.deliveryUnknown`、清理失败、未可信放弃活跃手势及提交前观测断连全部汇入同一收口，
+    /// 强制关连接、递增纪元、置故障态、清证明与手势、要求新帧、推进生产时间下界、撤权、清令牌并阻断旧垫片复活。
+    private static func faultCloseActiveConnectionLocked(
+        _ state: inout PermitState,
+        now: UInt64,
+        reason: String,
+        revokeAuthorization: Bool,
+        blockLegacyViewOnlyRestore: Bool = true
+    ) {
+        Self.closeActiveConnectionLocked(&state)
+        state.connectionEpoch &+= 1
+        state.controlState = state.isViewOnly
+            ? .disabled(reason: "仅投屏模式已关闭控制")
+            : .fault(reason: reason, recoverable: true)
+        state.bindingProof = nil
+        state.activeGesture = nil
+        state.requiresFreshFrameForControl = true
+        Self.advanceMinimumAcceptedFrameProducedAtLocked(&state, toAtLeast: now)
+        if blockLegacyViewOnlyRestore {
+            state.legacyAutoAuthorizeBlockedByRevocation = true
+            state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
+        }
+        if revokeAuthorization {
+            Self.revokeAuthorizationLocked(&state, reason: reason)
+        }
+        Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
+        Self.syncIntentDedupEpochIfChangedLocked(&state)
+    }
+
     /// R3 P0-4：当已挂载控制连接的底层链路已不可逆断开（`!bound.connection.isOpen`）时，
     /// 在同一权威锁内执行完整故障收口，彻底避免后续旧链路“重新变真”直接免帧免授权恢复输入。
     @discardableResult
@@ -2392,35 +2526,27 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
     ) -> Bool {
         guard let bound = state.activeConnection else { return false }
         guard !bound.connection.isOpen || bound.boundEpoch != state.connectionEpoch else { return false }
-        bound.connection.close()
-        state.activeConnection = nil
-        state.connectionEpoch &+= 1
-        state.controlState = state.isViewOnly
-            ? .disabled(reason: "仅投屏模式已关闭控制")
-            : .fault(reason: reason, recoverable: true)
-        state.bindingProof = nil
-        state.activeGesture = nil
-        state.requiresFreshFrameForControl = true
-        state.freshFrameRequiredSinceNanoseconds = now
-        state.legacyAutoAuthorizeBlockedByRevocation = true
-        state.legacyViewOnlyRestoreBlockedUntilFreshFrame = true
-        Self.revokeAuthorizationLocked(&state, reason: reason)
-        Self.purgeOutstandingTokensLocked(&state, reason: .revokedByTransition)
-        Self.syncIntentDedupEpochIfChangedLocked(&state)
+        Self.faultCloseActiveConnectionLocked(&state, now: now, reason: reason, revokeAuthorization: true)
         state.stateRevision &+= 1
         return true
     }
 
-    private static func abandonActiveGestureUntrustedIfPresentLocked(_ state: inout PermitState) {
+    private static func abandonActiveGestureUntrustedIfPresentLocked(
+        _ state: inout PermitState,
+        now: UInt64,
+        revokeAuthorization: Bool,
+        blockLegacyViewOnlyRestore: Bool = true
+    ) {
         guard state.activeGesture != nil else { return }
         state.activeGesture = nil
         if state.activeConnection != nil {
-            closeActiveConnectionLocked(&state)
-            state.connectionEpoch &+= 1
-            if !state.isViewOnly {
-                state.controlState = .fault(reason: "未可信释放活跃手势，已关闭受污染连接", recoverable: true)
-            }
-            state.bindingProof = nil
+            Self.faultCloseActiveConnectionLocked(
+                &state,
+                now: now,
+                reason: "未可信释放活跃手势，已关闭受污染连接",
+                revokeAuthorization: revokeAuthorization,
+                blockLegacyViewOnlyRestore: blockLegacyViewOnlyRestore
+            )
         }
     }
 
@@ -2436,6 +2562,20 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         state.outstandingTokens.removeAll(keepingCapacity: false)
     }
 
+    private static func purgeOutstandingTokensLocked(
+        _ state: inout PermitState,
+        matchingGestureID gestureID: UUID,
+        reason: TokenDiagnosticState
+    ) {
+        let matchingIDs = state.outstandingTokens.compactMap { (tokenID, token) in
+            token.gestureID == gestureID ? tokenID : nil
+        }
+        for tokenID in matchingIDs {
+            state.outstandingTokens.removeValue(forKey: tokenID)
+            state.tokenDiagnostics.record(tokenID, state: reason)
+        }
+    }
+
     private static func syncIntentDedupEpochIfChangedLocked(_ state: inout PermitState) {
         let current = IntentEpochKey(
             gen: state.session.generation,
@@ -2447,6 +2587,7 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             state.issuedIntentEpoch = current
             state.issuedIntentIDs.removeAll(keepingCapacity: false)
             state.committedTouchDownGestureIDsInEpoch.removeAll(keepingCapacity: false)
+            state.cancelledGestureIDsInEpoch.removeAll()
         }
     }
 
@@ -2541,7 +2682,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         case .touchDown:
             guard let gid = gestureID,
                   state.activeGesture == nil,
-                  !state.committedTouchDownGestureIDsInEpoch.contains(gid) else {
+                  !state.committedTouchDownGestureIDsInEpoch.contains(gid),
+                  !state.cancelledGestureIDsInEpoch.contains(gid) else {
                 return .failure(.gestureMismatch)
             }
         case .tap, .hold:
@@ -2643,7 +2785,8 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
         _ state: inout PermitState,
         trigger: CleanupCancelTrigger,
         sequence: UInt64,
-        now: UInt64
+        now: UInt64,
+        revokeAuthorizationOnFault: Bool
     ) -> CleanupCancelOutcome {
         guard trigger != .forbiddenUntrusted,
               let gesture = state.activeGesture,
@@ -2729,20 +2872,12 @@ public final class DevicePermitStateMachine: @unchecked Sendable {
             return .committed
 
         case .notSent(let reason):
-            bound.connection.close()
-            state.activeConnection = nil
-            state.connectionEpoch &+= 1
-            state.controlState = .fault(reason: reason, recoverable: true)
-            state.bindingProof = nil
+            Self.faultCloseActiveConnectionLocked(&state, now: now, reason: reason, revokeAuthorization: revokeAuthorizationOnFault)
             state.tokenDiagnostics.record(tokenID, state: .rejectedOnCommit)
             return .connectionFaulted
 
         case .deliveryUnknown(let reason):
-            bound.connection.close()
-            state.activeConnection = nil
-            state.connectionEpoch &+= 1
-            state.controlState = .fault(reason: reason, recoverable: true)
-            state.bindingProof = nil
+            Self.faultCloseActiveConnectionLocked(&state, now: now, reason: reason, revokeAuthorization: revokeAuthorizationOnFault)
             state.tokenDiagnostics.record(tokenID, state: .deliveryUnknown)
             return .connectionFaulted
         }

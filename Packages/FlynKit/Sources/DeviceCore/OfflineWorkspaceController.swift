@@ -1581,24 +1581,33 @@ public final class OfflineWorkspaceController {
            !dev.isPermanentlyViewOnly,
            devices[idx].awaitingAutoControlEnableOnFirstFrame {
             let permitSnap = dev.session.currentPermitSnapshot
-            // R3 P1-5：仅当会话仍处于等待首帧/等待核对新画面的 `.awaitingBinding` 态时才自动完成首帧启控；
-            // 若等待期间已被显式 `disableControl` 切入 `.disabled`、进入 `.fault` 或已经 `.ready`，必须尊重当前状态并清除等待标记。
+            // R3 P1-5 / R4 P1-2：在权威锁内原子核对控制态仍为 `.awaitingBinding` 且 `stateRevision` 未被并发 `disableControl` 推进；
+            // 若等待期间已被显式 `disableControl` 切入 `.disabled`、进入 `.fault` 或已经 `.ready`，绝不覆盖并清除等待标记。
             if case .awaitingBinding = permitSnap.controlState {
+                let applied: Bool
                 if case .recoveringAwaitingPresentation = devices[idx].recoveryPhase {
-                    _ = await dev.session.markRecovered(
+                    applied = await dev.session.markRecovered(
                         controlReady: true,
                         capabilities: nil,
                         expectedSession: permitSnap.session,
-                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                        expectedConnectionEpoch: permitSnap.connectionEpoch,
+                        expectedStateRevision: permitSnap.stateRevision,
+                        requireAwaitingBinding: true
                     )
                 } else {
-                    _ = await dev.session.enableControl(
+                    applied = await dev.session.enableControl(
                         capabilities: nil,
                         expectedSession: permitSnap.session,
-                        expectedConnectionEpoch: permitSnap.connectionEpoch
+                        expectedConnectionEpoch: permitSnap.connectionEpoch,
+                        expectedStateRevision: permitSnap.stateRevision,
+                        requireAwaitingBinding: true
                     )
                 }
-                if dev.session.currentPermitSnapshot.controlReady {
+                if applied || dev.session.currentPermitSnapshot.controlReady {
+                    devices[idx].awaitingAutoControlEnableOnFirstFrame = false
+                } else if case .awaitingBinding = dev.session.currentPermitSnapshot.controlState {
+                    // 仍处于等待核对态（例如因其它并发非禁控变更导致版本推进），保持等待标记。
+                } else {
                     devices[idx].awaitingAutoControlEnableOnFirstFrame = false
                 }
             } else {
