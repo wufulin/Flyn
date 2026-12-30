@@ -213,12 +213,20 @@ struct DeviceSessionAndIsolationTests {
         let geo = await session.currentGeometryID()
         let gestureID = UUID()
 
-        // 阻住首个 touchDown 瞬间，让后续多个 touchMove 和 touchUp 在队列中积压。
-        let gate = DispatchSemaphore(value: 0)
+        // 确定性双向屏障（P1-7）：精确等待首个 touchDown 停在消费临界区前，再批量入队 5 条 touchMove + touchUp 并放行，消除定时抖动。
+        let enteredDownHook = DispatchSemaphore(value: 0)
+        let releaseDownGate = DispatchSemaphore(value: 0)
+        let gateTimedOutLock = OSAllocatedUnfairLock<Bool>(initialState: false)
         session.inputExecutor.setBeforeCriticalSectionCheckHook { intent in
             if case .touchDown = intent.action {
-                _ = gate.wait(timeout: .now() + 2)
+                enteredDownHook.signal()
+                if releaseDownGate.wait(timeout: .now() + 10.0) == .timedOut {
+                    gateTimedOutLock.withLock { $0 = true }
+                }
             }
+        }
+        defer {
+            session.inputExecutor.setBeforeCriticalSectionCheckHook(nil)
         }
 
         let resultsLock = OSAllocatedUnfairLock<[InputDispatchResult]>(initialState: [])
@@ -230,8 +238,14 @@ struct DeviceSessionAndIsolationTests {
             InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 1, action: .touchDown(NormalizedPoint(u: 0.2, v: 0.2)), enqueuedAtNanoseconds: 1),
             completion: recordResult
         )
-        // 等待 touchDown 进入临界区并卡在 gate 上。
-        try? await Task.sleep(for: .milliseconds(30))
+
+        // 在独立线程等待信号量，不阻塞 Swift 并发协作线程池。
+        let enteredBarrier: Bool = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: enteredDownHook.wait(timeout: .now() + 10.0) == .success)
+            }
+        }
+        #expect(enteredBarrier, "首个 touchDown 应在 10 秒内到达消费临界区入口屏障")
 
         for i in 2...6 {
             let p = NormalizedPoint(u: 0.2 + Double(i) * 0.05, v: 0.3)
@@ -245,9 +259,10 @@ struct DeviceSessionAndIsolationTests {
             completion: recordResult
         )
 
-        gate.signal()
+        releaseDownGate.signal()
         session.inputExecutor.flush()
 
+        #expect(gateTimedOutLock.withLock { $0 } == false, "屏障放行不应超时")
         let commands = transport.receivedCommands
         #expect(commands.count == 3) // touchDown + 合并后的最后一个 touchMove(seq 6) + touchUp(seq 7)
         #expect(commands[0].sequence == 1)
@@ -258,6 +273,58 @@ struct DeviceSessionAndIsolationTests {
             list.filter { if case .coalesced = $0 { return true } else { return false } }.count
         }
         #expect(coalescedCount == 4)
+    }
+
+    @Test("迟到的 touchMove 绝不跨越已入队的 touchUp 与前段移动合并重排（P1-7）")
+    func enqueueDoesNotCoalesceLateTouchMoveAcrossTouchUp() async {
+        let clock = ManualClock()
+        let (session, transport) = await makeControllableSession(name: "拖动防重排测试机", clock: clock)
+        let key = await session.currentSessionKey()
+        let geo = await session.currentGeometryID()
+        let gestureID = UUID()
+
+        let enteredDownHook = DispatchSemaphore(value: 0)
+        let releaseDownGate = DispatchSemaphore(value: 0)
+        session.inputExecutor.setBeforeCriticalSectionCheckHook { intent in
+            if case .touchDown = intent.action {
+                enteredDownHook.signal()
+                _ = releaseDownGate.wait(timeout: .now() + 10.0)
+            }
+        }
+        defer {
+            session.inputExecutor.setBeforeCriticalSectionCheckHook(nil)
+        }
+
+        let seq4ResultLock = OSAllocatedUnfairLock<InputDispatchResult?>(initialState: nil)
+        session.inputExecutor.enqueue(
+            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 1, action: .touchDown(NormalizedPoint(u: 0.2, v: 0.2)), enqueuedAtNanoseconds: 1)
+        )
+        let enteredBarrier: Bool = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: enteredDownHook.wait(timeout: .now() + 10.0) == .success)
+            }
+        }
+        #expect(enteredBarrier)
+
+        session.inputExecutor.enqueue(
+            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 2, action: .touchMove(NormalizedPoint(u: 0.3, v: 0.3)), enqueuedAtNanoseconds: 2)
+        )
+        session.inputExecutor.enqueue(
+            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 3, action: .touchUp(NormalizedPoint(u: 0.5, v: 0.5)), enqueuedAtNanoseconds: 3)
+        )
+        // 紧随 touchUp(3) 之后入队的迟到 touchMove(4)：严禁越过 touchUp(3) 覆盖 touchMove(2)！
+        session.inputExecutor.enqueue(
+            InputIntent(session: key, geometryID: geo, owner: .localUser, gestureID: gestureID, sequence: 4, action: .touchMove(NormalizedPoint(u: 0.9, v: 0.9)), enqueuedAtNanoseconds: 4)
+        ) { res in
+            seq4ResultLock.withLock { $0 = res }
+        }
+
+        releaseDownGate.signal()
+        session.inputExecutor.flush()
+
+        let seqs = transport.receivedCommands.map(\.sequence)
+        #expect(seqs == [1, 2, 3], "迟到的 touchMove(4) 严禁跨过 touchUp(3) 被提前重排，实际序列：\(seqs)")
+        #expect(seq4ResultLock.withLock { $0 } == .rejected(.gestureMismatch))
     }
 
     @Test("并发压测：交替切换目标、断线重建与高频拖动，旧代次发送数为 0")

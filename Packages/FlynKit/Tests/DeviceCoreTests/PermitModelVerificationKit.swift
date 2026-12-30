@@ -642,6 +642,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
     private var activePresentation: RefPresentationReceipt? = nil
     private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
+    private var lastPresentationClearedAtNanoseconds: UInt64? = nil
 
     private var activeGesture: RefActiveGesture? = nil
     private var nextTokenID: UInt64 = 1
@@ -908,7 +909,24 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             } else {
                 abandonActiveGestureUntrustedIfPresent()
             }
+            if let expected = expectedSurfaceBinding,
+               latestFrameSessionGeneration == sessionGeneration,
+               let latestID = latestFrameID,
+               latestID > 0 {
+                let prevMax: UInt64
+                if let prev = highestPresentedFrameBySurface[expected],
+                   prev.sessionGeneration == sessionGeneration {
+                    prevMax = prev.frameID
+                } else {
+                    prevMax = 0
+                }
+                highestPresentedFrameBySurface[expected] = RefPresentedFrameWaterMark(
+                    sessionGeneration: sessionGeneration,
+                    frameID: max(prevMax, latestID)
+                )
+            }
             activePresentation = nil
+            lastPresentationClearedAtNanoseconds = nowNanoseconds
             if clearExpectedBinding {
                 expectedSurfaceBinding = nil
             }
@@ -919,7 +937,7 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
             return .boolResult(true)
 
         case .recordPresentation(let receipt):
-            // 仅接受当前会话与当前几何下真实接收过的帧，并按画布记录高水位防止 clearPresentation 后重放同一回执。
+            // 仅接受当前会话与当前几何下真实接收过的帧，并按画布记录高水位与清理时间戳防止 clearPresentation 前旧回执生效。
             guard let expected = expectedSurfaceBinding,
                   receipt.binding == expected,
                   receipt.binding.deviceID == config.deviceID,
@@ -933,6 +951,9 @@ struct ReferencePermitModel: PermitModelSubject, Sendable, Equatable, Hashable {
                   receipt.geometryID == geometryID,
                   let presentedAt = receipt.presentedAtNanoseconds,
                   receipt.hasValidDisplayTimestamp else {
+                return .boolResult(false)
+            }
+            if let clearedAt = lastPresentationClearedAtNanoseconds, presentedAt < clearedAt {
                 return .boolResult(false)
             }
             if let prevHigh = highestPresentedFrameBySurface[receipt.binding],
@@ -1852,6 +1873,7 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
     private var activePresentation: RefPresentationReceipt? = nil
     private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
+    private var lastPresentationClearedAtNanoseconds: UInt64? = nil
 
     private var activeGesture: RefActiveGesture? = nil
     private var nextTokenID: UInt64 = 1
@@ -2122,7 +2144,24 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
             } else {
                 abandonActiveGestureUntrustedIfPresent()
             }
+            if let expected = expectedSurfaceBinding,
+               latestFrameSessionGeneration == sessionGeneration,
+               let latestID = latestFrameID,
+               latestID > 0 {
+                let prevMax: UInt64
+                if let prev = highestPresentedFrameBySurface[expected],
+                   prev.sessionGeneration == sessionGeneration {
+                    prevMax = prev.frameID
+                } else {
+                    prevMax = 0
+                }
+                highestPresentedFrameBySurface[expected] = RefPresentedFrameWaterMark(
+                    sessionGeneration: sessionGeneration,
+                    frameID: max(prevMax, latestID)
+                )
+            }
             activePresentation = nil
+            lastPresentationClearedAtNanoseconds = nowNanoseconds
             if clearExpected { expectedSurfaceBinding = nil }
             revokeAuth(reason: "呈现凭据清空")
             if mutation != .keepOutstandingTokensOnRevoke {
@@ -2166,6 +2205,9 @@ struct MutantPermitModel: PermitModelSubject, Sendable {
                   receipt.geometryID == geometryID,
                   let presentedAt = receipt.presentedAtNanoseconds,
                   receipt.hasValidDisplayTimestamp else {
+                return .boolResult(false)
+            }
+            if let clearedAt = lastPresentationClearedAtNanoseconds, presentedAt < clearedAt {
                 return .boolResult(false)
             }
             if let prevHigh = highestPresentedFrameBySurface[receipt.binding],
@@ -3075,6 +3117,7 @@ struct StandaloneInvariantTracker: Sendable {
     private var acceptedFrameIDsForCurrentGeometry: Set<UInt64> = []
     private var highestPresentedFrameBySurface: [SurfaceBindingKey: RefPresentedFrameWaterMark] = [:]
     private var lastAcceptedPresentedAt: UInt64? = nil
+    private var lastPresentationClearedAtNanoseconds: UInt64? = nil
 
     init(initialSnapshot: RefModelSnapshot) {
         self.previousSnapshot = initialSnapshot
@@ -3209,6 +3252,27 @@ struct StandaloneInvariantTracker: Sendable {
             acceptedFrameIDsForCurrentGeometry.removeAll(keepingCapacity: false)
         }
 
+        // PR 2 P1-5：clearPresentation 必须推进当前画布呈现高水位并记录清理时间戳，阻断清空前在途迟到帧回执。
+        if case .clearPresentation = action {
+            if let expected = prev.expectedSurfaceBinding,
+               prev.latestFrameSessionGeneration == prev.sessionGeneration,
+               let latestID = prev.latestFrameID,
+               latestID > 0 {
+                let prevMax: UInt64
+                if let prevHigh = highestPresentedFrameBySurface[expected],
+                   prevHigh.sessionGeneration == prev.sessionGeneration {
+                    prevMax = prevHigh.frameID
+                } else {
+                    prevMax = 0
+                }
+                highestPresentedFrameBySurface[expected] = RefPresentedFrameWaterMark(
+                    sessionGeneration: prev.sessionGeneration,
+                    frameID: max(prevMax, latestID)
+                )
+            }
+            lastPresentationClearedAtNanoseconds = prev.nowNanoseconds
+        }
+
         // INV-6：检查冻结解除与等待新帧解除的合法性（P1-1 / P1-4）
         let acceptedStrictlyFreshFrame: Bool = {
             guard case (.acceptFrame(let gen, let fid, _, _), .boolResult(true)) = (action, outcome) else {
@@ -3317,9 +3381,14 @@ struct StandaloneInvariantTracker: Sendable {
                 return receipt.frameID <= prevHigh.frameID
             }()
             let backwardsTimestamp: Bool = {
-                guard let lastAt = lastAcceptedPresentedAt,
-                      let presAt = receipt.presentedAtNanoseconds else { return false }
-                return presAt < lastAt
+                guard let presAt = receipt.presentedAtNanoseconds else { return false }
+                if let lastAt = lastAcceptedPresentedAt, presAt < lastAt {
+                    return true
+                }
+                if let clearedAt = lastPresentationClearedAtNanoseconds, presAt < clearedAt {
+                    return true
+                }
+                return false
             }()
             let invalidReceipt = !prev.videoReady
                 || prev.expectedSurfaceBinding != receipt.binding
