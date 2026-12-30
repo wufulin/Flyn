@@ -252,6 +252,7 @@ public struct PresentationReceipt: Sendable, Equatable {
     public let submittedAtNanoseconds: UInt64?
     public let presentedAtNanoseconds: UInt64?
     public let callbackObservedAtNanoseconds: UInt64?
+    public let presentationClearEpoch: UInt64?
 
     public var generatedAtNanoseconds: UInt64 { producedAtNanoseconds }
 
@@ -263,7 +264,8 @@ public struct PresentationReceipt: Sendable, Equatable {
         producedAtNanoseconds: UInt64,
         submittedAtNanoseconds: UInt64? = nil,
         presentedAtNanoseconds: UInt64?,
-        callbackObservedAtNanoseconds: UInt64? = nil
+        callbackObservedAtNanoseconds: UInt64? = nil,
+        presentationClearEpoch: UInt64? = nil
     ) {
         self.binding = binding
         self.session = session
@@ -273,6 +275,7 @@ public struct PresentationReceipt: Sendable, Equatable {
         self.submittedAtNanoseconds = submittedAtNanoseconds
         self.presentedAtNanoseconds = presentedAtNanoseconds
         self.callbackObservedAtNanoseconds = callbackObservedAtNanoseconds
+        self.presentationClearEpoch = presentationClearEpoch
     }
 
     public init(
@@ -283,7 +286,8 @@ public struct PresentationReceipt: Sendable, Equatable {
         generatedAtNanoseconds: UInt64,
         submittedAtNanoseconds: UInt64? = nil,
         presentedAtNanoseconds: UInt64?,
-        callbackObservedAtNanoseconds: UInt64? = nil
+        callbackObservedAtNanoseconds: UInt64? = nil,
+        presentationClearEpoch: UInt64? = nil
     ) {
         self.init(
             binding: binding,
@@ -293,7 +297,8 @@ public struct PresentationReceipt: Sendable, Equatable {
             producedAtNanoseconds: generatedAtNanoseconds,
             submittedAtNanoseconds: submittedAtNanoseconds,
             presentedAtNanoseconds: presentedAtNanoseconds,
-            callbackObservedAtNanoseconds: callbackObservedAtNanoseconds
+            callbackObservedAtNanoseconds: callbackObservedAtNanoseconds,
+            presentationClearEpoch: presentationClearEpoch
         )
     }
 
@@ -845,6 +850,7 @@ public struct InputIntent: Sendable, Equatable {
         self.hasExplicitAuthorizationSequence = (authorizationSequence != nil)
     }
 
+    @available(*, deprecated, message: "PR 3b 将移除；仅用于旧版无 InputContext 的兼容意图入口")
     internal func withResolvedLegacyContext(
         connectionEpoch resolvedEpoch: UInt64,
         authorizationSequence resolvedAuth: UInt64
@@ -1065,6 +1071,7 @@ public struct SessionSnapshot: Sendable, Equatable {
     public let activePresentation: PresentationReceipt?
     public let timingMetrics: FrameTimingMetrics
     public let permitStateRevision: UInt64
+    public let orchestrationRevision: UInt64
 
     public init(
         record: DeviceRecord,
@@ -1094,7 +1101,8 @@ public struct SessionSnapshot: Sendable, Equatable {
         expectedSurfaceBinding: SurfaceBindingKey? = nil,
         activePresentation: PresentationReceipt? = nil,
         timingMetrics: FrameTimingMetrics = FrameTimingMetrics(),
-        permitStateRevision: UInt64 = 1
+        permitStateRevision: UInt64 = 1,
+        orchestrationRevision: UInt64 = 1
     ) {
         self.record = record
         self.session = session
@@ -1134,6 +1142,7 @@ public struct SessionSnapshot: Sendable, Equatable {
         self.activePresentation = activePresentation
         self.timingMetrics = timingMetrics
         self.permitStateRevision = permitStateRevision
+        self.orchestrationRevision = orchestrationRevision
     }
 
     public var hasValidPresentationForCurrentSession: Bool {

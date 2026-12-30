@@ -630,7 +630,13 @@ struct FLYN007Round2CounterexampleTests {
             hookState.withLock { $0.revokedSeq = seq }
         }
 
-        let grantedSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
+        let preGrant = devA.session.currentPermitSnapshot
+        let grantedSeq = try #require(await devA.session.grantInputAuthorization(
+            owner: .localUser,
+            expectedSession: preGrant.session,
+            expectedConnectionEpoch: preGrant.connectionEpoch,
+            expectedAuthorizationSequence: preGrant.authorizationSequence
+        ))
         devA.session.setBeforePublishSnapshotHook(nil)
 
         let (didInjectRevoke, revokedSeq) = hookState.withLock { ($0.didInject, $0.revokedSeq) }

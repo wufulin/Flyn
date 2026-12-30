@@ -433,8 +433,14 @@ struct FLYN007ReworkCounterexampleTests {
 
         // A. 20 轮并发 grantInputAuthorization vs revokeAuthorizationSynchronously：序号严格递增绝不复用。
         for _ in 1...20 {
+            let snapBeforeRace = devA.session.currentPermitSnapshot
             let grantTask = Task.detached {
-                await devA.session.grantInputAuthorization(owner: .localUser)
+                await devA.session.grantInputAuthorization(
+                    owner: .localUser,
+                    expectedSession: snapBeforeRace.session,
+                    expectedConnectionEpoch: snapBeforeRace.connectionEpoch,
+                    expectedAuthorizationSequence: snapBeforeRace.authorizationSequence
+                )
             }
             let revokeTask = Task.detached {
                 devA.session.revokeAuthorizationSynchronously(endActiveGestureIfTrusted: false)
@@ -455,7 +461,13 @@ struct FLYN007ReworkCounterexampleTests {
 
         // 方向一（10 轮）：撤权先落地再放行写入 -> 实际收包 0，同手势后续 move/up 均为 0。
         for round in 1...10 {
-            let authSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
+            let preGrant = devA.session.currentPermitSnapshot
+            let authSeq = try #require(await devA.session.grantInputAuthorization(
+                owner: .localUser,
+                expectedSession: preGrant.session,
+                expectedConnectionEpoch: preGrant.connectionEpoch,
+                expectedAuthorizationSequence: preGrant.authorizationSequence
+            ))
             #expect(seenAuthSequences.insert(authSeq).inserted)
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
@@ -473,16 +485,22 @@ struct FLYN007ReworkCounterexampleTests {
             let moveSeq = expectedCommandSeq; expectedCommandSeq += 1
             let upSeq = expectedCommandSeq; expectedCommandSeq += 1
 
-            let downIntent = InputIntent(
+            let ctx = InputContext(
+                deviceID: devA.id,
                 session: snap.session,
+                connectionEpoch: snap.connectionEpoch,
+                authorizationSequence: authSeq,
                 geometryID: geo,
                 owner: .localUser,
+                binding: bindingA
+            )
+            let downIntent = InputIntent(
+                intentID: UUID(),
+                context: ctx,
                 gestureID: gestureID,
                 sequence: downSeq,
                 action: .touchDown(NormalizedPoint(u: 0.4, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
             let sendTask = Task.detached {
                 devA.session.inputExecutor.dispatchSynchronously(downIntent)
@@ -500,26 +518,20 @@ struct FLYN007ReworkCounterexampleTests {
 
             // 同手势后续 move 与 up 使用旧授权序号 -> 必全部拒绝且 0 收包。
             let moveIntent = InputIntent(
-                session: snap.session,
-                geometryID: geo,
-                owner: .localUser,
+                intentID: UUID(),
+                context: ctx,
                 gestureID: gestureID,
                 sequence: moveSeq,
                 action: .touchMove(NormalizedPoint(u: 0.5, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
             let upIntent = InputIntent(
-                session: snap.session,
-                geometryID: geo,
-                owner: .localUser,
+                intentID: UUID(),
+                context: ctx,
                 gestureID: gestureID,
                 sequence: upSeq,
                 action: .touchUp(NormalizedPoint(u: 0.6, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
             #expect(devA.session.inputExecutor.dispatchSynchronously(moveIntent).wasDispatched == false)
             #expect(devA.session.inputExecutor.dispatchSynchronously(upIntent).wasDispatched == false)
@@ -532,7 +544,13 @@ struct FLYN007ReworkCounterexampleTests {
         var acceptedSequences: [UInt64] = []
         var activeConn: ReplayControlConnection = devA.controlConnection
         for round in 1...10 {
-            let authSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
+            let preGrant = devA.session.currentPermitSnapshot
+            let authSeq = try #require(await devA.session.grantInputAuthorization(
+                owner: .localUser,
+                expectedSession: preGrant.session,
+                expectedConnectionEpoch: preGrant.connectionEpoch,
+                expectedAuthorizationSequence: preGrant.authorizationSequence
+            ))
             #expect(seenAuthSequences.insert(authSeq).inserted)
             let snap = devA.session.currentSnapshot
             let geo = try #require(snap.latestFrame?.geometryID)
@@ -543,38 +561,38 @@ struct FLYN007ReworkCounterexampleTests {
             let moveSeq = expectedCommandSeq; expectedCommandSeq += 1
             let upSeq = expectedCommandSeq; expectedCommandSeq += 1
 
-            let downIntent = InputIntent(
+            let ctx = InputContext(
+                deviceID: devA.id,
                 session: snap.session,
+                connectionEpoch: snap.connectionEpoch,
+                authorizationSequence: authSeq,
                 geometryID: geo,
                 owner: .localUser,
+                binding: bindingA
+            )
+            let downIntent = InputIntent(
+                intentID: UUID(),
+                context: ctx,
                 gestureID: gestureID,
                 sequence: downSeq,
                 action: .touchDown(NormalizedPoint(u: 0.4, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
             let moveIntent = InputIntent(
-                session: snap.session,
-                geometryID: geo,
-                owner: .localUser,
+                intentID: UUID(),
+                context: ctx,
                 gestureID: gestureID,
                 sequence: moveSeq,
                 action: .touchMove(NormalizedPoint(u: 0.5, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
             let upIntent = InputIntent(
-                session: snap.session,
-                geometryID: geo,
-                owner: .localUser,
+                intentID: UUID(),
+                context: ctx,
                 gestureID: gestureID,
                 sequence: upSeq,
                 action: .touchUp(NormalizedPoint(u: 0.6, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
 
             // 两个独立 OS 并发线程（nonisolated 辅助函数避免继承 @MainActor 隔离断言）：
@@ -600,7 +618,13 @@ struct FLYN007ReworkCounterexampleTests {
             // INV-5 / P1-8：未可信结束活跃 touchDown 后，权威状态机已关闭受污染连接并要求重建新连接与核对新画面才能继续下一轮。
             #expect(activeConn.isOpen == false)
             #expect(devA.session.currentPermitSnapshot.activeConnectionID == nil)
-            #expect(await devA.session.grantInputAuthorization(owner: .localUser) == nil)
+            let closedSnap = devA.session.currentPermitSnapshot
+            #expect(await devA.session.grantInputAuthorization(
+                owner: .localUser,
+                expectedSession: closedSnap.session,
+                expectedConnectionEpoch: closedSnap.connectionEpoch,
+                expectedAuthorizationSequence: closedSnap.authorizationSequence
+            ) == nil)
             if round < 10 {
                 let freshConn = ReplayControlConnection(initiallyOpen: true, clock: rig.clock)
                 let newEpoch = try #require(devA.session.attachControlConnection(freshConn))

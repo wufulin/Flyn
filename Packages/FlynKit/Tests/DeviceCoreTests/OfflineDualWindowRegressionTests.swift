@@ -274,7 +274,13 @@ struct OfflineDualWindowRegressionTests {
 
         // 交错场景 1（10 轮）：预检通过 -> 在进临界区前设屏障（不持锁） -> 另一线程撤权生效 -> 放行 -> 回放收包端实际增量必为 0。
         for round in 1...10 {
-            let authSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
+            let preGrant = devA.session.currentPermitSnapshot
+            let authSeq = try #require(await devA.session.grantInputAuthorization(
+                owner: .localUser,
+                expectedSession: preGrant.session,
+                expectedConnectionEpoch: preGrant.connectionEpoch,
+                expectedAuthorizationSequence: preGrant.authorizationSequence
+            ))
             #expect(seenAuthSequences.insert(authSeq).inserted, "授权序号必须严格单调不可复用")
 
             let snap = devA.session.currentSnapshot
@@ -289,14 +295,20 @@ struct OfflineDualWindowRegressionTests {
             }
 
             let intent = InputIntent(
-                session: snap.session,
-                geometryID: geo,
-                owner: .localUser,
+                intentID: UUID(),
+                context: InputContext(
+                    deviceID: devA.id,
+                    session: snap.session,
+                    connectionEpoch: snap.connectionEpoch,
+                    authorizationSequence: authSeq,
+                    geometryID: geo,
+                    owner: .localUser,
+                    binding: bindingA
+                ),
+                gestureID: nil,
                 sequence: UInt64(round),
                 action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
 
             let sendTask = Task.detached {
@@ -326,7 +338,13 @@ struct OfflineDualWindowRegressionTests {
         // 交错场景 2（10 轮真正并发屏障）：并发发送线程先在临界区完成首笔收包（增量恰 1）-> 通知并发撤权线程立即撤权 ->
         // 撤权落地后放行并发发送线程继续发送同旧授权后续请求 -> 增量必为 0，且逐笔校验收包序号！
         for round in 1...10 {
-            let authSeq = try #require(await devA.session.grantInputAuthorization(owner: .localUser))
+            let preGrant = devA.session.currentPermitSnapshot
+            let authSeq = try #require(await devA.session.grantInputAuthorization(
+                owner: .localUser,
+                expectedSession: preGrant.session,
+                expectedConnectionEpoch: preGrant.connectionEpoch,
+                expectedAuthorizationSequence: preGrant.authorizationSequence
+            ))
             #expect(seenAuthSequences.insert(authSeq).inserted)
 
             let snap = devA.session.currentSnapshot
@@ -335,25 +353,30 @@ struct OfflineDualWindowRegressionTests {
             let firstSeq = UInt64(100 + round * 2)
             let secondSeq = UInt64(100 + round * 2 + 1)
 
-            let firstIntent = InputIntent(
+            let ctx = InputContext(
+                deviceID: devA.id,
                 session: snap.session,
+                connectionEpoch: snap.connectionEpoch,
+                authorizationSequence: authSeq,
                 geometryID: geo,
                 owner: .localUser,
+                binding: bindingA
+            )
+            let firstIntent = InputIntent(
+                intentID: UUID(),
+                context: ctx,
+                gestureID: nil,
                 sequence: firstSeq,
                 action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
             let secondIntent = InputIntent(
-                session: snap.session,
-                geometryID: geo,
-                owner: .localUser,
+                intentID: UUID(),
+                context: ctx,
+                gestureID: nil,
                 sequence: secondSeq,
                 action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
-                enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                expectedBinding: bindingA,
-                authorizationSequence: authSeq
+                enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
             )
 
             let (firstResult, secondResult, revokedSeq) = await Self.runConcurrentFirstThenRevoke(
@@ -549,14 +572,20 @@ struct OfflineDualWindowRegressionTests {
             _ = await rig.click(window: .main, surface: rig.surfaceB, deviceID: devB.id, at: center)
             let staleDirect = devB.session.inputExecutor.dispatchSynchronously(
                 InputIntent(
-                    session: oldBKey,
-                    geometryID: oldBGeo,
-                    owner: .localUser,
+                    intentID: UUID(),
+                    context: InputContext(
+                        deviceID: devB.id,
+                        session: oldBKey,
+                        connectionEpoch: devB.session.currentSnapshot.connectionEpoch,
+                        authorizationSequence: devB.session.currentSnapshot.authorizationSequence,
+                        geometryID: oldBGeo,
+                        owner: .localUser,
+                        binding: bindingB
+                    ),
+                    gestureID: nil,
                     sequence: UInt64(round),
                     action: .tap(NormalizedPoint(u: 0.5, v: 0.5)),
-                    enqueuedAtNanoseconds: rig.clock.nowNanoseconds(),
-                    expectedBinding: bindingB,
-                    authorizationSequence: devB.session.currentSnapshot.authorizationSequence
+                    enqueuedAtNanoseconds: rig.clock.nowNanoseconds()
                 )
             )
             #expect(!staleDirect.wasDispatched)

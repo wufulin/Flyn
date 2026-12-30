@@ -34,13 +34,15 @@ public struct ReconnectPolicy: Sendable, Equatable {
 /// - `currentSnapshot` 实时组合两处唯一真相源，`snapshotBroadcaster` 负责锁外单调推送不可变快照。
 public actor DeviceSession {
     /// PR 2 过渡期兼容垫片态：仅当经旧 `@available(*, deprecated)` 构造器传入 `SynchronousInputTransport` 时启用；
-    /// 规范构造器下恒为 `nil`，PR 3b 随全部旧垫片一并彻底删除。
+    /// 规范构造器下恒为 `nil` 且 `isCanonicalSession == true` 不可变隔离，PR 3b 随全部旧垫片一并彻底删除。
+    @available(*, deprecated, message: "PR 3b 随旧构造器与旧兼容垫片一并移除")
     private struct LegacyCompatShimState {
         var transport: (any SynchronousInputTransport)?
         let initialOwner: InputOwner
         var pendingControlReadySession: SessionKey?
         var pendingControlReadyCapabilities: Capabilities?
         var didToggleViewOnly: Bool = false
+        var wasExplicitlyRevoked: Bool = false
         var lastKnownGeometry: (size: PixelSize, orientation: VideoOrientation, crop: NormalizedRect)?
     }
 
@@ -55,6 +57,8 @@ public actor DeviceSession {
 
     private let clock: any MonotonicClock
     private let reconnectPolicy: ReconnectPolicy
+    /// 构造时确定且不可变的模式隔离标识：`true` 表示规范构造器创建的会话，彻底拒绝一切废弃旧提权/换传输/补齐上下文入口。
+    private nonisolated let isCanonicalSession: Bool
     private nonisolated let legacyShimLock: OSAllocatedUnfairLock<LegacyCompatShimState?>
 
     /// 仅供 P2-R2-4 确定性单调性回归在广播快照前注入并发同步撤权；生产环境保持 nil。
@@ -117,6 +121,7 @@ public actor DeviceSession {
         self.inputExecutor = executor
         self.clock = clock
         self.reconnectPolicy = reconnectPolicy
+        self.isCanonicalSession = true
         self.legacyShimLock = OSAllocatedUnfairLock(initialState: nil)
         self.beforePublishSnapshotHookLock = OSAllocatedUnfairLock(initialState: nil)
     }
@@ -171,7 +176,8 @@ public actor DeviceSession {
         let executor = DeviceInputExecutor(
             deviceID: record.id,
             permitStateMachine: machine,
-            clock: clock
+            clock: clock,
+            allowsLegacyIntentResolution: true
         )
 
         self.deviceID = record.id
@@ -181,6 +187,7 @@ public actor DeviceSession {
         self.inputExecutor = executor
         self.clock = clock
         self.reconnectPolicy = reconnectPolicy
+        self.isCanonicalSession = false
         self.legacyShimLock = OSAllocatedUnfairLock(
             initialState: LegacyCompatShimState(
                 transport: transport,
@@ -204,9 +211,19 @@ public actor DeviceSession {
         )
     }
 
-    /// 订阅不可变状态快照流（锁外单调推送）。
+    /// 订阅不可变状态快照流（原子注册 + 锁外双版本单调推送）。
     public func snapshots() -> AsyncStream<SessionSnapshot> {
-        snapshotBroadcaster.subscribe(initialSnapshot: currentSnapshot)
+        let machine = permitStateMachine
+        let store = orchestrationStore
+        return snapshotBroadcaster.subscribe {
+            let permit = machine.snapshot()
+            let orch = store.snapshot()
+            return (
+                snapshot: Self.composeSnapshot(permit: permit, orchestration: orch),
+                permitRevision: permit.stateRevision,
+                orchestrationRevision: orch.revision
+            )
+        }
     }
 
     public func currentSessionKey() -> SessionKey {
@@ -274,11 +291,15 @@ public actor DeviceSession {
 
     @available(*, deprecated, message: "PR 3b 将移除；请改用 attachControlConnection / detachControlConnection")
     public func setTransport(_ transport: (any SynchronousInputTransport)?) {
+        // 规范模式严格拒绝废弃旧传输替换入口，绝不创建兼容垫片或迁移旧证明/授权（P0-1）。
+        guard !isCanonicalSession else { return }
+        let isReplacingExisting = permitStateMachine.currentConnectionEpoch > 0
         legacyShimLock.withLock { shim in
-            if shim != nil {
-                shim?.transport = transport
-            } else {
-                shim = LegacyCompatShimState(transport: transport, initialOwner: .localUser)
+            shim?.transport = transport
+            shim?.pendingControlReadySession = nil
+            shim?.pendingControlReadyCapabilities = nil
+            if isReplacingExisting {
+                shim?.wasExplicitlyRevoked = true
             }
         }
         if let transport, transport.isConnected {
@@ -352,18 +373,22 @@ public actor DeviceSession {
             expectedAuthorizationSequence: expectedAuthorizationSequence
         )
         if granted != nil {
+            if !isCanonicalSession {
+                legacyShimLock.withLock { $0?.wasExplicitlyRevoked = false }
+            }
             publishSnapshot()
         }
         return granted
     }
 
-    /// PR 2 过渡期兼容入口（保留给未迁移旧测试；PR 3b 移除）。
+    /// PR 2 过渡期兼容入口（仅限废弃旧兼容构造器会话使用，规范会话恒拒绝；PR 3b 移除）。
     @available(*, deprecated, message: "PR 3b 将移除；请使用携带非可选 expectedSession / expectedConnectionEpoch / expectedAuthorizationSequence 的规范入口")
     @discardableResult
     public func grantInputAuthorization(
         owner: InputOwner = .localUser,
         expectedPermitSequence: UInt64? = nil
     ) -> UInt64? {
+        guard !isCanonicalSession else { return nil }
         let snap = permitStateMachine.snapshot()
         let expectedAuth = expectedPermitSequence ?? snap.authorizationSequence
         return grantInputAuthorization(
@@ -385,6 +410,9 @@ public actor DeviceSession {
         endActiveGestureIfTrusted: Bool = true,
         reason: String = "同步撤权"
     ) -> UInt64 {
+        if !isCanonicalSession {
+            legacyShimLock.withLock { $0?.wasExplicitlyRevoked = true }
+        }
         let seq = permitStateMachine.revokeAuthorization(
             allowTrustedCancel: endActiveGestureIfTrusted,
             reason: reason
@@ -398,10 +426,9 @@ public actor DeviceSession {
 
     public func setViewOnly(
         _ viewOnly: Bool,
-        reason: String = "仅投屏模式已关闭控制",
-        newCapabilities: Capabilities? = nil
+        reason: String = "仅投屏模式已关闭控制"
     ) {
-        if legacyShimLock.withLock({ $0 != nil }) {
+        if !isCanonicalSession {
             legacyShimLock.withLock { shim in
                 if viewOnly {
                     shim?.didToggleViewOnly = true
@@ -410,7 +437,7 @@ public actor DeviceSession {
                 }
             }
         }
-        let changed = permitStateMachine.setViewOnly(viewOnly, reason: reason, newCapabilities: newCapabilities)
+        let changed = permitStateMachine.setViewOnly(viewOnly, reason: reason)
         if changed && viewOnly {
             inputExecutor.drainPendingQueue()
         }
@@ -428,9 +455,10 @@ public actor DeviceSession {
         activeCrop: NormalizedRect = .full,
         frameTag: String? = nil,
         expectedGeometryID: UInt64? = nil,
+        expectedFreezeEpoch: UInt64? = nil,
         receivedAtNanoseconds: UInt64? = nil
     ) -> FrameSnapshot? {
-        let isLegacy = legacyShimLock.withLock { $0 != nil }
+        let isLegacy = !isCanonicalSession
         let accepted: FrameSnapshot?
         if frameID == 0 && isLegacy {
             accepted = permitStateMachine.acceptLegacyZeroHeaderFrameMetadataIfEmpty(
@@ -450,6 +478,7 @@ public actor DeviceSession {
                 activeCrop: activeCrop,
                 frameTag: frameTag,
                 expectedGeometryID: expectedGeometryID,
+                expectedFreezeEpoch: expectedFreezeEpoch,
                 receivedAtNanoseconds: receivedAtNanoseconds
             )
         }
@@ -527,12 +556,13 @@ public actor DeviceSession {
         return applied
     }
 
-    /// PR 2 过渡期兼容入口（保留给未迁移双桥接与旧测试；PR 3a 迁完后 PR 3b 移除）。
+    /// PR 2 过渡期兼容入口（仅限废弃旧兼容构造器会话使用，规范会话恒拒绝；PR 3a 迁完后 PR 3b 移除）。
     @available(*, deprecated, message: "PR 3b 将移除；请改用受护栏保护的 enableControl(capabilities:expectedSession:expectedConnectionEpoch:) 或 disableControl")
     public func updateControl(
         state: ControlState,
         capabilities updatedCapabilities: Capabilities? = nil
     ) {
+        guard !isCanonicalSession else { return }
         let snapBefore = permitStateMachine.snapshot()
         if snapBefore.isViewOnly {
             _ = permitStateMachine.disableControl(reason: "仅投屏模式已关闭控制", capabilities: nil)
@@ -542,30 +572,28 @@ public actor DeviceSession {
 
         switch state {
         case .ready:
-            let isLegacy = legacyShimLock.withLock { $0 != nil }
-            if isLegacy {
-                ensureLegacyTransportAttachedIfConnected(preserveFreshFrame: true)
-            }
+            ensureLegacyTransportAttachedIfConnected(preserveFreshFrame: true)
             let snap = permitStateMachine.snapshot()
-            if isLegacy,
-               let shim = legacyShimLock.withLock({ $0 }),
+            if let shim = legacyShimLock.withLock({ $0 }),
                shim.didToggleViewOnly,
                snap.latestFrameSessionGeneration != snap.session.generation,
                let lastGeo = shim.lastKnownGeometry {
-                // PR 2 过渡：兼容未迁移的 `ScrcpySessionDriver.setViewOnly(true) -> setViewOnly(false)` 在无新关键帧时恢复同尺寸可控态。
+                // PR 2 过渡：兼容未迁移的 `ScrcpySessionDriver.setViewOnly(true) -> setViewOnly(false)` 在无新关键帧时恢复同尺寸可控态；
+                // 若此前已显式撤权，绝不借普通控制更新自动复活授权。
                 permitStateMachine.applyLegacyViewOnlyRestoreIfNeeded(
                     fallbackSize: lastGeo.size,
                     fallbackOrientation: lastGeo.orientation,
                     fallbackCrop: lastGeo.crop,
                     capabilities: updatedCapabilities,
-                    owner: shim.initialOwner
+                    owner: shim.initialOwner,
+                    restoreAuthorization: !shim.wasExplicitlyRevoked
                 )
                 legacyShimLock.withLock { $0?.didToggleViewOnly = false }
                 publishSnapshot()
                 return
             }
 
-            if isLegacy && snap.latestFrame == nil && !snap.requiresFreshFrameForControl {
+            if snap.latestFrame == nil && !snap.requiresFreshFrameForControl {
                 // PR 2 过渡：兼容 `CoreDeviceDriver.start()` 在首帧解码到达前先调用 `updateControl(.ready)`。
                 legacyShimLock.withLock { shim in
                     shim?.pendingControlReadySession = snap.session
@@ -578,8 +606,9 @@ public actor DeviceSession {
                 expectedSession: snap.session,
                 expectedConnectionEpoch: snap.connectionEpoch
             )
-            if isLegacy, let owner = legacyShimLock.withLock({ $0?.initialOwner }) {
-                permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(owner: owner)
+            // 严禁普通控制状态更新复活显式撤权（P0-1）；仅在从未被显式撤权且满足连接前提时承接旧自动授权语义。
+            if let shim = legacyShimLock.withLock({ $0 }), !shim.wasExplicitlyRevoked {
+                permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(owner: shim.initialOwner)
             }
             publishSnapshot()
 
@@ -618,9 +647,8 @@ public actor DeviceSession {
 
     @available(*, deprecated, message: "PR 3b 将移除；请改用受护栏保护的 setBindingProof(_:expectedSession:expectedConnectionEpoch:)")
     public func setBindingProof(_ proof: BindingProof) {
-        if legacyShimLock.withLock({ $0 != nil }) {
-            ensureLegacyTransportAttachedIfConnected(preserveFreshFrame: true)
-        }
+        guard !isCanonicalSession else { return }
+        ensureLegacyTransportAttachedIfConnected(preserveFreshFrame: true)
         let snap = permitStateMachine.snapshot()
         _ = permitStateMachine.setBindingProof(
             proof,
@@ -674,7 +702,7 @@ public actor DeviceSession {
         return status
     }
 
-    /// 规范入口：受非可选护栏保护的传输恢复。
+    /// 规范入口：受非可选护栏保护的传输恢复；当权威内核因过期护栏或连接未打开拒绝恢复时，严禁修改编排态（P2-1）。
     @discardableResult
     public func markRecovered(
         verifiedIdentity: DeviceIdentityToken? = nil,
@@ -691,12 +719,13 @@ public actor DeviceSession {
             expectedSession: expectedSession,
             expectedConnectionEpoch: expectedConnectionEpoch
         )
+        guard applied else { return false }
         orchestrationStore.markRecovered(verifiedIdentity: verifiedIdentity)
         if !controlReady || !permitStateMachine.snapshot().controlState.isReady {
             inputExecutor.drainPendingQueue()
         }
         publishSnapshot()
-        return applied
+        return true
     }
 
     @available(*, deprecated, message: "PR 3b 将移除；请改用受护栏保护的 markRecovered(...expectedSession:expectedConnectionEpoch:)")
@@ -706,12 +735,12 @@ public actor DeviceSession {
         controlReady: Bool,
         capabilities updatedCapabilities: Capabilities? = nil
     ) {
-        let isLegacy = legacyShimLock.withLock { $0 != nil }
-        if isLegacy && controlReady {
+        guard !isCanonicalSession else { return }
+        if controlReady {
             ensureLegacyTransportAttachedIfConnected(preserveFreshFrame: true)
         }
         let snap = permitStateMachine.snapshot()
-        _ = markRecovered(
+        let applied = markRecovered(
             verifiedIdentity: verifiedIdentity,
             bindingProof: bindingProof,
             controlReady: controlReady,
@@ -719,8 +748,10 @@ public actor DeviceSession {
             expectedSession: snap.session,
             expectedConnectionEpoch: snap.connectionEpoch
         )
-        if isLegacy && controlReady, let owner = legacyShimLock.withLock({ $0?.initialOwner }) {
-            permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(owner: owner)
+        if applied && controlReady,
+           let shim = legacyShimLock.withLock({ $0 }),
+           !shim.wasExplicitlyRevoked {
+            permitStateMachine.restoreLegacyAuthorizedUntilRevokedIfEligible(owner: shim.initialOwner)
             publishSnapshot()
         }
     }
@@ -729,8 +760,6 @@ public actor DeviceSession {
     public func beginRecoveredSessionAwaitingFirstFrame(
         minimumGeneration: UInt64? = nil,
         verifiedIdentity: DeviceIdentityToken? = nil,
-        bindingProof newBindingProof: BindingProof? = nil,
-        controlReady: Bool = false,
         capabilities updatedCapabilities: Capabilities? = nil
     ) -> SessionKey {
         legacyShimLock.withLock { shim in
@@ -740,8 +769,6 @@ public actor DeviceSession {
         }
         let newSession = permitStateMachine.beginRecoveredSessionAwaitingFirstFrame(
             minimumGeneration: minimumGeneration,
-            bindingProof: newBindingProof,
-            controlReady: controlReady,
             capabilities: updatedCapabilities
         )
         orchestrationStore.markRecovered(verifiedIdentity: verifiedIdentity)
@@ -901,7 +928,8 @@ public actor DeviceSession {
             expectedSurfaceBinding: permit.expectedSurfaceBinding,
             activePresentation: permit.activePresentation,
             timingMetrics: orchestration.timingMetrics,
-            permitStateRevision: permit.stateRevision
+            permitStateRevision: permit.stateRevision,
+            orchestrationRevision: orchestration.revision
         )
     }
 }

@@ -31,7 +31,9 @@ public struct ReplayTouchEcho: Sendable, Equatable, Identifiable {
 ///
 /// 特点：
 /// - 单次有效，`close()` 后永久关闭不可重开；
-/// - `write(_:capability:)` 仅接受 `DevicePermitStateMachine` 锁内签发的 `CommitWriteCapability`；
+/// - `write(_:capability:)` 必须先通过 `capability.authorizeSingleWrite(on: self, payload: payload)` 原子核验实例归属、负载与一次性作用域，
+///   彻底杜绝外部模块截留/重放写入凭据绕过状态机或锁屏门禁；
+/// - 公开 `onCommittedRecord` 观察回调一律派发到专用异步串行队列执行，绝不在权威状态机持锁栈内同步调用外部回调；
 /// - 对外仅暴露只读 `committedRecords: [InputDispatchRecord]` 及回显统计，不可被调用方拿来旁路重放。
 public final class ReplayControlConnection: ControlConnection, @unchecked Sendable {
     private struct State {
@@ -47,7 +49,11 @@ public final class ReplayControlConnection: ControlConnection, @unchecked Sendab
     public let connectionID: UUID
     private let lock: OSAllocatedUnfairLock<State>
     private let clock: any MonotonicClock
+    private let observerQueue: DispatchQueue
     private let onCommittedRecord: (@Sendable (InputDispatchRecord) -> Void)?
+    /// 仅供 PR 2 `OfflineWorkspaceController` 同步更新只读镜像（纯叶锁操作、零外部回调），PR 3b 随旧 `ReplayInputTransport` 移除。
+    @available(*, deprecated, message: "PR 3b 将移除；请直接读取 committedRecords")
+    private let internalMirrorTarget: ReplayInputTransport?
 
     public init(
         connectionID: UUID = UUID(),
@@ -58,7 +64,30 @@ public final class ReplayControlConnection: ControlConnection, @unchecked Sendab
         self.connectionID = connectionID
         self.lock = OSAllocatedUnfairLock(initialState: State(open: initiallyOpen))
         self.clock = clock
+        self.observerQueue = DispatchQueue(
+            label: "com.flyn.replay.observer.\(connectionID.uuidString)",
+            qos: .utility
+        )
         self.onCommittedRecord = onCommittedRecord
+        self.internalMirrorTarget = nil
+    }
+
+    @available(*, deprecated, message: "PR 3b 将移除；仅用于 PR 2 OfflineWorkspaceController 过渡期只读镜像")
+    internal init(
+        connectionID: UUID = UUID(),
+        initiallyOpen: Bool = true,
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        mirrorTarget: ReplayInputTransport
+    ) {
+        self.connectionID = connectionID
+        self.lock = OSAllocatedUnfairLock(initialState: State(open: initiallyOpen))
+        self.clock = clock
+        self.observerQueue = DispatchQueue(
+            label: "com.flyn.replay.observer.\(connectionID.uuidString)",
+            qos: .utility
+        )
+        self.onCommittedRecord = nil
+        self.internalMirrorTarget = mirrorTarget
     }
 
     public var isOpen: Bool {
@@ -71,13 +100,15 @@ public final class ReplayControlConnection: ControlConnection, @unchecked Sendab
     }
 
     public func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
+        // 先验证一次性作用域凭据（连接对象实例 ===、精确负载与未消耗/未过期），封死外部重放与跨连接伪造。
+        guard capability.authorizeSingleWrite(on: self, payload: payload) else {
+            return .notSent(reason: "写入能力凭据无效、已过期、已消费或与连接/负载不匹配")
+        }
+
         let now = clock.nowNanoseconds()
         let result: (outcome: ControlWriteOutcome, committedRecord: InputDispatchRecord?) = lock.withLock { state in
             guard state.open else {
                 return (.notSent(reason: "回放控制连接已关闭"), nil)
-            }
-            guard capability.connectionID == connectionID else {
-                return (.notSent(reason: "写入凭据连接标识不匹配"), nil)
             }
             state.writeAttemptCount += 1
             let outcome = state.nextWriteOutcome
@@ -131,7 +162,13 @@ public final class ReplayControlConnection: ControlConnection, @unchecked Sendab
             return (.committed, record)
         }
         if let record = result.committedRecord {
-            onCommittedRecord?(record)
+            internalMirrorTarget?.mirrorCommittedRecord(record)
+            if let callback = onCommittedRecord {
+                // 严禁在权威锁持锁栈内同步执行外部观察者回调（防死锁/重入）。
+                observerQueue.async {
+                    callback(record)
+                }
+            }
         }
         return result.outcome
     }
@@ -207,7 +244,8 @@ public final class ReplayInputTransport: SynchronousInputTransport, @unchecked S
         onCommand?(command)
     }
 
-    /// 供 `OfflineWorkspaceController` 将 `ReplayControlConnection` 的真实提交记录只读镜像至旧 UI 观察属性（不作为发送路径）。
+    /// 供 `OfflineWorkspaceController` 将 `ReplayControlConnection` 的真实提交记录纯叶锁只读镜像至旧 UI 观察属性（不调用任何外部回调、不作为发送路径；PR 3b 移除）。
+    @available(*, deprecated, message: "PR 3b 将移除；请迁移至 ReplayControlConnection.committedRecords")
     internal func mirrorCommittedRecord(_ record: InputDispatchRecord) {
         let payload = record.payload
         let mirrored = VerifiedInputCommand(
@@ -224,7 +262,6 @@ public final class ReplayInputTransport: SynchronousInputTransport, @unchecked S
         lock.withLock { state in
             Self.appendLocked(command: mirrored, at: record.committedAtNanoseconds, state: &state)
         }
-        onCommand?(mirrored)
     }
 
     private static func appendLocked(command: VerifiedInputCommand, at now: UInt64, state: inout State) {

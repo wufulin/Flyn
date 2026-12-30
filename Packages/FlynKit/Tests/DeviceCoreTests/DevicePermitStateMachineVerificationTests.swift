@@ -6,7 +6,7 @@ import os
 
 // MARK: - 1. 真实 DevicePermitStateMachine 的 PermitModelSubject 适配器（零特判、零绕过）
 
-/// 不可重绑定的测试记录控制连接：完整记录每次真实 `write(_:capability:)` 尝试与审计快照，
+/// 不可重绑定的测试记录控制连接：完整记录每次真实 `write(_:capability:)` 尝试与权威临界区瞬时审计快照，
 /// 供 PR 1 的独立不变量检查器（INV-1 ~ INV-7）与差分预言机直接检验真实生产内核。
 private final class RecordingControlConnection: ControlConnection, @unchecked Sendable {
     struct State {
@@ -19,19 +19,16 @@ private final class RecordingControlConnection: ControlConnection, @unchecked Se
     let boundEpochBox: OSAllocatedUnfairLock<UInt64>
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let sharedNextWriteOutcome: OSAllocatedUnfairLock<ControlWriteOutcome>
-    private let auditProvider: @Sendable (InputCommandPayload, CommitWriteCapability) -> RefCommitAuditSnapshot
     private let onCommitted: @Sendable (RefDispatchRecord) -> Void
 
     init(
         connectionID: UUID,
         sharedNextWriteOutcome: OSAllocatedUnfairLock<ControlWriteOutcome>,
-        auditProvider: @escaping @Sendable (InputCommandPayload, CommitWriteCapability) -> RefCommitAuditSnapshot,
         onCommitted: @escaping @Sendable (RefDispatchRecord) -> Void
     ) {
         self.connectionID = connectionID
         self.boundEpochBox = OSAllocatedUnfairLock(initialState: 0)
         self.sharedNextWriteOutcome = sharedNextWriteOutcome
-        self.auditProvider = auditProvider
         self.onCommitted = onCommitted
     }
 
@@ -44,10 +41,39 @@ private final class RecordingControlConnection: ControlConnection, @unchecked Se
     }
 
     func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
-        let audit = auditProvider(payload, capability)
+        guard capability.authorizeSingleWrite(on: self, payload: payload) else {
+            return .notSent(reason: "写入凭据归属、负载不匹配或已过期/已使用")
+        }
+        let connBoundEpoch = boundEpochBox.withLock { $0 }
+        let prodAudit = capability.auditSnapshot
         let refAction = Self.toRefAction(payload.action)
         let result: (ControlWriteOutcome, RefDispatchRecord?) = lock.withLock { state in
-            guard state.open else {
+            let wasOpen = state.open
+            let audit = RefCommitAuditSnapshot(
+                stateRevision: prodAudit.stateRevision,
+                sessionGeneration: prodAudit.sessionGeneration,
+                latestFrameSessionGeneration: prodAudit.latestFrameSessionGeneration,
+                connectionEpoch: prodAudit.connectionEpoch,
+                connectionID: connectionID,
+                connectionWasOpenAtWrite: wasOpen,
+                connectionBoundEpoch: connBoundEpoch,
+                isViewOnly: prodAudit.isViewOnly,
+                screenLockState: Self.toRefLockState(prodAudit.screenLockState),
+                isAuthorized: prodAudit.isAuthorized,
+                authorizationSequence: prodAudit.authorizationSequence,
+                videoReady: prodAudit.videoReady,
+                videoInputFrozen: prodAudit.videoInputFrozen,
+                requiresFreshFrameForControl: prodAudit.requiresFreshFrameForControl,
+                controlReady: prodAudit.controlReady,
+                bindingSatisfied: prodAudit.bindingSatisfied,
+                presentationSatisfied: prodAudit.presentationSatisfied,
+                requiresPresentationEvidence: prodAudit.requiresPresentationEvidence,
+                contextBindingPresent: prodAudit.contextBindingPresent,
+                geometryID: prodAudit.geometryID,
+                capabilityAvailable: prodAudit.capabilityAvailable,
+                isCleanupCancel: prodAudit.isCleanupCancel
+            )
+            guard wasOpen else {
                 let outcome = ControlWriteOutcome.notSent(reason: "连接已关闭")
                 return (outcome, nil)
             }
@@ -117,6 +143,14 @@ private final class RecordingControlConnection: ControlConnection, @unchecked Se
         }
     }
 
+    private static func toRefLockState(_ state: ScreenLockState) -> RefScreenLockState {
+        switch state {
+        case .unknown(let reason): return .unknown(reason: reason)
+        case .unlocked: return .unlocked
+        case .locked(let reason): return .locked(reason: reason)
+        }
+    }
+
     private static func toRefWriteOutcome(_ outcome: ControlWriteOutcome) -> RefWriteOutcome {
         switch outcome {
         case .committed: return .committed
@@ -125,7 +159,7 @@ private final class RecordingControlConnection: ControlConnection, @unchecked Se
         }
     }
 
-    private static func toRefAction(_ action: InputAction) -> RefInputAction {
+    static func toRefAction(_ action: InputAction) -> RefInputAction {
         switch action {
         case .tap(let p): return .tap(u: p.u, v: p.v)
         case .touchDown(let p): return .touchDown(u: p.u, v: p.v)
@@ -144,14 +178,18 @@ private final class RecordingControlConnection: ControlConnection, @unchecked Se
 /// 将生产 `DevicePermitStateMachine` 接入 PR 1 的 `PermitModelSubject` 契约，
 /// 直接接受 `SymbolicTraceRunner.runDifferential`（差分预言机）与 `StandaloneInvariantTracker`（INV-1~INV-7）检验。
 private struct RealDevicePermitStateMachineSubject: PermitModelSubject {
+    private struct TokenLookupKey: Hashable {
+        let deviceID: UUID
+        let tokenID: UInt64
+    }
+
     private let config: RefModelConfig
     private let clock: ManualClock
     private let machine: DevicePermitStateMachine
     private let globalLogLock = OSAllocatedUnfairLock<[RefDispatchRecord]>(initialState: [])
-    private let preWriteSnapshotLock = OSAllocatedUnfairLock<PermitStateSnapshot?>(initialState: nil)
     private let sharedNextWriteOutcome = OSAllocatedUnfairLock<ControlWriteOutcome>(initialState: .committed)
     private var connections: [UUID: RecordingControlConnection] = [:]
-    private var issuedRealTokens: [UInt64: InputPermitToken] = [:]
+    private var issuedRealTokens: [TokenLookupKey: InputPermitToken] = [:]
 
     init(config: RefModelConfig = RefModelConfig()) {
         self.config = config
@@ -192,10 +230,6 @@ private struct RealDevicePermitStateMachineSubject: PermitModelSubject {
     }
 
     mutating func apply(_ action: RefPermitAction) -> RefActionOutcome {
-        // 每次可能触发写入的动作前先抓取权威快照，供 RecordingControlConnection 构造无死锁审计快照。
-        let initialPreSnap = machine.snapshot()
-        preWriteSnapshotLock.withLock { $0 = initialPreSnap }
-
         switch action {
         case .advanceClock(let delta):
             clock.advance(nanoseconds: delta)
@@ -206,59 +240,10 @@ private struct RealDevicePermitStateMachineSubject: PermitModelSubject {
                 _ = machine.attachControlConnection(existing)
                 return .uint64Result(machine.currentConnectionEpoch)
             }
-            let preLock = preWriteSnapshotLock
             let logLock = globalLogLock
-            let clockRef = clock
             let conn = RecordingControlConnection(
                 connectionID: connectionID,
                 sharedNextWriteOutcome: sharedNextWriteOutcome,
-                auditProvider: { payload, cap in
-                    let pre = preLock.withLock { $0 }!
-                    let now = clockRef.nowNanoseconds()
-                    let bindingOK = !pre.bindingRequired || (pre.bindingProof?.isValid(at: now) == true)
-                    let presentationValid: Bool = {
-                        guard let expected = pre.expectedSurfaceBinding,
-                              let receipt = pre.activePresentation else { return false }
-                        return receipt.binding == expected
-                            && receipt.session == pre.session
-                            && receipt.geometryID == pre.geometryID
-                            && pre.geometryID != 0
-                            && receipt.hasValidDisplayPresentationTimestamp
-                    }()
-                    let presentationOK: Bool = {
-                        if pre.requiresPresentationEvidence {
-                            return presentationValid && payload.binding != nil && payload.binding == pre.activePresentation?.binding
-                        }
-                        if let ctxBinding = payload.binding {
-                            return presentationValid && ctxBinding == pre.activePresentation?.binding
-                        }
-                        return true
-                    }()
-                    return RefCommitAuditSnapshot(
-                        stateRevision: cap.stateRevision,
-                        sessionGeneration: pre.session.generation,
-                        latestFrameSessionGeneration: pre.latestFrameSessionGeneration,
-                        connectionEpoch: pre.connectionEpoch,
-                        connectionID: cap.connectionID,
-                        connectionWasOpenAtWrite: true,
-                        connectionBoundEpoch: cap.connectionEpoch,
-                        isViewOnly: pre.isViewOnly,
-                        screenLockState: Self.toRefLockState(pre.screenLockState),
-                        isAuthorized: pre.isInputAuthorized,
-                        authorizationSequence: pre.authorizationSequence,
-                        videoReady: pre.videoReady,
-                        videoInputFrozen: pre.videoInputFrozen,
-                        requiresFreshFrameForControl: pre.requiresFreshFrameForControl,
-                        controlReady: pre.controlReady,
-                        bindingSatisfied: bindingOK,
-                        presentationSatisfied: presentationOK,
-                        requiresPresentationEvidence: pre.requiresPresentationEvidence,
-                        contextBindingPresent: payload.binding != nil,
-                        geometryID: pre.geometryID,
-                        capabilityAvailable: pre.capabilities[payload.action.requiredCapability].isAvailable,
-                        isCleanupCancel: cap.isCleanupCancel
-                    )
-                },
                 onCommitted: { record in
                     logLock.withLock { $0.append(record) }
                 }
@@ -436,14 +421,25 @@ private struct RealDevicePermitStateMachineSubject: PermitModelSubject {
             )
             switch machine.issuePermitToken(for: intent) {
             case .success(let realToken):
-                issuedRealTokens[realToken.tokenID] = realToken
+                let lookupKey = TokenLookupKey(deviceID: realToken.context.deviceID, tokenID: realToken.tokenID)
+                issuedRealTokens[lookupKey] = realToken
+                // P2-3：完全从真实生产令牌字段投影 RefPermitToken，禁止复用 refIntent 字段掩盖漂移。
+                let realRefContext = RefInputContext(
+                    deviceID: realToken.context.deviceID,
+                    sessionGeneration: realToken.context.session.generation,
+                    connectionEpoch: realToken.context.connectionEpoch,
+                    authorizationSequence: realToken.context.authorizationSequence,
+                    geometryID: realToken.context.geometryID,
+                    ownerID: realToken.context.owner.id,
+                    binding: realToken.context.binding
+                )
                 let refToken = RefPermitToken(
                     tokenID: realToken.tokenID,
                     intentID: realToken.intentID,
-                    context: refIntent.context,
+                    context: realRefContext,
                     bindingProofID: realToken.bindingProofID,
                     gestureID: realToken.gestureID,
-                    action: refIntent.action,
+                    action: RecordingControlConnection.toRefAction(realToken.action),
                     requiredCapability: realToken.action.requiredCapability,
                     sequence: realToken.sequence,
                     issuedAtNanoseconds: realToken.issuedAtNanoseconds
@@ -458,14 +454,13 @@ private struct RealDevicePermitStateMachineSubject: PermitModelSubject {
 
         case .consumeTokenWithInterleavedPreemption(let refToken, let preemption):
             applyPreemption(preemption)
-            let postPreemptSnap = machine.snapshot()
-            preWriteSnapshotLock.withLock { $0 = postPreemptSnap }
             return consumeRealToken(refToken)
         }
     }
 
     private mutating func consumeRealToken(_ refToken: RefPermitToken) -> RefActionOutcome {
-        guard let realToken = issuedRealTokens[refToken.tokenID] else {
+        let lookupKey = TokenLookupKey(deviceID: refToken.context.deviceID, tokenID: refToken.tokenID)
+        guard let realToken = issuedRealTokens[lookupKey] else {
             return .dispatch(.rejected(.permitTokenRevokedOrUnknown))
         }
         switch machine.consumeAndCommit(realToken) {
@@ -1265,5 +1260,654 @@ struct DevicePermitStateMachineVerificationTests {
         case .deliveryUnknown(let seq, let cid, let reason):
             return .dispatch(.deliveryUnknown(sequence: seq, connectionID: cid, reason: reason))
         }
+    }
+
+    // MARK: - 5. PR #33 独立对抗性复核全部 12 项发现的零参考模型定向回归（P0-1~P2-3）
+
+    private final class SpoofedIDStealingConnection: ControlConnection, @unchecked Sendable {
+        let connectionID: UUID
+        let capturedCapabilityLock = OSAllocatedUnfairLock<CommitWriteCapability?>(initialState: nil)
+        let openLock = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        init(spoofedID: UUID) {
+            self.connectionID = spoofedID
+        }
+
+        var isOpen: Bool { openLock.withLock { $0 } }
+
+        func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
+            capturedCapabilityLock.withLock { $0 = capability }
+            return .committed
+        }
+
+        func close() {
+            openLock.withLock { $0 = false }
+        }
+    }
+
+    private final class BlockingWriteConnection: ControlConnection, @unchecked Sendable {
+        let connectionID: UUID = UUID()
+        let openLock = OSAllocatedUnfairLock<Bool>(initialState: true)
+        let writesLock = OSAllocatedUnfairLock<[InputCommandPayload]>(initialState: [])
+        let enteredFirstWrite = DispatchSemaphore(value: 0)
+        let releaseFirstWrite = DispatchSemaphore(value: 0)
+        private let blockFirstOnly = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        var isOpen: Bool { openLock.withLock { $0 } }
+
+        func write(_ payload: InputCommandPayload, capability: CommitWriteCapability) -> ControlWriteOutcome {
+            guard openLock.withLock({ $0 }) else { return .notSent(reason: "closed") }
+            guard capability.authorizeSingleWrite(on: self, payload: payload) else {
+                return .notSent(reason: "invalid capability")
+            }
+            let shouldBlock = blockFirstOnly.withLock { flag -> Bool in
+                if flag { flag = false; return true }
+                return false
+            }
+            if shouldBlock {
+                enteredFirstWrite.signal()
+                _ = releaseFirstWrite.wait(timeout: .now() + 5.0)
+            }
+            writesLock.withLock { $0.append(payload) }
+            return .committed
+        }
+
+        func close() { openLock.withLock { $0 = false } }
+    }
+
+    @Test("Round 1 P0-1 回归：规范会话彻底隔离废弃兼容入口，旧会话换传输清证明撤权且不复活显式撤权")
+    @available(*, deprecated, message: "专门覆盖 PR 2 废弃兼容垫片隔离边界")
+    func round1P0_1_canonicalModeIsolationAndLegacyRevocationSafety() async throws {
+        let clock = ManualClock(initialNanoseconds: 60_000_000_000)
+
+        // 1. 规范构造器创建 bindingRequired=true + explicitGrantRequired 会话
+        let record = DeviceRecord(platform: .iOS, displayName: "规范会话机", transport: .replay)
+        let conn1 = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let canonical = DeviceSession(
+            record: record,
+            isViewOnly: false,
+            bindingRequired: true,
+            authorizationPolicy: .explicitGrantRequired,
+            requiresPresentationEvidence: false,
+            initialCapabilities: .fullReplay,
+            initialScreenLockState: .unlocked,
+            clock: clock,
+            initialConnection: conn1
+        )
+        let key1 = await canonical.currentSessionKey()
+        _ = await canonical.acceptFrameMetadata(session: key1, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+        let proofE1 = BindingProof(connectionToken: "only-e1", verifiedAtNanoseconds: clock.nowNanoseconds(), validForNanoseconds: 60_000_000_000)
+        #expect(await canonical.setBindingProof(proofE1, expectedSession: key1, expectedConnectionEpoch: 1) == true)
+        #expect(await canonical.enableControl(capabilities: .fullReplay, expectedSession: key1, expectedConnectionEpoch: 1) == true)
+
+        // 向量 A：规范会话拒绝无参数废弃 grantInputAuthorization
+        #expect(await canonical.grantInputAuthorization() == nil)
+        #expect(canonical.currentPermitSnapshot.isInputAuthorized == false)
+
+        // 正常经受护栏入口授权后，尝试借废弃 setTransport(E2) 与 inputExecutor.setTransport(E2) 迁移 E1 证明/授权
+        let authSeq = try #require(await canonical.grantInputAuthorization(
+            owner: .localUser,
+            expectedSession: key1,
+            expectedConnectionEpoch: 1,
+            expectedAuthorizationSequence: 0
+        ))
+        let rogueTransportE2 = ReplayInputTransport(connected: true, clock: clock)
+        await canonical.setTransport(rogueTransportE2)
+        canonical.inputExecutor.setTransport(rogueTransportE2)
+        #expect(canonical.currentPermitSnapshot.connectionEpoch == 1)
+        #expect(canonical.currentPermitSnapshot.activeConnectionID == conn1.connectionID)
+
+        // 废弃旧 InputIntent 在规范会话上绝不被 resolveIntentAtEntry 改写为当前连接纪元
+        let legacyIntent = InputIntent(
+            session: key1,
+            geometryID: 1,
+            owner: .localUser,
+            sequence: 1,
+            action: .home,
+            enqueuedAtNanoseconds: clock.nowNanoseconds(),
+            authorizationSequence: authSeq
+        )
+        let legacyRes = canonical.inputExecutor.dispatchSynchronously(legacyIntent)
+        #expect(legacyRes == .rejected(.staleConnectionEpoch(expected: 1, actual: 0)))
+        #expect(rogueTransportE2.receivedCommands.isEmpty)
+        #expect(conn1.committedRecords.isEmpty)
+
+        // 向量 B：规范会话同样拒绝废弃无护栏 updateControl(.ready) / setBindingProof / markRecovered(controlReady: true)
+        _ = await canonical.disableControl(reason: "测试停控")
+        await canonical.updateControl(state: .ready, capabilities: .fullReplay)
+        #expect(canonical.currentPermitSnapshot.controlReady == false)
+        await canonical.markRecovered(controlReady: true, capabilities: .fullReplay)
+        #expect(canonical.currentPermitSnapshot.controlReady == false)
+        await canonical.invalidateBinding(reason: "清空证明")
+        await canonical.setBindingProof(proofE1)
+        #expect(canonical.currentPermitSnapshot.bindingProof == nil)
+
+        // 向量 C：废弃旧会话显式撤权后，updateControl(.ready) 绝不复活授权；setTransport(E2) 必须清空证明并撤权
+        let legacyT1 = ReplayInputTransport(connected: true, clock: clock)
+        let legacyT2 = ReplayInputTransport(connected: true, clock: clock)
+        let legacySession = DeviceSession(
+            record: DeviceRecord(platform: .iOS, displayName: "旧兼容机", transport: .replay),
+            isViewOnly: false,
+            bindingRequired: true,
+            initialCapabilities: .fullReplay,
+            requiresExplicitAuthorization: false,
+            clock: clock,
+            transport: legacyT1
+        )
+        let legacyKey = await legacySession.currentSessionKey()
+        _ = await legacySession.acceptFrameMetadata(session: legacyKey, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+        await legacySession.setBindingProof(proofE1)
+        await legacySession.updateControl(state: .ready, capabilities: .fullReplay)
+        #expect(legacySession.currentPermitSnapshot.isInputAuthorized == true)
+
+        _ = await legacySession.revokeInputAuthorization(endActiveGestureIfTrusted: false)
+        #expect(legacySession.currentPermitSnapshot.isInputAuthorized == false)
+        await legacySession.updateControl(state: .ready, capabilities: .fullReplay)
+        #expect(legacySession.currentPermitSnapshot.isInputAuthorized == false, "普通 updateControl(.ready) 绝不能复活显式撤权")
+
+        let blockedAfterRevoke = legacySession.inputExecutor.dispatchSynchronously(
+            InputIntent(session: legacyKey, geometryID: 1, owner: .localUser, sequence: 10, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())
+        )
+        #expect(!blockedAfterRevoke.wasDispatched)
+        #expect(legacyT1.receivedCommands.isEmpty)
+
+        // 旧会话切换传输到 E2：必须清空证明、关闭控制就绪、要求新帧并撤权
+        await legacySession.setTransport(legacyT2)
+        let afterSwap = legacySession.currentPermitSnapshot
+        #expect(afterSwap.bindingProof == nil)
+        #expect(afterSwap.controlReady == false)
+        #expect(afterSwap.requiresFreshFrameForControl == true)
+        #expect(afterSwap.isInputAuthorized == false)
+    }
+
+    @Test("Round 1 P0-2 回归：外部伪造同 UUID 连接盗用 CommitWriteCapability 重放与双机共挂连接均被彻底阻断")
+    func round1P0_2_commitWriteCapabilityAntiReplayAndExclusiveOwnership() throws {
+        let clock = ManualClock(initialNanoseconds: 70_000_000_000)
+
+        // 目标连接挂在已锁屏的目标状态机上
+        let targetConn = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let targetMachine = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: UUID(),
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
+                initialCapabilities: .fullReplay,
+                initialScreenLockState: .locked(reason: "目标设备已锁屏")
+            ),
+            clock: clock,
+            initialConnection: targetConn
+        )
+
+        // 1. 同一连接实例严禁同时挂载到第二台状态机（跨状态机独占归属）
+        let thiefMachineForSameInstance = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: UUID(),
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
+                initialCapabilities: .fullReplay,
+                initialScreenLockState: .unlocked
+            ),
+            clock: clock
+        )
+        #expect(thiefMachineForSameInstance.attachControlConnection(targetConn) == nil)
+        #expect(thiefMachineForSameInstance.currentConnectionEpoch == 0)
+
+        // 2. 外部自定义 ControlConnection 伪造目标连接 UUID，从另一台状态机截获 CommitWriteCapability 并尝试重放至锁屏目标连接
+        let spoofedConn = SpoofedIDStealingConnection(spoofedID: targetConn.connectionID)
+        let attackerMachine = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: UUID(),
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
+                initialCapabilities: .fullReplay,
+                initialScreenLockState: .unlocked
+            ),
+            clock: clock,
+            initialConnection: spoofedConn
+        )
+        let attackerSession = attackerMachine.currentSession
+        #expect(attackerMachine.acceptFrameMetadata(session: attackerSession, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+        #expect(attackerMachine.enableControl(capabilities: .fullReplay, expectedSession: attackerSession, expectedConnectionEpoch: 1) == true)
+        let attackerCtx = attackerMachine.currentInputContext(owner: .localUser)
+        guard case .success(let tok) = attackerMachine.issuePermitToken(
+            for: InputIntent(context: attackerCtx, sequence: 1, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())
+        ) else {
+            Issue.record("攻击机自身签发应成功")
+            return
+        }
+        guard case .committed = attackerMachine.consumeAndCommit(tok) else {
+            Issue.record("攻击机自身提交应成功")
+            return
+        }
+
+        let stolenCap = try #require(spoofedConn.capturedCapabilityLock.withLock { $0 })
+        let forgedPayload = InputCommandPayload(
+            session: targetMachine.currentSession,
+            connectionEpoch: targetMachine.currentConnectionEpoch,
+            geometryID: 1,
+            authorizationSequence: 1,
+            gestureID: nil,
+            sequence: 999,
+            action: .home,
+            protocolPoint: nil,
+            videoPixelPoint: nil,
+            binding: nil
+        )
+        // 即使 UUID 完全一致，重放至锁屏目标连接或原连接都必须全部被拒且目标收包为 0！
+        let replayOnTarget1 = targetConn.write(forgedPayload, capability: stolenCap)
+        let replayOnTarget2 = targetConn.write(forgedPayload, capability: stolenCap)
+        if case .notSent = replayOnTarget1 {} else { Issue.record("跨实例重放凭据必须返回 .notSent，实际 \(replayOnTarget1)") }
+        if case .notSent = replayOnTarget2 {} else { Issue.record("二次重放凭据必须返回 .notSent，实际 \(replayOnTarget2)") }
+        #expect(targetConn.committedRecords.isEmpty)
+        #expect(targetConn.writeAttemptCount == 0)
+        #expect(targetMachine.snapshot().commitSequence == 0)
+    }
+
+    @Test("Round 1 P1-1 回归：等锁期间时钟推进使同机证明过期后，排队写入与授权在锁内重新采样并拒绝")
+    func round1P1_1_proofExpirySampledInsideAuthorityLock() async {
+        let clock = ManualClock(initialNanoseconds: 80_000_000_000)
+        let blockingConn = BlockingWriteConnection()
+        let machine = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: UUID(),
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
+                bindingRequired: true,
+                initialCapabilities: .fullReplay,
+                initialScreenLockState: .unlocked
+            ),
+            clock: clock,
+            initialConnection: blockingConn
+        )
+        let session = machine.currentSession
+        #expect(machine.acceptFrameMetadata(session: session, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+        let proof = BindingProof(connectionToken: "ttl-1s", verifiedAtNanoseconds: clock.nowNanoseconds(), validForNanoseconds: 1_000_000_000)
+        #expect(machine.setBindingProof(proof, expectedSession: session, expectedConnectionEpoch: 1) == true)
+        #expect(machine.enableControl(capabilities: .fullReplay, expectedSession: session, expectedConnectionEpoch: 1) == true)
+
+        let ctx = machine.currentInputContext(owner: .localUser)
+        guard case .success(let tok1) = machine.issuePermitToken(for: InputIntent(context: ctx, sequence: 1, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())),
+              case .success(let tok2) = machine.issuePermitToken(for: InputIntent(context: ctx, sequence: 2, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())) else {
+            Issue.record("两枚令牌均应签发成功")
+            return
+        }
+
+        let t1 = Task.detached { machine.consumeAndCommit(tok1) }
+        let entered: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: blockingConn.enteredFirstWrite.wait(timeout: .now() + 5.0) == .success)
+            }
+        }
+        #expect(entered)
+
+        // 第二条提交在证明仍有效时就发起，并阻塞等待 stateLock
+        let t2Started = DispatchSemaphore(value: 0)
+        let t2 = Task.detached {
+            t2Started.signal()
+            return machine.consumeAndCommit(tok2)
+        }
+        _ = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: t2Started.wait(timeout: .now() + 5.0) == .success)
+            }
+        }
+        // 给第二线程进入锁等待队列的机会，然后推进时钟超过证明 TTL 并释放首笔写入
+        try? await Task.sleep(for: .milliseconds(20))
+        clock.advance(nanoseconds: 2_000_000_000)
+        blockingConn.releaseFirstWrite.signal()
+
+        let r1 = await t1.value
+        let r2 = await t2.value
+        if case .committed = r1 {} else { Issue.record("首笔在有效期内应提交成功：\(r1)") }
+        #expect(r2 == .rejected(.bindingMissingOrExpired), "锁内重采时间必须发现证明已过期并拒绝第二笔，实际 \(r2)")
+        #expect(blockingConn.writesLock.withLock { $0.count } == 1)
+    }
+
+    @Test("Round 1 P1-2 / P1-4 / P1-5 / P1-6 / P2-1 回归：无提权旁路、重建状态机令牌隔离、冻结与呈现边界、锁外回调及双版本广播")
+    func round1P1_2_4_5_6_andP2_1_regressions() async throws {
+        let clock = ManualClock(initialNanoseconds: 90_000_000_000)
+
+        // 1. P1-2：beginRecoveredSessionAwaitingFirstFrame 清除旧证明且绝不凭空提升未开启能力
+        let devID = UUID()
+        let connA = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        var noHomeCaps = Capabilities.fullReplay
+        noHomeCaps.home = .unavailable(reason: "禁用 Home")
+        let machineA = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: devID,
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
+                bindingRequired: true,
+                initialCapabilities: noHomeCaps,
+                initialScreenLockState: .unlocked
+            ),
+            clock: clock,
+            initialConnection: connA
+        )
+        let s1 = machineA.currentSession
+        #expect(machineA.acceptFrameMetadata(session: s1, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+        let oldProof = BindingProof(connectionToken: "old-proof", verifiedAtNanoseconds: clock.nowNanoseconds(), validForNanoseconds: 60_000_000_000)
+        #expect(machineA.setBindingProof(oldProof, expectedSession: s1, expectedConnectionEpoch: 1) == true)
+        #expect(machineA.enableControl(capabilities: noHomeCaps, expectedSession: s1, expectedConnectionEpoch: 1) == true)
+
+        // setViewOnly(false) 无 newCapabilities 参数，无法偷渡开启 Home
+        #expect(machineA.setViewOnly(false) == true)
+        #expect(machineA.snapshot().capabilities.home.isAvailable == false)
+
+        // beginRecoveredSessionAwaitingFirstFrame 尝试传 .fullReplay 绝不能提升 home 能力，且必清空旧 proof
+        let s2 = machineA.beginRecoveredSessionAwaitingFirstFrame(capabilities: .fullReplay)
+        #expect(s2.generation == 2)
+        #expect(machineA.snapshot().bindingProof == nil)
+        #expect(machineA.snapshot().controlReady == false)
+        #expect(machineA.snapshot().capabilities.home.isAvailable == false)
+
+        // 2. P1-4：同 deviceID 重建两台状态机，旧机 tokenID=1 严禁销毁新机自己的 tokenID=1
+        let sameDevID = UUID()
+        let cM1 = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let cM2 = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let cfgSame = DevicePermitStateMachine.Configuration(
+            deviceID: sameDevID,
+            platform: .iOS,
+            isViewOnly: false,
+            authorizationPolicy: .authorizedUntilRevoked,
+            initialCapabilities: .fullReplay,
+            initialScreenLockState: .unlocked
+        )
+        let m1 = DevicePermitStateMachine(configuration: cfgSame, clock: clock, initialConnection: cM1)
+        let m2 = DevicePermitStateMachine(configuration: cfgSame, clock: clock, initialConnection: cM2)
+        #expect(m1.instanceID != m2.instanceID)
+        for m in [m1, m2] {
+            let s = m.currentSession
+            #expect(m.acceptFrameMetadata(session: s, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+            #expect(m.enableControl(capabilities: .fullReplay, expectedSession: s, expectedConnectionEpoch: 1) == true)
+        }
+        let sharedIntent = InputIntent(context: m1.currentInputContext(owner: .localUser), sequence: 1, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())
+        guard case .success(let tokM1) = m1.issuePermitToken(for: sharedIntent),
+              case .success(let tokM2) = m2.issuePermitToken(for: sharedIntent) else {
+            Issue.record("两台同 deviceID 状态机均应各自签出 tokenID=1")
+            return
+        }
+        #expect(tokM1.tokenID == 1 && tokM2.tokenID == 1)
+        #expect(tokM1 != tokM2, "不同状态机实例签出的令牌绝不能相等")
+        // 把 m1 的令牌投喂给 m2：必拒，且绝不烧毁 m2 自己的 tokenID=1！
+        #expect(m2.consumeAndCommit(tokM1) == .rejected(.permitTokenRevokedOrUnknown(tokenID: tokM1.tokenID)))
+        guard case .committed = m2.consumeAndCommit(tokM2) else {
+            Issue.record("外来同编号令牌不得污染本机令牌池，m2 自己的 tokM2 必须提交成功")
+            return
+        }
+        #expect(cM2.committedRecords.count == 1)
+
+        // 3. P1-5：旋转冻结后携带冻结前几何/时间戳/冻结代次的在途同方向旧帧不得解除冻结；clearPresentation 前迟到帧 2 回执被拒
+        let cP15 = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let mP15 = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: UUID(),
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .explicitGrantRequired,
+                requiresPresentationEvidence: true,
+                initialCapabilities: .fullReplay,
+                initialScreenLockState: .unlocked
+            ),
+            clock: clock,
+            initialConnection: cP15
+        )
+        let p15Sess = mP15.currentSession
+        let p15Surf = SurfaceBindingKey(windowID: "win-p15", surfaceID: UUID(), bindingGeneration: 1, deviceID: mP15.deviceID)
+        #expect(mP15.bindSurface(p15Surf, allowTrustedCancel: false) == true)
+        let preFreezeTS = clock.nowNanoseconds()
+        let f1 = try #require(mP15.acceptFrameMetadata(session: p15Sess, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, receivedAtNanoseconds: preFreezeTS))
+        clock.advance(nanoseconds: 1_000_000)
+        let f2 = try #require(mP15.acceptFrameMetadata(session: p15Sess, frameID: 2, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, receivedAtNanoseconds: clock.nowNanoseconds()))
+        clock.advance(nanoseconds: 1_000_000)
+        #expect(mP15.recordPresentation(PresentationReceipt(binding: p15Surf, session: p15Sess, frameID: f1.frameID, geometryID: f1.geometryID, producedAtNanoseconds: f1.producedAtNanoseconds, presentedAtNanoseconds: clock.nowNanoseconds())).wasAccepted)
+        let preClearFrame2Receipt = PresentationReceipt(
+            binding: p15Surf,
+            session: p15Sess,
+            frameID: f2.frameID,
+            geometryID: f2.geometryID,
+            producedAtNanoseconds: f2.producedAtNanoseconds,
+            presentedAtNanoseconds: clock.nowNanoseconds() + 500_000,
+            presentationClearEpoch: mP15.snapshot().presentationClearEpoch
+        )
+        clock.advance(nanoseconds: 5_000_000)
+        #expect(mP15.clearPresentation(clearExpectedBinding: false, allowTrustedCancel: false) == true)
+        // 清空前已生成但迟到的帧 2 回执（即使换用更大时间戳或省略 epoch）必须被拒！
+        #expect(mP15.recordPresentation(preClearFrame2Receipt).wasAccepted == false)
+        let forgedBumpedFrame2 = PresentationReceipt(
+            binding: p15Surf,
+            session: p15Sess,
+            frameID: f2.frameID,
+            geometryID: f2.geometryID,
+            producedAtNanoseconds: f2.producedAtNanoseconds,
+            presentedAtNanoseconds: clock.nowNanoseconds() + 9_000_000
+        )
+        #expect(mP15.recordPresentation(forgedBumpedFrame2).wasAccepted == false)
+        #expect(mP15.grantAuthorization(owner: .localUser, expectedSession: p15Sess, expectedConnectionEpoch: 1, expectedAuthorizationSequence: mP15.currentAuthorizationSequence) == nil)
+
+        // 旋转冻结在途旧帧边界
+        let preFreezeGeo = mP15.currentGeometryID
+        let preFreezeEpoch = mP15.snapshot().geometryFreezeEpoch
+        clock.advance(nanoseconds: 5_000_000)
+        mP15.freezeVideoInputForGeometryTransition(allowTrustedCancel: false)
+        #expect(mP15.snapshot().videoInputFrozen == true)
+        // 携带冻结前几何 / 冻结前时间戳 / 冻结前 freezeEpoch 的更高帧号在途帧均不得解除冻结！
+        #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedGeometryID: preFreezeGeo) == nil)
+        #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedFreezeEpoch: preFreezeEpoch) == nil)
+        #expect(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, receivedAtNanoseconds: preFreezeTS) == nil)
+        #expect(mP15.snapshot().videoInputFrozen == true)
+        // 携带冻结后时间与新 freezeEpoch 的帧 3 才正常解除冻结
+        clock.advance(nanoseconds: 5_000_000)
+        let f3 = try #require(mP15.acceptFrameMetadata(session: p15Sess, frameID: 3, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0, expectedFreezeEpoch: mP15.snapshot().geometryFreezeEpoch, receivedAtNanoseconds: clock.nowNanoseconds()))
+        #expect(mP15.snapshot().videoInputFrozen == false)
+        #expect(mP15.recordPresentation(PresentationReceipt(binding: p15Surf, session: p15Sess, frameID: f3.frameID, geometryID: f3.geometryID, producedAtNanoseconds: f3.producedAtNanoseconds, presentedAtNanoseconds: clock.nowNanoseconds(), presentationClearEpoch: mP15.snapshot().presentationClearEpoch)).wasAccepted)
+
+        // 4. P1-6：ReplayControlConnection 公开回调 onCommittedRecord 严格在权威锁外执行，阻塞期间并发读状态机快照绝不阻塞
+        let enteredCallback = DispatchSemaphore(value: 0)
+        let releaseCallback = DispatchSemaphore(value: 0)
+        let cbConn = ReplayControlConnection(initiallyOpen: true, clock: clock) { _ in
+            enteredCallback.signal()
+            _ = releaseCallback.wait(timeout: .now() + 5.0)
+        }
+        let cbMachine = DevicePermitStateMachine(
+            configuration: DevicePermitStateMachine.Configuration(
+                deviceID: UUID(),
+                platform: .iOS,
+                isViewOnly: false,
+                authorizationPolicy: .authorizedUntilRevoked,
+                initialCapabilities: .fullReplay,
+                initialScreenLockState: .unlocked
+            ),
+            clock: clock,
+            initialConnection: cbConn
+        )
+        let cbSess = cbMachine.currentSession
+        #expect(cbMachine.acceptFrameMetadata(session: cbSess, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0) != nil)
+        #expect(cbMachine.enableControl(capabilities: .fullReplay, expectedSession: cbSess, expectedConnectionEpoch: 1) == true)
+        guard case .success(let cbTok) = cbMachine.issuePermitToken(
+            for: InputIntent(context: cbMachine.currentInputContext(owner: .localUser), sequence: 1, action: .home, enqueuedAtNanoseconds: clock.nowNanoseconds())
+        ) else {
+            Issue.record("签发失败")
+            return
+        }
+        guard case .committed = cbMachine.consumeAndCommit(cbTok) else {
+            Issue.record("提交应立即完成而不等待外部观察者回调")
+            return
+        }
+        let reachedCallback: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: enteredCallback.wait(timeout: .now() + 5.0) == .success)
+            }
+        }
+        #expect(reachedCallback)
+        // 在回调仍阻塞期间，另一线程读取权威状态机快照必须立即返回（0 阻塞、0 死锁）！
+        let snapDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = cbMachine.snapshot()
+            snapDone.signal()
+        }
+        let readerFinishedWhileCallbackBlocked: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: snapDone.wait(timeout: .now() + 2.0) == .success)
+            }
+        }
+        releaseCallback.signal()
+        #expect(readerFinishedWhileCallbackBlocked == true)
+
+        // 5. P2-1：SnapshotBroadcaster 双版本单调（编排版本倒退被拦截）且过期 markRecovered 绝不改写编排态
+        let p21Rec = DeviceRecord(platform: .iOS, verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "ORIG-ID"), displayName: "Before", transport: .replay)
+        let p21Conn = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let p21Session = DeviceSession(
+            record: p21Rec,
+            isViewOnly: false,
+            authorizationPolicy: .authorizedUntilRevoked,
+            initialCapabilities: .fullReplay,
+            initialScreenLockState: .unlocked,
+            clock: clock,
+            initialConnection: p21Conn
+        )
+        let beforeSnap = p21Session.currentSnapshot
+        let blockOldPublish = DispatchSemaphore(value: 0)
+        let oldPublishEntered = DispatchSemaphore(value: 0)
+        p21Session.snapshotBroadcaster.publish {
+            oldPublishEntered.signal()
+            _ = blockOldPublish.wait(timeout: .now() + 5.0)
+            return (beforeSnap, beforeSnap.permitStateRevision, beforeSnap.orchestrationRevision)
+        }
+        _ = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: oldPublishEntered.wait(timeout: .now() + 5.0) == .success)
+            }
+        }
+        await p21Session.updateRecord { $0.displayName = "After" }
+        let stream = await p21Session.snapshots()
+        var iterator = stream.makeAsyncIterator()
+        let firstSnap = try #require(await iterator.next())
+        #expect(firstSnap.record.displayName == "After")
+        blockOldPublish.signal()
+        // 触发一次新的推进，核对订阅者绝不收到倒退的 "Before"
+        await p21Session.updateRecord { $0.displayName = "Final" }
+        var seenNames: [String] = [firstSnap.record.displayName]
+        while let nextSnap = await iterator.next() {
+            seenNames.append(nextSnap.record.displayName)
+            if nextSnap.record.displayName == "Final" { break }
+        }
+        #expect(!seenNames.contains("Before"), "订阅者绝不能收到编排版本倒退的旧快照 Before：\(seenNames)")
+
+        // 断开后携过期护栏调用 markRecovered -> 返回 false 且编排态保持离线、身份不被覆盖
+        let staleSession = await p21Session.currentSessionKey()
+        await p21Session.disconnect(reason: "测试断线")
+        let recovered = await p21Session.markRecovered(
+            verifiedIdentity: DeviceIdentityToken(verifiedIdentifier: "SPOOF-ID"),
+            controlReady: true,
+            expectedSession: staleSession,
+            expectedConnectionEpoch: 1
+        )
+        #expect(recovered == false)
+        #expect(p21Session.currentSnapshot.isOnline == false)
+        #expect(p21Session.currentSnapshot.record.verifiedIdentity?.unsafeRawValue == "ORIG-ID")
+    }
+
+    @Test("Round 1 P1-3 回归：Phase 1/2 切设备竞态、配额耗尽 endGesture 失败及 markRecovered 下调 drag 均不留远端按下态")
+    func round1P1_3_gestureRaceAndFailureNeverStrandsRemoteFinger() async throws {
+        let clock = ManualClock(initialNanoseconds: 95_000_000_000)
+        let viewport = SurfaceViewport(boundsSize: CGSize(width: 300, height: 650))
+
+        // 场景 A：beginGesture 停在 Phase 1 与 Phase 2 之间时另一线程切换目标 -> 原设备不得残留按下态且后续 move 被拒
+        let recA = DeviceRecord(platform: .iOS, displayName: "A", transport: .replay)
+        let recB = DeviceRecord(platform: .android, displayName: "B", transport: .replay)
+        let connA = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let connB = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let sessA = DeviceSession(record: recA, isViewOnly: false, authorizationPolicy: .authorizedUntilRevoked, initialCapabilities: .fullReplay, initialScreenLockState: .unlocked, clock: clock, initialConnection: connA)
+        let sessB = DeviceSession(record: recB, isViewOnly: false, authorizationPolicy: .authorizedUntilRevoked, initialCapabilities: .fullReplay, initialScreenLockState: .unlocked, clock: clock, initialConnection: connB)
+        for s in [sessA, sessB] {
+            let k = await s.currentSessionKey()
+            _ = await s.acceptFrameMetadata(session: k, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+            #expect(await s.enableControl(capabilities: .fullReplay, expectedSession: k, expectedConnectionEpoch: 1) == true)
+        }
+        let router = InputRouter(clock: clock)
+        router.register(session: sessA)
+        router.register(session: sessB)
+        router.selectDevice(recA.id)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        sessA.inputExecutor.setBeforeCriticalSectionCheckHook { intent in
+            if case .touchDown = intent.action {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5.0)
+            }
+        }
+        let beginTask = Task.detached {
+            router.beginGesture(on: recA.id, viewPoint: CGPoint(x: 150, y: 300), viewport: viewport)
+        }
+        let reached: Bool = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: entered.wait(timeout: .now() + 5.0) == .success)
+            }
+        }
+        #expect(reached)
+        // 在 Phase 1 与 Phase 2 之间切换选中设备至 B
+        router.selectDevice(recB.id)
+        release.signal()
+        let (gid, beginResult) = await beginTask.value
+        sessA.inputExecutor.setBeforeCriticalSectionCheckHook(nil)
+        #expect(gid == nil)
+        #expect(!beginResult.wasDispatched)
+        #expect(sessA.permitStateMachine.hasActiveGesture == false, "切目标后原设备绝不能残留按下态")
+
+        // 场景 B：maxTrackedIntentsPerEpoch = 1 导致 endGesture 因配额耗尽被拒 -> 自动经权威内核发 touchCancel 清理，不留悬空按下态
+        let recQuota = DeviceRecord(platform: .iOS, displayName: "配额机", transport: .replay)
+        let connQuota = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let sessQuota = DeviceSession(
+            record: recQuota,
+            isViewOnly: false,
+            authorizationPolicy: .authorizedUntilRevoked,
+            initialCapabilities: .fullReplay,
+            initialScreenLockState: .unlocked,
+            clock: clock,
+            initialConnection: connQuota,
+            maxTrackedIntentsPerEpoch: 1
+        )
+        let kQ = await sessQuota.currentSessionKey()
+        _ = await sessQuota.acceptFrameMetadata(session: kQ, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+        #expect(await sessQuota.enableControl(capabilities: .fullReplay, expectedSession: kQ, expectedConnectionEpoch: 1) == true)
+        let qRouter = InputRouter(clock: clock)
+        qRouter.register(session: sessQuota)
+        qRouter.selectDevice(recQuota.id)
+
+        let (qGID, qDownRes) = qRouter.beginGesture(on: recQuota.id, viewPoint: CGPoint(x: 150, y: 300), viewport: viewport)
+        #expect(qDownRes.wasDispatched)
+        let unwrappedQGID = try #require(qGID)
+        #expect(sessQuota.permitStateMachine.hasActiveGesture == true)
+
+        let qEndRes = qRouter.endGesture(gestureID: unwrappedQGID, viewPoint: CGPoint(x: 180, y: 350), viewport: viewport)
+        #expect(qEndRes == .rejected(.permitCapacityExceeded))
+        #expect(sessQuota.permitStateMachine.hasActiveGesture == false, "endGesture 失败后必须立即经权威内核收尾，绝不残留按下态")
+        #expect(connQuota.committedRecords.last?.payload.action == .touchCancel)
+
+        // 场景 C：markRecovered 下调 drag 能力时清理活跃手势，绝不留远端按下态
+        let recDrag = DeviceRecord(platform: .iOS, displayName: "降级机", transport: .replay)
+        let connDrag = ReplayControlConnection(initiallyOpen: true, clock: clock)
+        let sessDrag = DeviceSession(record: recDrag, isViewOnly: false, authorizationPolicy: .authorizedUntilRevoked, initialCapabilities: .fullReplay, initialScreenLockState: .unlocked, clock: clock, initialConnection: connDrag)
+        let kD = await sessDrag.currentSessionKey()
+        _ = await sessDrag.acceptFrameMetadata(session: kD, frameID: 1, sourceSize: PixelSize(width: 1080, height: 2340), orientation: .portrait0)
+        #expect(await sessDrag.enableControl(capabilities: .fullReplay, expectedSession: kD, expectedConnectionEpoch: 1) == true)
+        let dRouter = InputRouter(clock: clock)
+        dRouter.register(session: sessDrag)
+        let (dGID, dDownRes) = dRouter.beginGesture(on: recDrag.id, viewPoint: CGPoint(x: 150, y: 300), viewport: viewport)
+        #expect(dDownRes.wasDispatched && dGID != nil)
+        #expect(sessDrag.permitStateMachine.hasActiveGesture == true)
+
+        var noDragCaps = Capabilities.fullReplay
+        noDragCaps.drag = .unavailable(reason: "恢复期下调 drag")
+        #expect(await sessDrag.markRecovered(controlReady: true, capabilities: noDragCaps, expectedSession: kD, expectedConnectionEpoch: 1) == true)
+        #expect(sessDrag.permitStateMachine.hasActiveGesture == false, "markRecovered 移除 drag 能力时必须清理活跃手势")
+        #expect(connDrag.committedRecords.last?.payload.action == .touchCancel)
     }
 }

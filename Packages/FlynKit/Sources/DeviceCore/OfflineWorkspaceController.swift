@@ -1169,9 +1169,7 @@ public final class OfflineWorkspaceController {
             let replayConnection = ReplayControlConnection(
                 initiallyOpen: true,
                 clock: clock,
-                onCommittedRecord: { record in
-                    transportMirror.mirrorCommittedRecord(record)
-                }
+                mirrorTarget: transportMirror
             )
             let session = DeviceSession(
                 record: record,
@@ -3195,9 +3193,7 @@ public final class OfflineWorkspaceController {
             let freshConn = ReplayControlConnection(
                 initiallyOpen: true,
                 clock: clock,
-                onCommittedRecord: { record in
-                    mirror.mirrorCommittedRecord(record)
-                }
+                mirrorTarget: mirror
             )
             _ = dev.session.attachControlConnection(freshConn)
             devices[idx].controlConnection = freshConn

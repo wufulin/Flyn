@@ -66,8 +66,8 @@ internal final class LegacyTransportControlConnectionAdapter: ControlConnection,
         guard !closedLock.withLock({ $0 }), transport.isConnected else {
             return .notSent(reason: "旧控制传输已断开或已关闭")
         }
-        guard capability.connectionID == connectionID else {
-            return .notSent(reason: "写入凭据连接标识不匹配")
+        guard capability.authorizeSingleWrite(on: self, payload: payload) else {
+            return .notSent(reason: "写入凭据归属、负载不匹配或已过期/已使用")
         }
         let legacyCommand = VerifiedInputCommand(
             session: payload.session,
@@ -94,6 +94,7 @@ internal final class LegacyTransportControlConnectionAdapter: ControlConnection,
 }
 
 /// PR 2 过渡期未传旧传输层时的占位连接：绝不允许任何实际发送（`write` 恒返回 `.notSent` 并关闭），PR 3b 移除。
+@available(*, deprecated, message: "PR 3b 随旧构造器与旧兼容垫片一并移除")
 internal final class LegacyNoTransportPlaceholderConnection: ControlConnection, @unchecked Sendable {
     let connectionID: UUID = UUID()
     private let closedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -256,6 +257,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
     public let permitBox: AtomicInputPermitBox
 
     private let clock: any MonotonicClock
+    private let allowsLegacyIntentResolution: Bool
     private let queue: DispatchQueue
     private let queueLock: OSAllocatedUnfairLock<QueueState>
     private let metricsLock: OSAllocatedUnfairLock<InputExecutorMetrics>
@@ -274,6 +276,29 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         self.permitStateMachine = permitStateMachine
         self.permitBox = AtomicInputPermitBox(stateMachine: permitStateMachine)
         self.clock = clock
+        self.allowsLegacyIntentResolution = false
+        self.queue = DispatchQueue(
+            label: "com.flyn.device.input.\(deviceID.uuidString)",
+            qos: .userInteractive
+        )
+        self.queueLock = OSAllocatedUnfairLock(initialState: QueueState())
+        self.metricsLock = OSAllocatedUnfairLock(initialState: InputExecutorMetrics())
+        self.criticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
+        self.afterCriticalSectionHookLock = OSAllocatedUnfairLock(initialState: nil)
+    }
+
+    @available(*, deprecated, message: "PR 3b 随旧兼容垫片一并移除")
+    internal init(
+        deviceID: UUID,
+        permitStateMachine: DevicePermitStateMachine,
+        clock: any MonotonicClock = SystemMonotonicClock(),
+        allowsLegacyIntentResolution: Bool
+    ) {
+        self.deviceID = deviceID
+        self.permitStateMachine = permitStateMachine
+        self.permitBox = AtomicInputPermitBox(stateMachine: permitStateMachine)
+        self.clock = clock
+        self.allowsLegacyIntentResolution = allowsLegacyIntentResolution
         self.queue = DispatchQueue(
             label: "com.flyn.device.input.\(deviceID.uuidString)",
             qos: .userInteractive
@@ -305,11 +330,18 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         )
         let connection: (any ControlConnection)? = transport.map { LegacyTransportControlConnectionAdapter(transport: $0) }
         let machine = DevicePermitStateMachine(configuration: config, clock: clock, initialConnection: connection)
-        self.init(deviceID: deviceID, permitStateMachine: machine, clock: clock)
+        self.init(
+            deviceID: deviceID,
+            permitStateMachine: machine,
+            clock: clock,
+            allowsLegacyIntentResolution: true
+        )
     }
 
     @available(*, deprecated, message: "PR 3b 将移除；请通过 DeviceSession.attachControlConnection / detachControlConnection 切换不可重绑定连接")
     public func setTransport(_ transport: (any SynchronousInputTransport)?) {
+        // 规范模式严禁借废弃旧入口切换传输或创建兼容连接（P0-1 模式隔离）。
+        guard allowsLegacyIntentResolution else { return }
         if let transport, transport.isConnected {
             _ = permitStateMachine.attachLegacyCompatibilityConnection(
                 LegacyTransportControlConnectionAdapter(transport: transport),
@@ -362,7 +394,7 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         return .rejected(reason)
     }
 
-    /// 异步入队发送输入，同一拖动尚未出队的中间 `touchMove` 会被合并。
+    /// 异步入队发送输入，仅合并紧邻队尾、同一完整上下文且同一手势的连续 `touchMove`，绝不跨越 `touchUp`/`touchCancel`/`touchDown` 重排。
     public func enqueue(
         _ intent: InputIntent,
         completion: (@Sendable (InputDispatchResult) -> Void)? = nil
@@ -373,13 +405,12 @@ public final class DeviceInputExecutor: @unchecked Sendable {
             var schedule = false
             if resolvedIntent.action.isCoalesceableMove,
                let gestureID = resolvedIntent.gestureID,
-               let existingIndex = state.pending.lastIndex(where: {
-                   $0.intent.gestureID == gestureID &&
-                   $0.intent.session == resolvedIntent.session &&
-                   $0.intent.action.isCoalesceableMove
-               }) {
-                replaced = state.pending[existingIndex]
-                state.pending[existingIndex] = PendingItem(intent: resolvedIntent, completion: completion)
+               let last = state.pending.last,
+               last.intent.action.isCoalesceableMove,
+               last.intent.gestureID == gestureID,
+               last.intent.context == resolvedIntent.context {
+                replaced = last
+                state.pending[state.pending.count - 1] = PendingItem(intent: resolvedIntent, completion: completion)
             } else {
                 state.pending.append(PendingItem(intent: resolvedIntent, completion: completion))
             }
@@ -484,10 +515,11 @@ public final class DeviceInputExecutor: @unchecked Sendable {
         }
     }
 
-    /// 仅对通过旧兼容 `InputIntent.init` 构造且未显式钉死连接纪元的意图在入口一次性钉死上下文；
-    /// 规范构造的 `InputIntent(context: ...)` 原样返回，不做任何漂移。
+    /// 仅对通过旧兼容 `DeviceSession`（`allowsLegacyIntentResolution == true`）且经旧 `InputIntent.init` 构造的意图
+    /// 在入口一次性补齐缺失的连接纪元；规范会话永不改写或漂移意图上下文。
     private func resolveIntentAtEntry(_ intent: InputIntent) -> InputIntent {
-        guard !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence else {
+        guard allowsLegacyIntentResolution,
+              !intent.hasExplicitConnectionEpoch || !intent.hasExplicitAuthorizationSequence else {
             return intent
         }
         let snap = permitStateMachine.snapshot()
