@@ -212,6 +212,7 @@ public final class ReplayInputTransport: SynchronousInputTransport, @unchecked S
     private let lock: OSAllocatedUnfairLock<State>
     private let clock: any MonotonicClock
     private let onCommand: (@Sendable (VerifiedInputCommand) -> Void)?
+    private let observerQueue: DispatchQueue
 
     public init(
         connected: Bool = true,
@@ -221,6 +222,10 @@ public final class ReplayInputTransport: SynchronousInputTransport, @unchecked S
         self.lock = OSAllocatedUnfairLock(initialState: State(connected: connected))
         self.clock = clock
         self.onCommand = onCommand
+        self.observerQueue = DispatchQueue(
+            label: "com.flyn.replay.legacy-transport.observer.\(UUID().uuidString)",
+            qos: .utility
+        )
     }
 
     public var isConnected: Bool {
@@ -241,7 +246,12 @@ public final class ReplayInputTransport: SynchronousInputTransport, @unchecked S
         guard accepted else {
             throw NSError(domain: "Flyn.ReplayTransport", code: 1, userInfo: [NSLocalizedDescriptionKey: "回放传输已断开"])
         }
-        onCommand?(command)
+        if let callback = onCommand {
+            // 与新 ReplayControlConnection 保持一致：严禁在权威锁持锁栈内同步执行外部观察者回调（P1-5）。
+            observerQueue.async {
+                callback(command)
+            }
+        }
     }
 
     /// 供 `OfflineWorkspaceController` 将 `ReplayControlConnection` 的真实提交记录纯叶锁只读镜像至旧 UI 观察属性（不调用任何外部回调、不作为发送路径；PR 3b 移除）。

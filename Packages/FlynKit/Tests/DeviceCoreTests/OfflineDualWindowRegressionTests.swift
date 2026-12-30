@@ -298,6 +298,7 @@ struct OfflineDualWindowRegressionTests {
                 intentID: UUID(),
                 context: InputContext(
                     deviceID: devA.id,
+                    stateMachineInstanceID: devA.session.permitStateMachine.instanceID,
                     session: snap.session,
                     connectionEpoch: snap.connectionEpoch,
                     authorizationSequence: authSeq,
@@ -355,6 +356,7 @@ struct OfflineDualWindowRegressionTests {
 
             let ctx = InputContext(
                 deviceID: devA.id,
+                stateMachineInstanceID: devA.session.permitStateMachine.instanceID,
                 session: snap.session,
                 connectionEpoch: snap.connectionEpoch,
                 authorizationSequence: authSeq,
@@ -575,6 +577,7 @@ struct OfflineDualWindowRegressionTests {
                     intentID: UUID(),
                     context: InputContext(
                         deviceID: devB.id,
+                        stateMachineInstanceID: devB.session.permitStateMachine.instanceID,
                         session: oldBKey,
                         connectionEpoch: devB.session.currentSnapshot.connectionEpoch,
                         authorizationSequence: devB.session.currentSnapshot.authorizationSequence,

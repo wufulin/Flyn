@@ -852,6 +852,7 @@ public struct InputIntent: Sendable, Equatable {
 
     @available(*, deprecated, message: "PR 3b 将移除；仅用于旧版无 InputContext 的兼容意图入口")
     internal func withResolvedLegacyContext(
+        stateMachineInstanceID resolvedInstanceID: UUID,
         connectionEpoch resolvedEpoch: UInt64,
         authorizationSequence resolvedAuth: UInt64
     ) -> InputIntent {
@@ -862,6 +863,7 @@ public struct InputIntent: Sendable, Equatable {
             intentID: intentID,
             context: InputContext(
                 deviceID: context.deviceID,
+                stateMachineInstanceID: resolvedInstanceID,
                 session: context.session,
                 connectionEpoch: hasExplicitConnectionEpoch ? context.connectionEpoch : resolvedEpoch,
                 authorizationSequence: hasExplicitAuthorizationSequence ? context.authorizationSequence : resolvedAuth,
